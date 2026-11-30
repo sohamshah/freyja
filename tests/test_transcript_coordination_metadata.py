@@ -35,6 +35,8 @@ def test_save_transcript_stamps_coordination_strategy_and_keeps_existing_metadat
         id="freyja-slack-T0-channel-C0-1781025596.714409",
         _save_goal_state=lambda: None,
         _held_elsewhere=None,
+        _usage_totals=lambda: {"cost_usd": 1.5},
+        _auto_rename_attempted=True,
     )
 
     # Call the unbound method against the stub: exactly the stamping logic,
