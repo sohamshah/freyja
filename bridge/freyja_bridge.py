@@ -3825,14 +3825,16 @@ Also: **when the user pivots to an unmistakably new topic** (different
 project, different question, different deliverable), call
 `summarize_context` before responding regardless of current pressure
 — prior task context bleeds into the new one and confuses your output
-otherwise. The cooperative call is FREE in tokens (the prior summary
-is iterative) and prevents stale task interpretation.
+otherwise. It prevents stale task interpretation, but it is not free:
+every scope rewrites history, so the next request writes the whole
+prompt to the cache again (as much as 12-25 cached reads of it).
 
 Scope shortcuts:
 - `since_last_compaction` (default) — iterative, cheapest. Extends
   the prior summary instead of redoing it.
-- `tool_results_only` — surgical, no LLM call. After a read-heavy
-  phase when assistant reasoning is still useful.
+- `tool_results_only` — no LLM call, but the same cache rewrite. After
+  a read-heavy phase when assistant reasoning is still useful; declined
+  while the prompt is cached and pressure is low if it frees little.
 - `exploration_only` — collapses read/grep/glob/web_search but
   preserves edits + shell writes. After discovery finishes.
 - `all` — full hierarchical summary; use after a hard phase boundary

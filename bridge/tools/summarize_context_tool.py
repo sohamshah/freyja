@@ -40,6 +40,22 @@ _CONDENSED_RE = re.compile(r"\[(?:tool|exploration) result condensed\b")
 # About what naming the file adds to the preview, with the file's path.
 _CONDENSED_FILE_ROOM = 300
 
+# Every scope rewrites history, so the request after it writes the whole
+# prompt to the provider's cache again. A cache write costs 12.5x a cached
+# read on Claude and 25x on GPT-6.2, so a prune that frees a share s of a
+# cached prompt pays back after about (1 - s) / s * 11.5 calls on Claude and
+# twice that on GPT: about 45 and 100 calls at 20%. In one session an agent
+# pruned nine times right after its turn's first call, at 10-31% pressure;
+# five of the prunes freed under 20% (one freed 62 tokens), and the calls
+# after those five cost $49, nearly all of it cache writes. While the prompt
+# is cached and pressure is low, a prune that frees less than this share of
+# the prompt is declined.
+PRUNE_MIN_FREED_SHARE = 0.20
+# At or past this pressure any prune goes through: room matters more than
+# the rewrite, and it can put off a full compaction.
+PRUNE_ANY_FROM_PRESSURE_PCT = 50.0
+_CHEAP_SCOPES = ("tool_results_only", "exploration_only")
+
 
 class SummarizeContextTool:
     """The agent-facing compaction primitive.
@@ -137,9 +153,15 @@ class SummarizeContextTool:
             tier=ToolTier.WARM,
             description=(
                 "Compact older conversation history into a structured summary so the "
-                "active context window has room for more work. Call this at natural "
-                "breakpoints — after a task finishes, before starting a new one, when "
-                "the pressure tag in tool results suggests it.\n\n"
+                "active context window has room for more work.\n\n"
+                "COST — every scope rewrites history, so the next request writes the "
+                "whole prompt to the provider's cache again. That costs as much as "
+                "12-25 cached reads of the prompt: on a 300k-token prompt, dollars "
+                "rather than cents. Call it when that pays: when context pressure is "
+                "high, when "
+                "a phase of work is done and most of history is no longer needed, or "
+                "after a pause long enough for the cache to have expired anyway. Do not "
+                "call it as routine hygiene at the start of a turn.\n\n"
                 "SCOPE — pick the slice you want compacted:\n"
                 "  • since_last_compaction (default): extend the previous summary with "
                 "new turns. Cheapest option; preserves prior summary's structure.\n"
@@ -147,9 +169,12 @@ class SummarizeContextTool:
                 "phase boundary when most of history is no longer load-bearing.\n"
                 "  • early: compact only the oldest material; keep middle + recent.\n"
                 "  • tool_results_only: leave assistant reasoning intact, only condense "
-                "tool outputs. Cheap, surgical.\n"
+                "tool outputs. No summary call, but the same cache rewrite.\n"
                 "  • exploration_only: condense read/grep/glob/web_search calls but "
-                "keep edits and shell writes. Best after a long discovery phase.\n\n"
+                "keep edits and shell writes. Best after a long discovery phase.\n"
+                "  The two condensing scopes are declined while the prompt is cached and "
+                "pressure is under 50% if they would free less than 20% of the prompt: "
+                "the rewrite would cost more than the space saves.\n\n"
                 "LEVEL — granularity of the summary (defaults to auto):\n"
                 "  • episode: ~800-2000 tokens, full 9-section template. Single task.\n"
                 "  • chapter: ~1500-3000 tokens, narrative-flavored. A phase of work.\n"
@@ -251,6 +276,11 @@ class SummarizeContextTool:
         transcript = getattr(session, "transcript", None)
         if transcript is None:
             return _err(call_id, "summarize_context unavailable (no transcript)")
+
+        if scope in _CHEAP_SCOPES:
+            declined = self._decline_small_prune(scope, session, transcript, compactor, reason)
+            if declined is not None:
+                return ToolResult(call_id=call_id, content=declined, is_error=False)
 
         # Apply pin_entries BEFORE the compactor runs so _honor_pins
         # sees the new flags. We pin by message ordinal (the same
@@ -537,6 +567,52 @@ class SummarizeContextTool:
             is_error=False,
         )
 
+    def _decline_small_prune(
+        self, scope: str, session: Any, transcript: Any, compactor: Any, reason: str,
+    ) -> str | None:
+        """Why a condensing scope is not run, or None to run it: the prompt is
+        still cached, pressure is under PRUNE_ANY_FROM_PRESSURE_PCT, and the
+        prune would free less than PRUNE_MIN_FREED_SHARE of the prompt. The
+        rewrite would then cost more than the space saves (see
+        PRUNE_MIN_FREED_SHARE). Records the declined call as telemetry."""
+        if not _prompt_cached(compactor, transcript):
+            return None
+        tokens = _request_tokens(session, transcript)
+        pressure = self._get_current_pressure_pct() if self._get_current_pressure_pct else None
+        if pressure is None:
+            pressure = _pressure_pct(tokens, self._effective_window())
+        if pressure is None or pressure >= PRUNE_ANY_FROM_PRESSURE_PCT or tokens <= 0:
+            return None
+        freed = self._condensable_tokens(transcript, scope)
+        if freed >= tokens * PRUNE_MIN_FREED_SHARE:
+            return None
+        why = (
+            f"declined: scope={scope} would free about {freed:,} tokens "
+            f"({freed / tokens:.0%} of the {tokens:,}-token prompt) while the prompt is "
+            f"cached and context pressure is {pressure:.0f}%"
+        )
+        try:
+            if self._on_summarize_call is not None:
+                self._on_summarize_call({
+                    "scope": scope,
+                    "reason": reason[:1000],
+                    "pressure_pct_at_call": pressure,
+                    "tokens_before": tokens,
+                    "tokens_after": tokens,
+                    "success": False,
+                    "error": why,
+                })
+        except Exception:  # noqa: BLE001
+            logger.exception("summarize_context telemetry failed")
+        return (
+            f"Nothing was changed: {why}. Any change to history makes the next "
+            "request write the whole prompt to the cache again, which costs as much "
+            "as 12-25 cached reads of it, so this prune would take many calls to pay "
+            f"back. Condense when pressure passes {PRUNE_ANY_FROM_PRESSURE_PCT:.0f}% "
+            "or after a pause long enough for the cache to expire, or use "
+            "scope=since_last_compaction when a phase of work is done."
+        )
+
     def _effective_window(self) -> int | None:
         """The runner's window less the reply's reserve, when wired. Never
         raises: the pressure is telemetry."""
@@ -649,10 +725,8 @@ class SummarizeContextTool:
                 on_working_memory_upserts=self._on_working_memory_upserts,
                 working_memory_state=working_memory_state,
             )
-        if scope == "tool_results_only":
-            return self._compact_tool_results_only(transcript)
-        if scope == "exploration_only":
-            return self._compact_exploration_only(transcript)
+        if scope in _CHEAP_SCOPES:
+            return self._condense(transcript, scope)
         # Shouldn't be reached — scope was validated above.
         return compactor.compact(
             transcript, provider, on_summarizer_call=on_summarizer_call,
@@ -679,14 +753,10 @@ class SummarizeContextTool:
         would not shorten it, or it could not be saved. ``content`` is the
         result's block list, when it is one: the images in it leave the
         context with the text, and the preview says how many."""
-        if _CONDENSED_RE.match(text):
+        parts = _condensed_parts(text, label, content)
+        if parts is None:
             return None
-        preview = text.strip().splitlines()[0][:200] if text.strip() else ""
-        head = f"[{label}: {len(text):,} chars"
-        tail = f"{_media_removed_note(content)} · preview: {preview!r}]"
-        # Only condense if it actually shrinks; some results are already short.
-        if len(head) + _CONDENSED_FILE_ROOM + len(tail) >= len(text):
-            return None
+        head, tail = parts
         saved = self._save_original(text, tool_name)
         if not saved:
             return None
@@ -695,105 +765,108 @@ class SummarizeContextTool:
             f"e.g. with grep or sed){tail}"
         )
 
-    def _compact_tool_results_only(self, transcript: Any):
-        """Replace every tool-result message body with a 1-liner.
-
-        Cheap because there's no LLM call — we just rewrite the
-        transcript in place. Catches the common case where the agent
-        knows recent tool output is no longer needed but the assistant
-        reasoning is still useful. Each result is saved whole first, and
-        the 1-liner names the file.
-        """
-        from engine.compaction import CompactionResult
-
+    def _condense_candidates(self, transcript: Any, scope: str):
+        """``(message, text, label, tool_name)`` for each result ``scope``
+        condenses: every tool result for ``tool_results_only``, the
+        exploration tools' results for ``exploration_only``."""
         tool_name_by_id = _tool_name_by_id(transcript)
-        before = transcript.estimate_tokens()
-        rewritten = 0
-        for entry in transcript.entries:
-            msg = entry.message
-            if msg is None:
-                continue
-            if msg.role not in ("tool", "tool_result"):
-                continue
-            content = msg.content
-            text = ""
-            if isinstance(content, str):
-                text = content
-            elif isinstance(content, list):
-                parts: list[str] = []
-                for block in content:
-                    t = getattr(block, "text", None)
-                    if isinstance(t, str):
-                        parts.append(t)
-                text = "\n".join(parts)
-            if not text:
-                continue
-            tool_name = tool_name_by_id.get(getattr(msg, "tool_call_id", "") or "")
-            replacement = self._condensed(text, "tool result condensed", tool_name, content)
-            if replacement is not None:
-                msg.content = replacement
-                rewritten += 1
-
-        after = transcript.estimate_tokens()
-        return CompactionResult(
-            success=rewritten > 0,
-            summary=f"[scope=tool_results_only · rewrote {rewritten} tool results]",
-            tokens_before=before,
-            tokens_after=after,
-            entries_removed=0,
-            error=None if rewritten > 0 else "no tool results were condensable",
-        )
-
-    def _compact_exploration_only(self, transcript: Any):
-        """Condense exploration tool results (read/grep/glob/web_search)
-        but leave edits and shell writes intact.
-
-        Maps tool calls back to their results via the matching
-        ``tool_call_id`` field on the tool_result message and skips any
-        whose originating tool name is *not* in ``EXPLORATION_TOOLS``.
-        Each result is saved whole first, as in ``tool_results_only``.
-        """
-        from engine.compaction import CompactionResult
-
-        tool_name_by_id = _tool_name_by_id(transcript)
-        before = transcript.estimate_tokens()
-        rewritten = 0
         for entry in transcript.entries:
             msg = entry.message
             if msg is None or msg.role not in ("tool", "tool_result"):
                 continue
             tool_name = tool_name_by_id.get(getattr(msg, "tool_call_id", "") or "")
-            if tool_name not in self.EXPLORATION_TOOLS:
-                continue
-            content = msg.content
-            text = ""
-            if isinstance(content, str):
-                text = content
-            elif isinstance(content, list):
-                parts: list[str] = []
-                for block in content:
-                    t = getattr(block, "text", None)
-                    if isinstance(t, str):
-                        parts.append(t)
-                text = "\n".join(parts)
-            if not text:
-                continue
-            replacement = self._condensed(
-                text, f"exploration result condensed ({tool_name})", tool_name, content
-            )
+            if scope == "exploration_only":
+                if tool_name not in self.EXPLORATION_TOOLS:
+                    continue
+                label = f"exploration result condensed ({tool_name})"
+            else:
+                label = "tool result condensed"
+            text = _result_text(msg.content)
+            if text:
+                yield msg, text, label, tool_name
+
+    def _condensable_tokens(self, transcript: Any, scope: str) -> int:
+        """About how many tokens ``scope`` would free, without changing or
+        saving anything."""
+        from engine.tokenizer import count_tokens
+
+        freed = 0
+        for msg, text, label, _tool_name in self._condense_candidates(transcript, scope):
+            parts = _condensed_parts(text, label, msg.content)
+            if parts is not None:
+                kept = count_tokens(parts[0] + parts[1]) + _CONDENSED_FILE_ROOM // 4
+                freed += max(0, count_tokens(text) - kept)
+        return freed
+
+    def _condense(self, transcript: Any, scope: str):
+        """Replace each result ``scope`` condenses with a 1-liner.
+
+        No LLM call: the transcript is rewritten in place. Each result is
+        saved whole first, and the 1-liner names the file.
+        ``tool_results_only`` keeps the assistant's reasoning and condenses
+        every tool output; ``exploration_only`` condenses only read, grep,
+        glob and web results and keeps edits and shell writes.
+        """
+        from engine.compaction import CompactionResult
+
+        before = transcript.estimate_tokens()
+        rewritten = 0
+        for msg, text, label, tool_name in list(self._condense_candidates(transcript, scope)):
+            replacement = self._condensed(text, label, tool_name, msg.content)
             if replacement is not None:
                 msg.content = replacement
                 rewritten += 1
 
         after = transcript.estimate_tokens()
+        kind = "exploration results" if scope == "exploration_only" else "tool results"
         return CompactionResult(
             success=rewritten > 0,
-            summary=f"[scope=exploration_only · rewrote {rewritten} exploration results]",
+            summary=f"[scope={scope} · rewrote {rewritten} {kind}]",
             tokens_before=before,
             tokens_after=after,
             entries_removed=0,
-            error=None if rewritten > 0 else "no exploration results were condensable",
+            error=None if rewritten > 0 else f"no {kind} were condensable",
         )
+
+
+def _condensed_parts(text: str, label: str, content: Any) -> tuple[str, str] | None:
+    """The head and tail of the preview that would replace ``text`` (the file
+    it is saved to goes between them), or None when the text stays: it was
+    condensed before, or the preview would not shorten it."""
+    if _CONDENSED_RE.match(text):
+        return None
+    preview = text.strip().splitlines()[0][:200] if text.strip() else ""
+    head = f"[{label}: {len(text):,} chars"
+    tail = f"{_media_removed_note(content)} · preview: {preview!r}]"
+    # Only condense if it actually shrinks; some results are already short.
+    if len(head) + _CONDENSED_FILE_ROOM + len(tail) >= len(text):
+        return None
+    return head, tail
+
+
+def _prompt_cached(compactor: Any, transcript: Any) -> bool:
+    """Whether the last request's prompt is still in the provider's cache and
+    this transcript continues it. The runner binds the compactor's
+    ``prompt_source`` (Runner.cached_prompt_prefix), which answers exactly
+    that so a summary can read the cached prompt."""
+    source = getattr(compactor, "prompt_source", None)
+    if source is None:
+        return False
+    try:
+        return source(transcript) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _result_text(content: Any) -> str:
+    """A tool result's text: the string, or its text blocks joined."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            t for t in (getattr(block, "text", None) for block in content) if isinstance(t, str)
+        )
+    return ""
 
 
 def _request_tokens(session: Any, transcript: Any) -> int:
