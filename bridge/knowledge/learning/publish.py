@@ -102,7 +102,8 @@ def publish_candidate(
     # Includes name + description so a malicious value in any
     # user-facing surface trips patterns, not just body bytes.
     scan_content = f"{name}\n{description}\n{body}"
-    scan = skills_guard.scan_text(scan_content)
+    existing_text = _existing_skill_text(name)
+    scan = skills_guard.scan_amendment(scan_content, existing_text)
 
     # One pending draft per skill per session. The drafter re-reads the whole
     # session on every review, so it proposes the same amendment again and
@@ -128,6 +129,7 @@ def publish_candidate(
         tags=tags_clean,
         body=body,
         skill_type=skill_type,
+        base_sha=_sha(existing_text) if existing_text else "",
     )
 
     # ── Dangerous path: write to rejected/, log, return error ──
@@ -231,6 +233,23 @@ def publish_candidate(
         name, new_candidate_id, scan.verdict,
     )
     return new_candidate_id, scan.verdict, None
+
+
+def _existing_skill_text(name: str) -> str:
+    """The on-disk SKILL.md this candidate would replace, or ""."""
+    try:
+        from bridge.knowledge.learning.paths import safe_skill_filename, skills_root
+
+        path = skills_root() / safe_skill_filename(name) / "SKILL.md"
+        return path.read_text(encoding="utf-8") if path.is_file() else ""
+    except OSError:
+        return ""
+
+
+def _sha(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _pending_draft_from(session_id: str, name: str) -> str:

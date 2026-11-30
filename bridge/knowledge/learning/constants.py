@@ -97,6 +97,9 @@ POST_LOAD_WINDOW_MAX_CHARS = 12_000
 # crashed at load+0 get garbage-collected at this age. 24h matches
 # the rough "operator returns next day, expects stale state cleaned"
 # expectation.
+#: Drafts awaiting review longer than this move to ``.expired/``.
+PENDING_DRAFT_TTL_DAYS = 30
+
 PENDING_EMPTY_TTL_MS = 24 * 60 * 60 * 1000
 
 # Max body chars sent to the outcome classifier. The full SKILL.md

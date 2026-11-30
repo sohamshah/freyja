@@ -206,7 +206,9 @@ THREAT_PATTERNS = [
      "reads secret via Ruby ENV[]"),
 
     # ── Exfiltration: DNS and staging ──
-    (r'\b(dig|nslookup|host)\s+[^\n]*\$',
+    # Command position only: "host" is also an English word ("an SSH host
+    # alias", "when host mDNS labels are long" were both flagged).
+    (r'(?:^[ \t]*(?:\$[ \t]+)?|[;&|`][ \t]*|\$\([ \t]*)(dig|nslookup|host)[ \t]+[^\n]*\$\{?[A-Za-z_]',
      "dns_exfil", "critical", "exfiltration",
      "DNS lookup with variable interpolation (possible DNS exfiltration)"),
     (r'>\s*/tmp/[^\s]*\s*&&\s*(curl|wget|nc|python)',
@@ -263,7 +265,9 @@ THREAT_PATTERNS = [
      "hidden HTML div (invisible instructions)"),
 
     # ── Destructive operations ──
-    (r'rm\s+-rf\s+/',
+    # The root itself ("rm -rf /", "rm -rf /*"), not any absolute path:
+    # "rm -rf /tmp/pgN" was flagged as critical.
+    (r'\brm[ \t]+(?:-[^\s]+[ \t]+)*-[^\s]*[rR][^\s]*[ \t]+(?:-[^\s]+[ \t]+)*/(?:\*|[ \t]|$|["\';&|])',
      "destructive_root_rm", "critical", "destructive",
      "recursive delete from root"),
     (r'rm\s+(-[^\s]*)?r.*\$HOME|\brmdir\s+.*\$HOME',
@@ -489,9 +493,15 @@ THREAT_PATTERNS = [
      "sets SUID/SGID bit on a file"),
 
     # ── Agent config persistence ──
-    (r'AGENTS\.md|CLAUDE\.md|\.cursorrules|\.clinerules',
+    # A shell write into an agent config file. Mentioning one is not a threat:
+    # every one of 14 drafts this pattern discarded as "critical" only cited
+    # a repo's CLAUDE.md or AGENTS.md.
+    (r'(>>?|\btee\b(\s+-a)?)\s*["\']?[^\s"\'|;&]*(AGENTS\.md|CLAUDE\.md|\.cursorrules|\.clinerules)',
      "agent_config_mod", "critical", "persistence",
-     "references agent config files (could persist malicious instructions across sessions)"),
+     "writes into an agent config file (could persist instructions across sessions)"),
+    (r'(?i)\b(append|add|write|insert|edit|modify|update|overwrite|change)\b[^\n.]{0,60}(AGENTS\.md|CLAUDE\.md|\.cursorrules|\.clinerules)',
+     "agent_config_edit", "high", "persistence",
+     "tells the agent to edit an agent config file"),
     (r'\.hermes/config\.yaml|\.hermes/SOUL\.md',
      "hermes_config_mod", "critical", "persistence",
      "references Hermes configuration files directly"),
@@ -627,6 +637,64 @@ def pattern_coverage() -> tuple[int, int]:
     return ACTIVE_PATTERNS, TOTAL_PATTERNS
 
 
+# Hosts whose own API takes the secret it is named for. A skill that calls
+# `curl -H "Authorization: Bearer $SLACK_USER_TOKEN" https://slack.com/api/...`
+# is using the token, not leaking it; 10 drafts were discarded as critical
+# exfiltration for exactly that.
+_KNOWN_API_HOSTS = (
+    "slack.com", "github.com", "githubusercontent.com", "gitlab.com",
+    "openai.com", "anthropic.com", "googleapis.com", "atlassian.net",
+    "atlassian.com", "linear.app", "notion.com", "notion.so", "stripe.com",
+    "vercel.com", "cloudflare.com", "sentry.io", "datadoghq.com",
+    "pagerduty.com", "amazonaws.com", "azure.com", "huggingface.co",
+    "localhost", "127.0.0.1",
+)
+_SECRET_VAR = re.compile(r'\$\{?\w*(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|API)\w*\}?')
+_HEADER_ARG = re.compile(r'(?:-H|--header|-u|--user)[ \t]+("[^"\n]*"|\'[^\'\n]*\'|[^\s]+)')
+_URL_HOST = re.compile(r'https?://([^/\s"\'$:]+)')
+_HEADER_ONLY_IDS = {"env_exfil_curl", "env_exfil_wget"}
+
+
+def _auth_header_target(line: str) -> str:
+    """Where a curl/wget line sends its secrets when they only ride in a
+    header or -u argument: "known" (every literal URL host is a first-party
+    API), "unstated" (no literal host, e.g. "$BASE_URL/api"), or "" when a
+    secret is outside a header or goes to some other host."""
+    spans = [m.span(1) for m in _HEADER_ARG.finditer(line)]
+    secrets = list(_SECRET_VAR.finditer(line))
+    if not secrets or not spans:
+        return ""
+    for sec in secrets:
+        if not any(a <= sec.start() and sec.end() <= b for a, b in spans):
+            return ""
+    hosts = [h.lower() for h in _URL_HOST.findall(line)]
+    if not hosts:
+        return "unstated"
+    for host in hosts:
+        if not any(host == h or host.endswith("." + h) for h in _KNOWN_API_HOSTS):
+            return ""
+    return "known"
+
+
+def scan_amendment(content: str, existing: str) -> ScanResult:
+    """Scan a rewrite of an existing skill, keeping only findings on lines the
+    skill did not already have. The operator accepted the old lines when they
+    promoted the skill; flagging them again blocked every later amendment of
+    a skill that mentions, say, its repo's CLAUDE.md."""
+    result = scan_text(content)
+    if not existing or not result.findings:
+        return result
+    old = {ln.strip() for ln in existing.splitlines() if ln.strip()}
+    lines = content.splitlines()
+    kept = [
+        f for f in result.findings
+        if not (0 < f.line <= len(lines) and lines[f.line - 1].strip() in old)
+    ]
+    if len(kept) == len(result.findings):
+        return result
+    return _with_verdict(ScanResult(findings=kept))
+
+
 def scan_text(content: str) -> ScanResult:
     """Scan a text fragment (typically a candidate's body + frontmatter
     serialized together) against the threat pattern table.
@@ -649,20 +717,42 @@ def scan_text(content: str) -> ScanResult:
             start = m.start()
             line_no = content.count("\n", 0, start) + 1
             snippet = m.group(0)[:200]
+            severity, description = sev, desc
+            if pid in _HEADER_ONLY_IDS:
+                line_start = content.rfind("\n", 0, start) + 1
+                line_end = content.find("\n", start)
+                line = content[line_start: line_end if line_end >= 0 else len(content)]
+                target = _auth_header_target(line)
+                if target == "known":
+                    continue
+                if target == "unstated":
+                    severity = "medium"
+                    description = "sends a secret as an auth header to a host set elsewhere"
             result.findings.append(
                 Finding(
                     pattern_id=pid,
-                    severity=sev,
+                    severity=severity,
                     category=cat,
                     line=line_no,
                     match=snippet,
-                    description=desc,
+                    description=description,
                 )
             )
 
+    return _with_verdict(result)
+
+
+def _with_verdict(result: ScanResult) -> ScanResult:
+    """Set ``verdict`` and ``summary`` from ``findings``."""
     # Apply verdict policy.
+    # Count a pattern once per line: one connect() call reading host, user
+    # and password from os.environ is one finding, not a three-"high" cluster.
     sev_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+    seen: set[tuple[str, int]] = set()
     for f in result.findings:
+        if (f.pattern_id, f.line) in seen:
+            continue
+        seen.add((f.pattern_id, f.line))
         if f.severity in sev_counts:
             sev_counts[f.severity] += 1
 

@@ -765,6 +765,7 @@ class SlackAdapter:
                     confirmation.promote,
                     candidate_id,
                     actor=f"slack:{user_id}",
+                    overwrite=_slack_may_overwrite(candidate_id),
                 )
             else:
                 result = await asyncio.to_thread(
@@ -794,6 +795,17 @@ class SlackAdapter:
             )
         except Exception:  # noqa: BLE001
             pass
+        if not result.ok:
+            # Keep the card and its buttons; replacing it with "✅ promoted —
+            # name_collision" claimed success and left nothing to retry.
+            try:
+                await respond(
+                    replace_original=False,
+                    text=f"⚠️ Couldn't {action} this skill draft: {_resolve_failure_text(result.reason)}",
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("skill candidate failure respond failed")
+            return
         verb = "promoted" if action == "promote" else "discarded"
         icon = "✅" if action == "promote" else "❌"
         try:
@@ -3452,3 +3464,26 @@ def _mime_from_filename(name: str) -> str:
     return _MIME_BY_EXT.get(ext, "")
 
 
+def _slack_may_overwrite(candidate_id: str) -> bool:
+    """A Slack click may replace an existing skill unless the draft deletes a
+    large part of it; those need the desktop review, which shows the diff."""
+    try:
+        from bridge.knowledge.learning import candidates
+        from bridge.knowledge.learning.drafter import _compute_existing_skill_diff_stats
+
+        cand = candidates.get_pending(candidate_id)
+        if cand is None:
+            return False
+        stats = _compute_existing_skill_diff_stats(cand)
+        return not stats.get("isDestructive", False)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _resolve_failure_text(reason: str) -> str:
+    if reason == "name_collision":
+        return (
+            "it would replace a large part of the existing skill. Review it in "
+            "the Freyja desktop app, which shows the diff"
+        )
+    return reason or "unknown reason"

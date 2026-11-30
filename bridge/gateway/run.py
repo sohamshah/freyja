@@ -3537,6 +3537,10 @@ class GatewayDaemon:
                     candidate_id,
                     actor="operator",
                     edits=edits,
+                    # The desktop sends overwrite when the draft amends an
+                    # existing skill. Dropping it here made every amendment
+                    # drafted in a Slack session fail as a name collision.
+                    overwrite=bool(cmd.get("overwrite") or False),
                 )
             else:
                 result = await asyncio.to_thread(

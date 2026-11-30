@@ -67,6 +67,13 @@ def archived_dir() -> Path:
     return skills_root() / ".archived"
 
 
+def expired_dir() -> Path:
+    """Drafts nobody reviewed in time. Kept, never deleted, but out of the
+    review queue and out of the negative library (an unreviewed draft is not
+    a rejection)."""
+    return skills_root() / ".expired"
+
+
 def events_path() -> Path:
     """Append-only telemetry file shared by every skill.
 

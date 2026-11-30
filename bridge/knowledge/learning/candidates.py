@@ -56,6 +56,7 @@ from bridge.knowledge.learning.paths import (
     candidates_dir,
     ensure_loop_dirs,
     rejected_dir,
+    skills_root,
 )
 
 logger = logging.getLogger(__name__)
@@ -94,6 +95,10 @@ class Candidate:
     tags: list[str]
     body: str
     skill_type: str = "build"   # "build" | "guard" | "reference" | "workflow"
+    #: sha256 of the skill's SKILL.md when this draft was written, "" for a
+    #: new skill. Promote refuses a draft whose skill changed since, because
+    #: the draft's body replaces the file and would undo those changes.
+    base_sha: str = ""
 
 
 # ── Serialization ──
@@ -118,6 +123,7 @@ def _candidate_to_dict(c: Candidate) -> dict[str, Any]:
         "rationale": c.rationale or "",
         "guard_verdict": c.guard_verdict,
         "guard_findings": list(c.guard_findings or []),
+        "base_sha": c.base_sha or "",
         "candidate": {
             "name": c.name,
             "description": c.description,
@@ -161,6 +167,7 @@ def _candidate_from_dict(data: dict[str, Any]) -> Candidate | None:
             triggers=list(inner.get("triggers") or []),
             tags=list(inner.get("tags") or []),
             body=str(inner.get("body") or ""),
+            base_sha=str(data.get("base_sha") or ""),
         )
     except (TypeError, ValueError) as exc:
         logger.warning("candidate.parse failed: %s", exc)
@@ -280,6 +287,10 @@ def list_pending() -> list[Candidate]:
     skipped (best-effort; the negative library should never block the
     happy path)."""
     out: list[Candidate] = []
+    try:
+        expire_old_pending()
+    except Exception:  # noqa: BLE001
+        logger.debug("candidate.expire sweep failed", exc_info=True)
     d = candidates_dir()
     if not d.exists():
         return out
@@ -333,18 +344,21 @@ def delete_pending(candidate_id: str) -> bool:
 # ── Negative library ──
 
 
+#: Rejection reasons that carry no information beyond "rejected".
+_GENERIC_REASONS = {"", "operator-rejected", "operator_rejected", "rejected"}
+
+
 def negative_library_excerpt(limit: int = 10) -> str:
-    """Render a short text excerpt of recently-rejected candidates.
+    """Recent operator rejections, rendered so the drafter can tell what was
+    unwanted.
 
-    The drafter prompt includes this verbatim so the model can avoid
-    re-proposing the same shape. Format is deliberately terse — one
-    line per rejection, ``- <name>: <rejection_reason>`` — so it fits
-    in the prompt budget even when the rejected directory is large.
+    Each line names the skill, whether the draft amended an existing skill
+    or proposed a new one, what it proposed (its description) and why the
+    drafter thought it was worth saving. "name: operator-rejected" alone told
+    the drafter nothing, and read as a ban on names of skills in daily use.
 
-    Sort order is rejected_at descending. Falls back to drafted_at if
-    the file pre-dates the rejection-metadata fields. Returns an empty
-    string when no rejections exist so the prompt builder can use the
-    result directly without a special-case.
+    Drafts the safety scan blocked are left out: the operator never saw them,
+    and nearly all were false alarms. Most recent first.
     """
     if limit <= 0:
         return ""
@@ -357,41 +371,95 @@ def negative_library_excerpt(limit: int = 10) -> str:
     except OSError:
         return ""
 
-    entries: list[tuple[int, str, str]] = []
+    def _clip(text: Any, n: int) -> str:
+        text = " ".join(str(text or "").split())
+        return text if len(text) <= n else text[: n - 1] + "…"
+
+    entries: list[tuple[int, str]] = []
     for path in paths:
         data = _read_yaml(path)
         if data is None:
+            continue
+        if data.get("rejected_by") == "guard" or data.get("rejection_reason") == "skills_guard_dangerous":
             continue
         ts = data.get("rejected_at") or data.get("drafted_at") or 0
         try:
             ts_int = int(ts)
         except (TypeError, ValueError):
             ts_int = 0
-        inner = data.get("candidate") or {}
-        name = ""
-        if isinstance(inner, dict):
-            name = str(inner.get("name") or "")
-        if not name:
-            name = str(data.get("candidate_id") or "")[:8]
-        reason = str(
-            data.get("rejection_reason")
-            or data.get("rationale")
-            or ""
-        ).strip()
-        # Collapse to one line so the prompt stays compact.
-        reason = reason.replace("\n", " ").replace("\r", " ").strip()
-        if len(reason) > 200:
-            reason = reason[:197] + "..."
-        entries.append((ts_int, name, reason))
+        inner = data.get("candidate") if isinstance(data.get("candidate"), dict) else {}
+        name = str(inner.get("name") or "") or str(data.get("candidate_id") or "")[:8]
+        exists = bool(name) and (skills_root() / name / "SKILL.md").exists()
+        kind = "amendment" if data.get("base_sha") or exists else "new skill"
+        when = time.strftime("%Y-%m-%d", time.localtime(ts_int / 1000)) if ts_int else "undated"
+        line = f"- {name} ({kind}, rejected {when})"
+        desc = _clip(inner.get("description"), 140)
+        if desc:
+            line += f": proposed \"{desc}\""
+        why = _clip(data.get("rationale"), 160)
+        if why:
+            line += f". Drafter's case: {why}"
+        reason = str(data.get("rejection_reason") or "").strip()
+        if reason.lower() not in _GENERIC_REASONS:
+            line += f". Operator's note: {_clip(reason, 160)}"
+        entries.append((ts_int, line))
 
     if not entries:
         return ""
-
     entries.sort(key=lambda e: e[0], reverse=True)
-    lines = []
-    for _ts, name, reason in entries[:limit]:
-        if reason:
-            lines.append(f"- {name}: {reason}")
-        else:
-            lines.append(f"- {name}")
-    return "\n".join(lines)
+    return "\n".join(line for _ts, line in entries[:limit])
+
+
+def expire_old_pending(max_age_days: int | None = None) -> int:
+    """Move drafts older than the review window to ``.expired/``.
+
+    A draft nobody reviewed for weeks is stale: the session it came from is
+    long over, and a draft that amends a skill was written against a version
+    the operator may have changed since. 54 drafts had piled up, the oldest
+    six months old. Files are moved, never deleted. Returns how many moved.
+    """
+    from bridge.knowledge.learning.constants import PENDING_DRAFT_TTL_DAYS
+    from bridge.knowledge.learning.paths import expired_dir
+
+    days = PENDING_DRAFT_TTL_DAYS if max_age_days is None else max_age_days
+    if days <= 0:
+        return 0
+    cutoff = _now_ms() - days * 24 * 60 * 60 * 1000
+    d = candidates_dir()
+    if not d.exists():
+        return 0
+    moved = 0
+    for path in sorted(d.glob("*.yaml")):
+        data = _read_yaml(path)
+        if data is None:
+            continue
+        try:
+            drafted = int(data.get("drafted_at") or 0)
+        except (TypeError, ValueError):
+            drafted = 0
+        if not drafted or drafted >= cutoff:
+            continue
+        try:
+            dest = expired_dir()
+            dest.mkdir(parents=True, exist_ok=True)
+            os.replace(path, dest / path.name)
+        except OSError:
+            logger.warning("candidate.expire failed path=%s", path)
+            continue
+        moved += 1
+        try:
+            from bridge.knowledge.learning import events
+
+            inner = data.get("candidate") if isinstance(data.get("candidate"), dict) else {}
+            events.append({
+                "event": events.EVENT_DISCARDED,
+                "skill": str(inner.get("name") or ""),
+                "candidate_id": str(data.get("candidate_id") or path.stem),
+                "actor": "auto",
+                "reason": "expired",
+            })
+        except Exception:  # noqa: BLE001
+            pass
+    if moved:
+        logger.info("candidate.expire moved=%d older_than_days=%d", moved, days)
+    return moved

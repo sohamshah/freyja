@@ -199,6 +199,23 @@ def promote(
             reason="name_collision",
         )
 
+    # A draft's body replaces SKILL.md. If the skill changed after the draft
+    # was written (another draft promoted, a hand edit), promoting it would
+    # silently undo that change. An operator who edited the body has taken
+    # charge of its content, so the check does not apply to them.
+    if (
+        target_dir.exists()
+        and "body" not in (edits or {})
+        and _skill_changed_since(cand, skill_path)
+    ):
+        logger.info("confirmation.promote stale_draft name=%s id=%s", name, candidate_id)
+        return PromotionResult(
+            ok=False,
+            candidate_id=candidate_id,
+            skill_path=None,
+            reason=STALE_DRAFT_REASON,
+        )
+
     # If the operator edited any guarded field (name, description, body)
     # re-run Skills Guard on the edited content. The drafter scanned the
     # original, but edits could introduce malicious patterns the original
@@ -295,6 +312,29 @@ def promote(
 
 
 # ── Discard ──
+
+
+STALE_DRAFT_REASON = (
+    "the skill changed after this draft was written, so promoting it would "
+    "undo those changes. Discard it, or edit it and promote again"
+)
+
+
+def _skill_changed_since(cand: candidates.Candidate, skill_path: Path) -> bool:
+    """True when ``skill_path`` differs from what the draft was written
+    against. Drafts from before base hashes were recorded fall back to the
+    file's modification time."""
+    if not skill_path.is_file():
+        return False
+    try:
+        if cand.base_sha:
+            import hashlib
+
+            current = hashlib.sha256(skill_path.read_bytes()).hexdigest()
+            return current != cand.base_sha
+        return skill_path.stat().st_mtime * 1000 > cand.drafted_at + 1000
+    except OSError:
+        return False
 
 
 def discard(
