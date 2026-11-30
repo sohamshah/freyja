@@ -17356,7 +17356,8 @@ async def _handle_command(state: _BridgeState, cmd: dict[str, Any]) -> None:
             harness_session_id=cmd.get("harnessSessionId"),
         )
         # The app's total, for a transcript saved before it kept its own.
-        sess.seed_usage_totals({"cost_usd": cmd.get("totalCost")})
+        if cmd.get("totalCost"):
+            sess.seed_usage_totals({"cost_usd": cmd.get("totalCost")})
         # Restore the kanban autopilot flag from the renderer's
         # persisted slice. Without this, a bridge restart leaves
         # ``auto_dispatch_enabled=False`` for every session even if the
@@ -17470,7 +17471,8 @@ async def _handle_command(state: _BridgeState, cmd: dict[str, Any]) -> None:
             coordination_strategy=cmd.get("coordinationStrategy"),
         )
         # As switch_session: a restart's first message restores it too.
-        sess.seed_usage_totals({"cost_usd": cmd.get("totalCost")})
+        if cmd.get("totalCost"):
+            sess.seed_usage_totals({"cost_usd": cmd.get("totalCost")})
         context_summary = cmd.get("contextSummary")
         if isinstance(context_summary, str) and context_summary:
             await _inject_legacy_context_summary(sess, context_summary)
