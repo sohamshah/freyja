@@ -11,7 +11,10 @@ Both checks are local and take microseconds:
 
   · DarkWake: IOKit's system capabilities, the letters pmset prints for
     each wake ("CDNVA" for a full wake, "CDNP" for a DarkWake). A
-    DarkWake has no graphics.
+    DarkWake has no graphics, and a Mac on its way to sleep no CPU: read
+    as the Mac went back to sleep, the capabilities were not a DarkWake's,
+    and runs started then (the Routing radar, Nov 27 to 29, each claimed
+    within two seconds of pmset's "Entering Sleep").
   · Offline: SystemConfiguration's reachability of the internet. It reads
     the routing state and sends no packet.
 
@@ -45,18 +48,27 @@ _CONNECTION_ON_DEMAND = 1 << 5
 
 def why_runs_wait() -> str | None:
     """Why a due run should not start yet, or None when it can."""
-    if dark_wake_from(_system_capabilities()):
-        return "the Mac is in DarkWake"
+    asleep = asleep_from(_system_capabilities())
+    if asleep is not None:
+        return asleep
     flags = _internet_reachability()
     if flags is not None and not online_from(flags):
         return "the network is unreachable"
     return None
 
 
-def dark_wake_from(capabilities: int) -> bool:
-    """True when ``capabilities`` (0 if unknown) are those of a DarkWake:
-    the CPU runs, graphics do not."""
-    return bool(capabilities & _CAPABILITY_CPU) and not capabilities & _CAPABILITY_VIDEO
+def asleep_from(capabilities: int | None) -> str | None:
+    """Why a Mac with these system ``capabilities`` cannot run jobs: it is
+    going to sleep (no CPU) or in DarkWake (the CPU runs, graphics do
+    not). None when it is fully awake, or the capabilities are unknown
+    (None)."""
+    if capabilities is None:
+        return None
+    if not capabilities & _CAPABILITY_CPU:
+        return "the Mac is going to sleep"
+    if not capabilities & _CAPABILITY_VIDEO:
+        return "the Mac is in DarkWake"
+    return None
 
 
 def online_from(flags: int) -> bool:
@@ -71,14 +83,15 @@ def online_from(flags: int) -> bool:
     )
 
 
-def _system_capabilities() -> int:
+def _system_capabilities() -> int | None:
+    """IOKit's system capabilities now, or None when they cannot be read."""
     libs = _libraries()
     if libs is None:
-        return 0
+        return None
     try:
         return int(libs["iokit"].IOPMConnectionGetSystemCapabilities())
     except Exception:  # noqa: BLE001
-        return 0
+        return None
 
 
 class _SockaddrIn(ctypes.Structure):

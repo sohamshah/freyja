@@ -249,36 +249,6 @@ async def test_other_stopped_jobs_stay_stopped_after_a_boot(hand_off):
 # ─── runs wait while the Mac is in DarkWake or offline ────────────────
 
 
-async def test_a_due_job_waits_while_the_mac_cannot_run_it(monkeypatch):
-    fired: list[str] = []
-
-    async def fire(_service, job, **_kw):
-        fired.append(job.id)
-        return RunRecord(run_id="run_x", job_id=job.id, job_name=job.name,
-                         started_at=time.time(), status="succeeded")
-
-    monkeypatch.setattr(runtime, "fire_job", fire)
-    reason = ["the Mac is in DarkWake"]
-    monkeypatch.setattr(service_mod, "why_runs_wait", lambda: reason[0])
-    owner = SchedulerService(SimpleNamespace())
-    await owner.start()
-    # The 06:00 slot comes while the owner runs, the Mac in DarkWake.
-    job = _briefer()
-    job.next_fire_at = time.time() - 1
-    save_job(job)
-    try:
-        await asyncio.sleep(1.2)
-        assert fired == []
-        assert load_job(job.id).next_fire_at < time.time()
-
-        reason[0] = None
-        await asyncio.sleep(1.5)
-    finally:
-        await owner.stop()
-
-    assert fired == [job.id]
-
-
 @pytest.fixture
 def cannot_run(monkeypatch):
     """A Mac read as in DarkWake for good, with a clock of the time it is
@@ -305,6 +275,36 @@ def _due(job: JobRecord) -> JobRecord:
 async def _tick(service: SchedulerService) -> None:
     await service._tick()
     await asyncio.sleep(0.1)  # the claims and fires it started
+
+
+async def test_a_due_job_starts_once_the_mac_has_stayed_awake(cannot_run, monkeypatch):
+    reason = ["the Mac is in DarkWake"]
+    monkeypatch.setattr(service_mod, "why_runs_wait", lambda: reason[0])
+    service = SchedulerService(SimpleNamespace())
+    # The 06:00 slot comes while the Mac is in DarkWake.
+    job = _due(_briefer())
+    await _tick(service)
+    assert cannot_run.fired == []
+    assert load_job(job.id).next_fire_at < time.time()
+
+    # It reads awake for a moment as it goes back to sleep, then wakes in
+    # DarkWake again: the run did not start in that moment.
+    reason[0] = None
+    await _tick(service)
+    reason[0] = "the Mac is in DarkWake"
+    cannot_run.awake += 60
+    await _tick(service)
+    assert cannot_run.fired == []
+
+    # Fully awake: the run starts once the Mac has stayed so.
+    reason[0] = None
+    await _tick(service)
+    cannot_run.awake += 10
+    await _tick(service)
+    assert cannot_run.fired == []
+    cannot_run.awake += 20
+    await _tick(service)
+    assert cannot_run.fired == [job.id]
 
 
 async def test_a_due_job_runs_anyway_once_it_has_waited_half_an_hour(cannot_run):
@@ -354,6 +354,8 @@ async def test_a_new_wait_starts_from_nothing(cannot_run, monkeypatch):
     cannot_run.awake += 29 * 60
     reason[0] = None
     await _tick(service)
+    cannot_run.awake += 30
+    await _tick(service)
     assert cannot_run.fired == [job.id]
 
     # Its next run comes due in DarkWake again.
@@ -365,14 +367,15 @@ async def test_a_new_wait_starts_from_nothing(cannot_run, monkeypatch):
     assert cannot_run.fired == [job.id]
 
 
-def test_dark_wake_is_a_wake_without_graphics():
+def test_dark_wake_is_a_wake_without_graphics_and_sleep_one_without_a_cpu():
     from bridge.scheduler import machine
 
     full_wake = 0x1F  # CPU, video, audio, network, disk: pmset's "CDNVA"
     dark_wake = 0x39  # CPU, disk, network, push service: pmset's "CDNP"
-    assert not machine.dark_wake_from(full_wake)
-    assert machine.dark_wake_from(dark_wake)
-    assert not machine.dark_wake_from(0)  # unknown
+    assert machine.asleep_from(full_wake) is None
+    assert machine.asleep_from(dark_wake) == "the Mac is in DarkWake"
+    assert machine.asleep_from(0) == "the Mac is going to sleep"
+    assert machine.asleep_from(None) is None  # unknown
 
 
 def test_reachability_flags():
@@ -388,7 +391,9 @@ def test_reachability_flags():
 def test_the_checks_run_on_this_machine():
     from bridge.scheduler import machine
 
-    assert machine.why_runs_wait() in (None, "the Mac is in DarkWake", "the network is unreachable")
+    assert machine.why_runs_wait() in (
+        None, "the Mac is in DarkWake", "the Mac is going to sleep", "the network is unreachable",
+    )
 
 
 # ─── a job stopped for real errors tells someone ──────────────────────

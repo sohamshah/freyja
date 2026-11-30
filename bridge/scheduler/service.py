@@ -194,6 +194,15 @@ _FAILURE_WINDOW_RUNS = (
 # retried without counting.
 _RUNS_WAIT_AT_MOST_SECONDS = 30 * 60
 
+# After such a wait, due runs start once the Mac has read as awake and
+# online this long, counted while it is awake. Read as it went back to
+# sleep, the Mac looked awake for a moment, and the runs started then went
+# on in its minute-long maintenance wakes: the Routing radar three nights
+# in a row, each claimed within two seconds of pmset's "Entering Sleep".
+# time.monotonic() stops while the Mac sleeps, so a moment like that never
+# adds up to this.
+_AWAKE_BEFORE_RUNS_SECONDS = 30
+
 # A fire the gateway or the app refused, or that never reached it, is
 # due again, and handed again on the loop's next look. Back again, it waits
 # a second more, twice as long each time after, at most a minute. Handed
@@ -295,6 +304,9 @@ class SchedulerService:
         self._sessions_in_runs: Counter[str] = Counter()
         # Why due runs wait right now (DarkWake, offline), or None.
         self._runs_wait_for: str | None = None
+        # When the Mac first read as able to run jobs again after a wait, by
+        # time.monotonic(); None while it cannot (_AWAKE_BEFORE_RUNS_SECONDS).
+        self._able_since: float | None = None
         # When each due job began to wait for the Mac, by time.monotonic().
         self._waiting_since: dict[str, float] = {}
         # Each job's last fire handed to the gateway or the app: its slot,
@@ -640,6 +652,16 @@ class SchedulerService:
         # online, or once they have waited too long; a run that starts late
         # says so.
         reason = why_runs_wait()
+        if reason is None and self._runs_wait_for is not None:
+            now = time.monotonic()
+            if self._able_since is None:
+                self._able_since = now
+            if now - self._able_since < _AWAKE_BEFORE_RUNS_SECONDS:
+                # Not yet: the wait goes on, as it would for the reason
+                # read last.
+                reason = self._runs_wait_for
+        else:
+            self._able_since = None
         if reason is not None:
             if reason != self._runs_wait_for:
                 logger.info("%d due job(s) wait: %s", len(candidates), reason)
@@ -656,6 +678,7 @@ class SchedulerService:
         elif self._runs_wait_for is not None:
             logger.info("due jobs start: the wait is over (%s)", self._runs_wait_for)
             self._runs_wait_for = None
+            self._able_since = None
             self._waiting_since.clear()
         for job_id in candidates:
             asyncio.create_task(

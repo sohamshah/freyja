@@ -212,6 +212,7 @@ async def test_fire_all_drops_slots_older_than_a_week(fired):
 async def test_a_skip_job_waiting_for_the_mac_keeps_its_run_through_a_restart(fired, monkeypatch):
     reason = ["the Mac is in DarkWake"]
     monkeypatch.setattr(service_mod, "why_runs_wait", lambda: reason[0])
+    monkeypatch.setattr(service_mod, "_AWAKE_BEFORE_RUNS_SECONDS", 0)
     gateway = SchedulerService(SimpleNamespace())
     await gateway.start()
     # 09:00 comes while the Mac is in DarkWake: the run waits.
