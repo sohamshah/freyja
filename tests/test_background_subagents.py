@@ -96,6 +96,44 @@ def test_memo_for_finished_child_carries_report_and_siblings():
     assert memo.as_user_block() == memo.content.strip()
 
 
+@pytest.mark.parametrize("worked_after_the_message", [False, True])
+def test_memo_after_a_report_sent_as_its_last_step_points_to_it(worked_after_the_message):
+    # A sub-agent sent its report with talk, then said it again as its
+    # closing reply, and the memo repeated it seconds later: the parent read
+    # it twice, the second time after it had already acted on it.
+    from engine.types import Message, ToolCall
+
+    reg = SubAgentRegistry()
+    done = _record(reg, "sub_a", label="log digger")
+    done.parent_session_id = "session-parent"
+    steps = [
+        Message(role="user", content="dig into the logs"),
+        Message(role="assistant", content="", tool_calls=[
+            ToolCall(id="c1", name="talk", arguments={"to": "parent", "content": "Leak in pool.py:88."}),
+        ]),
+        Message(role="tool_result", tool_call_id="c1",
+                content="'parent' (session-parent): delivered (msg id=ab12cd34)"),
+    ]
+    if worked_after_the_message:
+        steps += [
+            Message(role="assistant", content="", tool_calls=[
+                ToolCall(id="c2", name="bash", arguments={"command": "pytest"}),
+            ]),
+            Message(role="tool_result", tool_call_id="c2", content="3 passed"),
+        ]
+    done.final_messages = steps + [Message(role="assistant", content="The leak is in pool.py:88.")]
+    reg.mark_done("sub_a", "The leak is in pool.py:88.", SubAgentState.DONE)
+
+    memo = build_subagent_memo(done, still_running=[])
+
+    if worked_after_the_message:
+        assert "The leak is in pool.py:88." in memo.content
+    else:
+        assert "The leak is in pool.py:88." not in memo.content
+        assert "message it sent you (msg id ab12cd34)" in memo.content
+        assert "`subagents result id=sub_a`" in memo.content
+
+
 def test_memo_for_failed_and_stopped_children():
     reg = SubAgentRegistry()
     failed = _record(reg, "sub_f")

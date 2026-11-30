@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
@@ -2979,7 +2980,19 @@ def build_subagent_memo(
         lines.append("Files it produced: " + ", ".join(f"`{p}`" for p in shown) + more)
 
     text = neutralize_control_tags(str(record.result or "").strip())
-    if state == "done":
+    sent = _report_sent_to_parent(record) if state == "done" else None
+    if sent is not None:
+        # Its report reached the parent a moment ago as that message, and
+        # its closing reply says it again. Repeated here, the parent read
+        # it twice, the second time after it had acted on the first.
+        lines.append("")
+        lines.append(
+            f"Its last step was the message it sent you ({sent}): that was "
+            "its report, so it is not repeated here. Its closing reply is in "
+            f"`subagents result id={record.id}`, if that message left "
+            "something out."
+        )
+    elif state == "done":
         if text:
             body = text[:MEMO_SUMMARY_CHARS]
             lines.append("")
@@ -3040,6 +3053,42 @@ def build_subagent_memo(
             "stillRunning": len(running),
         },
     )
+
+
+def _report_sent_to_parent(record: SubAgentRecord) -> str | None:
+    """How to name the message a finished sub-agent sent its parent as its
+    last step ("msg id ..."), when its run ended with that talk call and its
+    closing reply: the talk was its report. None when it did anything else
+    after the message (its closing reply then carries work the message did
+    not), or the message did not reach the parent."""
+    messages = list(getattr(record, "final_messages", None) or [])
+    parent = getattr(record, "parent_session_id", "") or ""
+    i = len(messages) - 1
+    while i >= 0 and getattr(messages[i], "role", None) == "assistant" and not messages[i].tool_calls:
+        i -= 1
+    results: dict[str, str] = {}
+    while i >= 0 and getattr(messages[i], "role", None) == "tool_result":
+        results[str(messages[i].tool_call_id or "")] = messages[i].get_text()
+        i -= 1
+    if i < 0 or getattr(messages[i], "role", None) != "assistant" or not messages[i].tool_calls:
+        return None
+    msg_ids: list[str] = []
+    for call in messages[i].tool_calls:
+        to = (call.arguments or {}).get("to") if call.name == "talk" else None
+        targets = [to] if isinstance(to, str) else list(to or [])
+        if not targets or any(str(t).strip() not in ("parent", parent) for t in targets):
+            return None
+        result = results.get(str(call.id), "")
+        if not result or any(bad in result for bad in _NOT_DELIVERED):
+            return None
+        found = re.search(r"msg id=([0-9a-f]+)", result)
+        if found:
+            msg_ids.append(found.group(1))
+    return f"msg id {', '.join(msg_ids)}" if msg_ids else "a message"
+
+
+# What a talk result says when its message did not reach the recipient.
+_NOT_DELIVERED = ("not delivered", "failed", "unresolved", "not found")
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────
