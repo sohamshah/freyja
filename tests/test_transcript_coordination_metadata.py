@@ -37,6 +37,7 @@ def test_save_transcript_stamps_coordination_strategy_and_keeps_existing_metadat
         _held_elsewhere=None,
         _usage_totals=lambda: {"cost_usd": 1.5},
         _auto_rename_attempted=True,
+        turn_counter=12,
     )
 
     # Call the unbound method against the stub: exactly the stamping logic,

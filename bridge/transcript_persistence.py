@@ -1135,6 +1135,31 @@ def _events_path(session_id: str) -> Path:
     return SESSIONS_DIR / f"{safe}.events.jsonl"
 
 
+# A "turn-N" id as a JSON value (json.dumps writes `"key": "value"`); the same
+# text quoted inside a string value is escaped and does not match.
+_TURN_ID_VALUE = re.compile(rb'": "turn-(\d+)"')
+
+
+def highest_turn_number(session_id: str) -> int:
+    """The highest N of the ``turn-N`` ids in the session's event log, or 0.
+    The log holds every turn id the session emitted, the id of a turn that
+    ended before it could save its transcript included. It is read in chunks:
+    a long session's log passes 100 MB."""
+    best = 0
+    tail = b""
+    try:
+        with open(_events_path(session_id), "rb") as fh:
+            while chunk := fh.read(1 << 22):
+                buf = tail + chunk
+                for match in _TURN_ID_VALUE.finditer(buf):
+                    best = max(best, int(match.group(1)))
+                # An id cut by the chunk's end matches in the next buffer.
+                tail = buf[-32:]
+    except OSError:
+        return best
+    return best
+
+
 def _journal_path(session_id: str, suffix: str) -> Path:
     # Mirrors bridge.task_journal.journal_path / kanban_journal.journal_path
     # (which STRIP invalid chars). Kept local so this module doesn't import

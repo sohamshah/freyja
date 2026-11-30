@@ -6214,7 +6214,8 @@ class _BridgeSession:
         self.memory_store = None
         self.skill_store = None
         self.permission_handler = None
-        self.turn_counter = 0
+        # turn_counter carries on: turn ids must not repeat in a session
+        # (see _continue_turn_ids).
         self.current_tool_id = None
         self.current_turn_id = None
         # Wm-trigger debounce/flight state is per-session — clear it but
@@ -6263,6 +6264,30 @@ class _BridgeSession:
         self._turn_text_parts = []
         self._turn_text_mark = 0
 
+    async def _continue_turn_ids(self, data: dict[str, Any] | None) -> None:
+        """Number this runtime's turns on from the highest the session used.
+
+        Turn ids key a turn's events: its turn_complete and llm_call_metric
+        rows, a stop aimed at it, a scheduled run's cost, the dashboard's
+        per-turn spend. Each new runtime (an app or gateway restart, a
+        restore) counted from turn-1 again, so ids repeated within a session.
+        The saved transcript keeps the count; the event log has every id the
+        session emitted, that of a turn killed before it saved included, and
+        the ids of sessions saved before the count was. ``data`` is the
+        loaded transcript file, or None."""
+        from bridge.transcript_persistence import highest_turn_number
+
+        metadata = data.get("metadata") if isinstance(data, dict) else None
+        saved = metadata.get("turn_counter") if isinstance(metadata, dict) else None
+        try:
+            used = await asyncio.to_thread(highest_turn_number, self.id)
+        except Exception as exc:  # noqa: BLE001
+            log("warn", f"reading the turn ids of {self.id} failed: {exc}")
+            used = 0
+        self.turn_counter = max(
+            self.turn_counter, used, saved if isinstance(saved, int) else 0,
+        )
+
     async def try_restore_transcript(self) -> bool:
         """Attempt to restore engine transcript from disk.
 
@@ -6289,12 +6314,15 @@ class _BridgeSession:
         # transcript noise so the diagnostics pane stays clean.
         if self.runtime != "native":
             await self.initialize()
+            data = load_transcript(self.id)
+            await self._continue_turn_ids(data)
             # Its engine session starts empty here, so its next turn read
             # as the first exchange and titled the session again.
-            self._restore_title_decision(load_transcript(self.id))
+            self._restore_title_decision(data)
             return False
 
         data = load_transcript(self.id)
+        await self._continue_turn_ids(data)
         if data is None:
             emit(
                 {
@@ -7581,6 +7609,8 @@ class _BridgeSession:
             data.setdefault("metadata", {})["usage_totals"] = self._usage_totals()
             # And whether it was titled, which a restore keeps.
             data.setdefault("metadata", {})["auto_titled"] = bool(self._auto_rename_attempted)
+            # And the last turn's number, which a restore numbers on from.
+            data.setdefault("metadata", {})["turn_counter"] = self.turn_counter
             save_transcript(self.id, data)
         except Exception as exc:
             log("warn", f"failed to save transcript for {self.id}: {exc}")
