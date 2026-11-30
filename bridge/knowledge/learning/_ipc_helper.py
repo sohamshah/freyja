@@ -298,14 +298,13 @@ def _candidate_diff(candidate_id: str) -> dict[str, Any]:
     if not safe:
         return {"ok": False, "error": "invalid skill name"}
     skill_path = skills_root() / safe / "SKILL.md"
-    new_text = render_skill_md(c)
     if not skill_path.exists():
         # No existing skill — the "diff" is the whole new SKILL.md, but
         # render as a single +-block.
         return {
             "ok": True,
             "exists": False,
-            "candidateBody": new_text,
+            "candidateBody": render_skill_md(c),
             "existingBody": "",
             "unifiedDiff": "",
         }
@@ -313,6 +312,8 @@ def _candidate_diff(candidate_id: str) -> dict[str, Any]:
         existing_text = skill_path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         return {"ok": False, "error": f"read existing failed: {exc!r}"}
+    # Promote keeps the existing file's other frontmatter keys; so does the diff.
+    new_text = render_skill_md(c, existing_text)
     diff_lines = list(
         difflib.unified_diff(
             existing_text.splitlines(),

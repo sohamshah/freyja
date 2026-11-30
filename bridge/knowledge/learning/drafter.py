@@ -225,7 +225,7 @@ def _compute_existing_skill_diff_stats(candidate: Any) -> dict[str, Any]:
         existing_text = skill_path.read_text(encoding="utf-8", errors="replace")
         # Render the candidate as the full SKILL.md (with assembled
         # frontmatter) — this is what will land on disk on promote.
-        new_text = render_skill_md(candidate)
+        new_text = render_skill_md(candidate, existing_text)
         old_lines = existing_text.splitlines()
         new_lines = new_text.splitlines()
         added = 0

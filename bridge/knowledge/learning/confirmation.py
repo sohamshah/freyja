@@ -253,7 +253,10 @@ def promote(
                 reason="guard_dangerous_after_edit",
             )
 
-    body_text = render_skill_md(edited)
+    # Frontmatter keys the draft doesn't set (license, allowed-tools, …)
+    # carry over from the SKILL.md it replaces.
+    existing = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
+    body_text = render_skill_md(edited, existing)
 
     try:
         _atomic_write_skill_md(skill_path, body_text)
@@ -533,8 +536,66 @@ def _yaml_scalar(value: str) -> str:
     return s
 
 
-def render_skill_md(c: candidates.Candidate) -> str:
+_FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][\w.\-]*)\s*:")
+
+
+def _frontmatter_blocks(text: str) -> list[tuple[str | None, list[str]]]:
+    """A SKILL.md's frontmatter as ``(key, lines)`` blocks, in file order.
+
+    A key's block holds the lines that continue it (list items, an
+    indented ``>`` or ``|`` scalar, blank lines, comments). Lines before
+    the first key come back under ``None``. Empty when there is no
+    frontmatter.
+    """
+    lines = (text or "").split("\n")
+    if not lines or lines[0].strip() != "---":
+        return []
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None:
+        return []
+    blocks: list[tuple[str | None, list[str]]] = []
+    for line in lines[1:end]:
+        m = _FRONTMATTER_KEY_RE.match(line)
+        if m:
+            blocks.append((m.group(1), [line]))
+        elif blocks:
+            blocks[-1][1].append(line)
+        else:
+            blocks.append((None, [line]))
+    return blocks
+
+
+def _merge_frontmatter(drafted: list[tuple[str, str]], existing: str) -> list[str]:
+    """Frontmatter lines for a draft promoted over the ``existing`` SKILL.md.
+
+    The keys the draft sets take its values. Every other key of the
+    existing file (``license``, ``allowed-tools``, a description the
+    draft left empty, …) is kept as written. The existing keys keep their
+    order, a drafted key takes the place of the one it replaces, and new
+    keys follow at the end.
+    """
+    values = dict(drafted)
+    out: list[str] = []
+    placed: set[str] = set()
+    for key, block in _frontmatter_blocks(existing):
+        if key not in values:
+            out.extend(block)
+        elif key not in placed:
+            out.extend(values[key].split("\n"))
+            placed.add(key)
+    for key, value in drafted:
+        if key not in placed:
+            out.extend(value.split("\n"))
+    return out
+
+
+def render_skill_md(c: candidates.Candidate, existing: str = "") -> str:
     """Render a candidate as a SKILL.md document.
+
+    ``existing`` is the SKILL.md the draft replaces, if any: the
+    frontmatter keys the draft does not set are carried over from it
+    (``_merge_frontmatter``), so promoting an amendment keeps keys this
+    module doesn't know about.
 
     Frontmatter keys mirror what ``skill_store._parse_skill_md`` reads:
     ``name``, ``description``, ``type``, ``triggers``, ``tags``,
@@ -557,26 +618,25 @@ def render_skill_md(c: candidates.Candidate) -> str:
     the ``---`` delimiter the parser uses. A trailing newline keeps the
     file POSIX-clean.
     """
-    lines = ["---"]
-    lines.append(f"name: {_yaml_scalar(c.name)}")
+    drafted: list[tuple[str, str]] = [("name", f"name: {_yaml_scalar(c.name)}")]
 
     desc = _yaml_scalar(c.description)
     if desc:
-        lines.append(f"description: {desc}")
+        drafted.append(("description", f"description: {desc}"))
 
-    lines.append(f"type: {_yaml_scalar(c.skill_type or 'build')}")
+    drafted.append(("type", f"type: {_yaml_scalar(c.skill_type or 'build')}"))
 
     # Triggers / tags always emitted (even when empty) so the parser
     # produces a consistent metadata shape and downstream filters can
     # rely on the keys being present.
-    lines.append(f"triggers:{_yaml_list(list(c.triggers or []))}")
-    lines.append(f"tags:{_yaml_list(list(c.tags or []))}")
+    drafted.append(("triggers", f"triggers:{_yaml_list(list(c.triggers or []))}"))
+    drafted.append(("tags", f"tags:{_yaml_list(list(c.tags or []))}"))
 
     # Provenance: the source field is operator-readable telemetry —
     # tells future readers "this came from the skill-learning loop on
     # session X" rather than from a hand-authored library.
     source = f"freyja-drafter:{c.source_session_id}" if c.source_session_id else "freyja-drafter"
-    lines.append(f"source: {_yaml_scalar(source)}")
+    drafted.append(("source", f"source: {_yaml_scalar(source)}"))
 
     # Confidence + extended provenance (flat keys so the line-oriented
     # parser sees them). ``experimental`` is the right starting bucket
@@ -584,12 +644,12 @@ def render_skill_md(c: candidates.Candidate) -> str:
     # promote action, but real-world outcome signal (clean / cited /
     # correction events from the watcher) is what eventually moves the
     # skill to ``validated`` in a future phase.
-    lines.append("confidence: experimental")
-    lines.append("created_by: agent")
-    lines.append("created_from: freyja-drafter")
-    lines.append(f"created_at: {int(time.time() * 1000)}")
+    drafted.append(("confidence", "confidence: experimental"))
+    drafted.append(("created_by", "created_by: agent"))
+    drafted.append(("created_from", "created_from: freyja-drafter"))
+    drafted.append(("created_at", f"created_at: {int(time.time() * 1000)}"))
 
-    lines.append("---")
+    lines = ["---", *_merge_frontmatter(drafted, existing), "---"]
 
     body = (c.body or "").rstrip()
     if body:

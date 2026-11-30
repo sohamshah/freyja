@@ -473,6 +473,41 @@ def test_confirmation_overwrite_replaces_existing_skill_md(tmp_freyja_home):
     assert (sibling / "guide.md").read_text() == "preserve me"
 
 
+def test_promote_keeps_frontmatter_keys_the_draft_does_not_set(tmp_freyja_home):
+    """An amendment rewrites the keys it drafts and keeps every other key of
+    the SKILL.md it replaces, in place (a skill lost its `license` this way).
+    The diff preview shows the file promote writes."""
+    from bridge.knowledge.learning import confirmation
+    from bridge.knowledge.learning._ipc_helper import _candidate_diff
+    from bridge.knowledge.learning.paths import skills_root
+
+    skill = skills_root() / "licensed-skill"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: licensed-skill\nlicense: MIT\ndescription: >\n  Folded text\n"
+        "  over two lines.\nallowed-tools:\n  - Read\n  - Bash\ntags: [old]\n---\nold body\n"
+    )
+    c = _candidate_with(name="licensed-skill", description="", tags=["new"], body="new body")
+    preview = _candidate_diff(c.candidate_id)["candidateBody"]
+    res = confirmation.promote(c.candidate_id, overwrite=True)
+    assert res.ok, res.reason
+    md = res.skill_path.read_text()
+    head = md.split("\n---\n")[0].splitlines()[1:]
+    assert [line.split(":")[0] for line in head if not line.startswith(" ")] == [
+        "name", "license", "description", "allowed-tools", "tags",
+        "type", "triggers", "source", "confidence", "created_by", "created_from", "created_at",
+    ]
+    # The draft left the description empty, so the folded one stays.
+    assert "license: MIT" in head and "  over two lines." in head and "  - Bash" in head
+    assert "  - new" in head and "tags: [old]" not in head
+    assert "new body" in md and "old body" not in md
+
+    def stamped(text):
+        return [line for line in text.splitlines() if not line.startswith("created_at:")]
+
+    assert stamped(preview) == stamped(md)
+
+
 def test_promote_refuses_names_that_escape_or_misformat(tmp_freyja_home):
     """C6: neither operator edits nor the drafter's name may escape
     skills_root; control chars, uppercase and whitespace are rejected too."""
