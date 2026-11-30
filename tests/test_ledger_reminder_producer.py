@@ -35,7 +35,9 @@ def _fake(tmp_path):
     fake._ledger_ground_truth = _BridgeSession._ledger_ground_truth.__get__(fake)
     fake._last_assistant_text = _BridgeSession._last_assistant_text  # staticmethod
     fake._claim_turn_started_ms = _BridgeSession._claim_turn_started_ms  # staticmethod
-    fake._emit_forgetting_telemetry = lambda n, claim="": fake.forgetting_calls.append((n, claim))
+    fake._emit_forgetting_telemetry = lambda n, claim="", scope="session": (
+        fake.forgetting_calls.append((n, claim, scope))
+    )
     return fake, led
 
 
@@ -99,7 +101,7 @@ def test_forgetting_correction_fires_once_on_a_disowning_claim(tmp_path):
     assert "ledger records" in out
     # The triggering sentence is quoted to the agent and carried to the card.
     assert f'"{claim}"' in out
-    assert fake.forgetting_calls == [(1, claim)]
+    assert fake.forgetting_calls == [(1, claim, "session")]
     # Same tool-call index: flagged only once.
     assert fake._build_forgetting_correction() is None
 
@@ -132,6 +134,8 @@ def test_a_read_only_report_is_checked_against_the_turn_it_ends(tmp_path):
     ]
     out = fake._build_forgetting_correction()
     assert out is not None and "in that turn" in out and "widget_tools.py" in out
+    # The card says the same: the turn was checked, not the session.
+    assert fake.forgetting_calls[-1] == (1, report, "turn")
 
 
 def test_ledger_ground_truth_render(tmp_path):

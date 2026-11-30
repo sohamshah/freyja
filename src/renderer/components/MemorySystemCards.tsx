@@ -120,6 +120,9 @@ export function InlineForgetting({ eventId }: { eventId: string }) {
   const rawCount = details?.effect_count ?? (details as { effectCount?: number })?.effectCount
   const count = typeof rawCount === 'number' ? rawCount : undefined
   const claim = typeof details?.claim === 'string' ? details.claim.trim() : ''
+  // What the ledger was checked over: the turn a read-only report ended, or
+  // the whole session (older events carry no scope).
+  const where = details?.scope === 'turn' ? 'in that turn' : 'this session'
 
   // No count → let the default chip handle it. The card has nothing
   // load-bearing to say without the ground-truth number.
@@ -154,7 +157,7 @@ export function InlineForgetting({ eventId }: { eventId: string }) {
         <StatusPip status="blocked" className="mt-[5px]" />
         <span className="min-w-0 flex-1 font-mono text-[10.5px] leading-[1.5] text-fg-0">
           but you took{' '}
-          <span className="tabular-nums">{count}</span> {plural(count)} this session
+          <span className="tabular-nums">{count}</span> {plural(count)} {where}
           {effects.length > 0 ? ':' : '.'}
         </span>
       </div>

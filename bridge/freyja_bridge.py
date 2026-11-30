@@ -13742,7 +13742,9 @@ class _BridgeSession:
         claim = str(found)
         if len(claim) > 200:
             claim = claim[:199].rstrip() + "…"
-        self._emit_forgetting_telemetry(len(effects), claim)
+        self._emit_forgetting_telemetry(
+            len(effects), claim, scope="turn" if since is not None else "session"
+        )
         names = "; ".join(str(r.get("summary") or "") for r in effects[:5] if r.get("summary"))
         scope = "in that turn" if since is not None else "this session"
         return (
@@ -13812,7 +13814,12 @@ class _BridgeSession:
             return ""
         return ""
 
-    def _emit_forgetting_telemetry(self, effect_count: int, claim: str = "") -> None:
+    def _emit_forgetting_telemetry(
+        self, effect_count: int, claim: str = "", scope: str = "session"
+    ) -> None:
+        """``scope`` is what the ledger was checked over: "turn" (the turn
+        a read-only report ended) or "session"."""
+        where = "in that turn" if scope == "turn" else "this session"
         try:
             from bridge.compaction_telemetry import append_telemetry
             append_telemetry({
@@ -13821,6 +13828,7 @@ class _BridgeSession:
                 "effect_count": effect_count,
                 "tool_call_index": self._tool_call_index,
                 "claim": claim,
+                "scope": scope,
             })
         except Exception:
             log("debug", "forgetting telemetry failed")
@@ -13832,9 +13840,9 @@ class _BridgeSession:
                 "sessionId": self.id,
                 "subtype": "forgetting_detected",
                 "message": (
-                    f"Self-model check: a message implied no changes this "
-                    f"session, but the ledger records {effect_count} action(s) "
-                    f"you took. A correction was surfaced to the agent."
+                    f"Self-model check: a message implied no changes {where}, "
+                    f"but the ledger records {effect_count} action(s) you took "
+                    f"{where}. A correction was surfaced to the agent."
                 ),
                 "details": {
                     "effect_count": effect_count,
@@ -13842,6 +13850,8 @@ class _BridgeSession:
                     # The sentence that tripped the check, shown struck
                     # through on the card.
                     "claim": claim,
+                    # What the ledger was checked over; the card says it.
+                    "scope": scope,
                 },
             })
         except Exception:  # noqa: BLE001
