@@ -5159,7 +5159,9 @@ class _BridgeSession:
                 SkillOutcomeWatcher,
             )
             self.skill_cadence_counter = make_counter(self.id)
-            self.skill_outcome_watcher = SkillOutcomeWatcher(session_id=self.id)
+            self.skill_outcome_watcher = SkillOutcomeWatcher(
+                session_id=self.id, on_usage=self._meter_skill_outcome_call,
+            )
         except Exception:  # noqa: BLE001
             self.skill_cadence_counter = None
             self.skill_outcome_watcher = None
@@ -6120,7 +6122,7 @@ class _BridgeSession:
             )
             self.skill_cadence_counter = make_counter(self.id)
             self.skill_outcome_watcher = SkillOutcomeWatcher(
-                session_id=self.id,
+                session_id=self.id, on_usage=self._meter_skill_outcome_call,
             )
         except Exception:  # noqa: BLE001
             self.skill_cadence_counter = None
@@ -13077,6 +13079,10 @@ class _BridgeSession:
             "error": None,
             "call_kind": call_kind,
         })
+
+    def _meter_skill_outcome_call(self, model: str, response: Any, started: float) -> None:
+        """The outcome classifier's call for a skill this session loaded."""
+        self._meter_side_call(model, response, "skill_outcome", started)
 
     def _on_summarizer_llm_call(self, payload: dict[str, Any]) -> None:
         """A compaction's summary or working-memory call (the compactor's

@@ -69,3 +69,26 @@ async def test_the_skill_review_call_is_metered_into_the_session_and_its_turn(tm
         ("skill_maintenance", "turn-7", 341_000),
     ]
     assert sess.cumulative_cost == pytest.approx(34.1)
+
+
+async def test_the_skill_outcome_classifier_call_reports_its_usage(monkeypatch):
+    # The classifier builds its own provider per load; its calls reached no
+    # total. The session's watcher now passes a meter through.
+    import bridge.freyja_bridge as fb
+    from bridge.knowledge.learning import outcome_classifier
+
+    class _Provider:
+        async def complete_structured(self, **_kw):
+            return StructuredResponse(
+                data={"category": "clean", "evidence": "ok"},
+                usage=APIUsage(input_tokens=900, output_tokens=30),
+            )
+
+    monkeypatch.setattr(fb, "build_provider", lambda *_a, **_k: _Provider())
+    seen: list[tuple] = []
+    result = await outcome_classifier.classify(
+        skill_name="release-ops", skill_body="# Steps", post_load_window="user: hi",
+        on_usage=lambda model, response, started: seen.append((model, response.usage.input_tokens)),
+    )
+    assert result is not None
+    assert seen == [(outcome_classifier._classifier_model(), 900)]

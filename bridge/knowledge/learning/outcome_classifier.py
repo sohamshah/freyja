@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -187,8 +188,13 @@ async def classify(
     skill_body: str,
     post_load_window: str,
     load_context: str = "",
+    on_usage: Any = None,
 ) -> OutcomeClassification | None:
     """Classify a single skill-load outcome.
+
+    ``on_usage(model, response, started)`` is called after the provider
+    answers, so the session can count the call's cost (``started`` is
+    time.monotonic() before it). These calls were never metered.
 
     ``post_load_window`` is the rendered conversation excerpt covering
     the turn the skill was loaded in plus the next ~3 turns (or
@@ -235,6 +241,7 @@ async def classify(
 
     messages = [Message(role="user", content=user_message)]
 
+    started = time.monotonic()
     try:
         result = await provider.complete_structured(
             messages=messages,
@@ -248,6 +255,11 @@ async def classify(
     except Exception:
         logger.exception("classifier: provider call failed for %s", skill_name)
         return None
+    if on_usage is not None:
+        try:
+            on_usage(_classifier_model(), result, started)
+        except Exception:  # noqa: BLE001
+            logger.debug("classifier: usage callback failed", exc_info=True)
 
     # StructuredResponse exposes the parsed JSON on `.data`. Some older
     # provider shims also surface `.parsed`. Accept either so a future

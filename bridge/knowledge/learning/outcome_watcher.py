@@ -184,8 +184,10 @@ class SkillOutcomeWatcher:
     turn 2 (resume at next bridge startup).
     """
 
-    def __init__(self, *, session_id: str) -> None:
+    def __init__(self, *, session_id: str, on_usage: Any = None) -> None:
         self.session_id = session_id
+        # Passed to classify() so the session counts each call's cost.
+        self._on_usage = on_usage
         # Per-session dedup: classify each skill at most once per
         # session, so a same-session reload doesn't double-spend.
         self._classified: set[str] = set()
@@ -410,6 +412,7 @@ class SkillOutcomeWatcher:
                 skill_body=record.get("skill_body", ""),
                 post_load_window=window,
                 load_context=record.get("load_context", ""),
+                on_usage=self._on_usage,
             )
         except Exception:
             logger.exception("outcome_watcher: classifier raised for %s", skill_name)
