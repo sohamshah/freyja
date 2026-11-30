@@ -9,6 +9,7 @@ Types mirror OpenClaw's TypeScript definitions from:
 
 from __future__ import annotations
 
+import json
 import sys
 
 from dataclasses import dataclass, field
@@ -810,6 +811,31 @@ class ToolCall:
             provider_kind=d.get("provider_kind"),
             provider_data=d.get("provider_data") or {},
         )
+
+
+INVALID_ARGUMENTS_KEY = "_invalid_arguments"
+"""Reserved ``ToolCall.arguments`` key: the model's arguments were not a JSON
+object. ``ToolRegistry.execute`` answers such a call with an error the model
+can read, instead of running the tool with no arguments."""
+
+
+def parse_tool_arguments(raw: str | None) -> dict[str, Any]:
+    """Parse a provider's raw tool-call arguments string.
+
+    Empty means no arguments. Text that is not a JSON object comes back as
+    ``{INVALID_ARGUMENTS_KEY: {"error", "raw"}}`` so the call fails loudly.
+    """
+    if not raw or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        error = f"not valid JSON: {exc}"
+    else:
+        if isinstance(parsed, dict):
+            return parsed
+        error = f"a JSON {type(parsed).__name__}, not an object"
+    return {INVALID_ARGUMENTS_KEY: {"error": error, "raw": raw[:2000]}}
 
 
 @dataclass

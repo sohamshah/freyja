@@ -60,6 +60,7 @@ from engine.types import (
     ToolInputDeltaEvent,
     ToolUseStartEvent,
     image_media_type_supported,
+    parse_tool_arguments,
     unsupported_image_placeholder_text,
 )
 
@@ -241,6 +242,35 @@ def _summary_delta(sse_event: Any, previous: tuple[str, int] | None) -> tuple[st
     if previous is not None and previous != at:
         delta = "\n\n" + delta
     return delta, at
+
+
+def _settle_function_call(
+    in_progress: dict[str, dict[str, Any]],
+    item_id: str,
+    arguments: str | None,
+    *,
+    item: Any = None,
+) -> None:
+    """Take a function call's final arguments from a `.done` event or the
+    completed response. The final string wins over what the deltas built;
+    a call whose `output_item.added` never came is added here."""
+    entry = in_progress.get(item_id)
+    if entry is None:
+        if item is None:
+            return
+        call_id = getattr(item, "call_id", "") or ""
+        entry = next(
+            (e for e in in_progress.values() if call_id and e["call_id"] == call_id),
+            None,
+        )
+        if entry is None:
+            entry = in_progress[item_id or call_id] = {
+                "call_id": call_id,
+                "name": getattr(item, "name", "") or "",
+                "arguments": "",
+            }
+    if arguments:
+        entry["arguments"] = arguments
 
 
 @dataclass
@@ -630,16 +660,13 @@ class OpenAIProvider:
                         text_parts.append(content_block.text)
 
             elif item_type == "function_call" and include_function_calls:
-                try:
-                    arguments = getattr(output_item, "arguments", "") or ""
-                    parsed_arguments = json.loads(arguments) if arguments else {}
-                except json.JSONDecodeError:
-                    parsed_arguments = {}
                 tool_call_responses.append(
                     ToolCallResponse(
                         id=getattr(output_item, "call_id", ""),
                         name=getattr(output_item, "name", ""),
-                        arguments=parsed_arguments,
+                        arguments=parse_tool_arguments(
+                            getattr(output_item, "arguments", "") or ""
+                        ),
                     )
                 )
 
@@ -1464,6 +1491,25 @@ class OpenAIProvider:
                         tool_calls_in_progress[delta_item_id]["arguments"] += sse_event.delta
                     stream_event = ToolInputDeltaEvent(partial_json=sse_event.delta)
 
+                # The final arguments. The ultrafast tier has been seen to send
+                # these (and the finished item) with no deltas at all, so the
+                # deltas alone would leave every call with `{}`.
+                elif sse_event.type == "response.function_call_arguments.done":
+                    _settle_function_call(
+                        tool_calls_in_progress,
+                        getattr(sse_event, "item_id", ""),
+                        getattr(sse_event, "arguments", None),
+                    )
+                elif sse_event.type == "response.output_item.done":
+                    done_item = sse_event.item
+                    if getattr(done_item, "type", None) == "function_call":
+                        _settle_function_call(
+                            tool_calls_in_progress,
+                            getattr(done_item, "id", ""),
+                            getattr(done_item, "arguments", None),
+                            item=done_item,
+                        )
+
                 # Response completed -- extract usage and final status
                 elif sse_event.type == "response.completed":
                     completed_response = sse_event.response
@@ -1474,6 +1520,17 @@ class OpenAIProvider:
                     completed_usage = getattr(completed_response, "usage", None)
                     if completed_usage:
                         usage = _api_usage_from_response_usage(completed_usage)
+
+                    # Last fallback for function calls whose arguments never
+                    # arrived as events: the completed response lists them.
+                    for completed_item in getattr(completed_response, "output", None) or []:
+                        if getattr(completed_item, "type", None) == "function_call":
+                            _settle_function_call(
+                                tool_calls_in_progress,
+                                getattr(completed_item, "id", ""),
+                                getattr(completed_item, "arguments", None),
+                                item=completed_item,
+                            )
 
                     # Computer calls do not stream JSON arguments the same way
                     # function tools do. Parse them from the completed response.
@@ -1497,19 +1554,11 @@ class OpenAIProvider:
             if tool_calls_in_progress or native_tool_calls:
                 tool_call_responses = []
                 for tool_call_data in tool_calls_in_progress.values():
-                    try:
-                        parsed_args = (
-                            json.loads(tool_call_data["arguments"])
-                            if tool_call_data["arguments"]
-                            else {}
-                        )
-                    except json.JSONDecodeError:
-                        parsed_args = {}
                     tool_call_responses.append(
                         ToolCallResponse(
                             id=tool_call_data["call_id"],
                             name=tool_call_data["name"],
-                            arguments=parsed_args,
+                            arguments=parse_tool_arguments(tool_call_data["arguments"]),
                         )
                     )
                 tool_call_responses.extend(native_tool_calls)

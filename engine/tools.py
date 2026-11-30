@@ -24,7 +24,13 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Protocol, runtime_checkable
 
-from engine.types import AgentConfig, ContentBlock, ToolCall, ToolResult
+from engine.types import (
+    INVALID_ARGUMENTS_KEY,
+    AgentConfig,
+    ContentBlock,
+    ToolCall,
+    ToolResult,
+)
 from engine.tokenizer import count_tokens
 
 if TYPE_CHECKING:
@@ -285,6 +291,27 @@ class ToolRegistry:
             return ToolResult(
                 call_id=call.id,
                 content=f"Error: Unknown tool '{call.name}'",
+                is_error=True,
+            )
+
+        bad_arguments = (
+            call.arguments.get(INVALID_ARGUMENTS_KEY)
+            if isinstance(call.arguments, dict)
+            else None
+        )
+        if bad_arguments is not None:
+            reason = (
+                bad_arguments.get("error", "unreadable")
+                if isinstance(bad_arguments, dict)
+                else "unreadable"
+            )
+            return ToolResult(
+                call_id=call.id,
+                content=(
+                    f"Error: the arguments for {call.name} were {reason}, so the "
+                    "tool did not run. Send the call again with one complete "
+                    "JSON object."
+                ),
                 is_error=True,
             )
 
