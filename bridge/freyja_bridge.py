@@ -8694,6 +8694,7 @@ class _BridgeSession:
             anchor_turn=max(0, self.turn_counter - 20),
             max_turns=20,
             max_chars=120_000,
+            keep_newest=True,
         )
 
         # Generate a unique runId so the renderer can pair the
@@ -9280,10 +9281,14 @@ class _BridgeSession:
         anchor_turn: int,
         max_turns: int,
         max_chars: int,
+        keep_newest: bool = False,
     ) -> str:
         """Render a rough text view of recent conversation for the
         drafter / outcome classifier. Best-effort; if the session
         machinery can't produce it, return an empty string.
+
+        A slice over ``max_chars`` keeps its first messages, or with
+        ``keep_newest`` its last: the drafter reviews the latest turns.
 
         ``anchor_turn`` is the turn index the watcher cares about
         (where a skill loaded). We map turns to message ranges via the
@@ -9339,10 +9344,23 @@ class _BridgeSession:
                 if not content.strip():
                     continue
                 lines.append(f"[{role}]\n{content}\n")
-                if sum(len(l) for l in lines) > max_chars:
+                if not keep_newest and sum(len(l) for l in lines) > max_chars:
                     break
             except Exception:  # noqa: BLE001
                 continue
+        if keep_newest:
+            # The newest lines that fit. Anchored at turn 0 (a restored
+            # session's runtime counts its turns from there), the slice was
+            # the whole transcript from its start, cut at max_chars: the
+            # drafter read the session's oldest messages, not its last turns.
+            kept: list[str] = []
+            size = 0
+            for line in reversed(lines):
+                size += len(line) + 1
+                if size > max_chars and kept:
+                    break
+                kept.append(line)
+            return "\n".join(reversed(kept))[-max_chars:]
         return "\n".join(lines)[:max_chars]
 
     def _record_turn_message_cursor(self) -> None:

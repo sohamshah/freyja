@@ -12,6 +12,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -553,6 +554,30 @@ def test_render_post_turn_window_uses_get_messages(monkeypatch):
     out = sess._render_post_turn_window(anchor_turn=0, max_turns=4, max_chars=4096)
     assert "hello" in out
     assert "world" in out
+
+
+def test_the_drafters_window_keeps_the_newest_messages_that_fit():
+    class _FakeMsg:
+        def __init__(self, role: str, content: str) -> None:
+            self.role = role
+            self.content = content
+
+    from bridge.freyja_bridge import _BridgeSession
+    sess = _BridgeSession.__new__(_BridgeSession)
+    # A restored session: its runtime's turns count from 0, and its history
+    # is long.
+    sess.session = SimpleNamespace(get_messages=lambda: [
+        _FakeMsg("user", f"message {i:03d} " + "x" * 400) for i in range(300)
+    ])
+    sess.turn_counter = 2
+
+    out = sess._render_post_turn_window(
+        anchor_turn=0, max_turns=20, max_chars=4096, keep_newest=True,
+    )
+
+    assert "message 299" in out
+    assert "message 000" not in out
+    assert len(out) <= 4096
 
 
 def test_drafter_default_model_is_available():
