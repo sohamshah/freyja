@@ -874,6 +874,32 @@ def _sanitize_auto_title(raw: str) -> str:
     return t[:48]
 
 
+# Openings of user messages the operator did not write: a sub-agent's
+# memo, another agent's message, a wake prompt ("[system] ..."), a monitor's
+# event, and the context summaries a session can be seeded with.
+_NOT_OPERATOR_OPENINGS: tuple[str, ...] = (
+    "[sub-agent memo",
+    "[message from agent",
+    "[system]",
+    "[monitor ",
+    "[Previous conversation summary",
+    "[This session began as a spoken",
+)
+_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+
+
+def _operator_words(text: str) -> str:
+    """What the operator wrote in a user message, or "" for a message
+    the runtime put there. Reminders the bridge adds to a message are left
+    out; the operator's talk keeps its words without the header line."""
+    t = _SYSTEM_REMINDER_RE.sub("", text or "").strip()
+    if t.startswith("[message from operator"):
+        t = t.partition("\n")[2].strip()
+    if not t or t.startswith(_NOT_OPERATOR_OPENINGS):
+        return ""
+    return t
+
+
 # Synthetic user text for a wake turn scheduled by wake_for_inbox().
 # The turn itself carries no content — the runner's pre-iteration drain
 # injects the actual inbox message(s) as attributed "[message from …]"
@@ -6225,6 +6251,9 @@ class _BridgeSession:
         # transcript noise so the diagnostics pane stays clean.
         if self.runtime != "native":
             await self.initialize()
+            # Its engine session starts empty here, so its next turn read
+            # as the first exchange and titled the session again.
+            self._restore_title_decision(load_transcript(self.id))
             return False
 
         data = load_transcript(self.id)
@@ -6306,6 +6335,7 @@ class _BridgeSession:
         except Exception as exc:
             log("warn", f"transcript restore failed for {self.id}: {exc}")
             return False
+        self._restore_title_decision(data)
 
         # Step 2b: Rehydrate goal state from the goal sidecar (if any).
         # This is what lets the operator close + reopen the app and find
@@ -7511,6 +7541,8 @@ class _BridgeSession:
             data.setdefault("metadata", {})["auto_dispatch_enabled"] = self.auto_dispatch_enabled
             # And the spend, which a restore starts from (seed_usage_totals).
             data.setdefault("metadata", {})["usage_totals"] = self._usage_totals()
+            # And whether it was titled, which a restore keeps.
+            data.setdefault("metadata", {})["auto_titled"] = bool(self._auto_rename_attempted)
             save_transcript(self.id, data)
         except Exception as exc:
             log("warn", f"failed to save transcript for {self.id}: {exc}")
@@ -9826,6 +9858,29 @@ class _BridgeSession:
 
     # ---- Auto-rename via Haiku ----------------------------------------
 
+    def _restore_title_decision(self, data: Any) -> None:
+        """Keep an earlier runtime's auto-title decision. The flag lived
+        only in the process, and the title came from the first user message
+        left in the transcript, which after a compaction is often a
+        sub-agent's memo: one session was retitled at ten restores ("The
+        File Question", "Ambiguous File Reference", ...), and each new
+        title went to its Slack thread too. A transcript saved before the
+        decision was saved already holds the first exchange (an assistant
+        reply), which its runtime titled."""
+        if not isinstance(data, dict):
+            return
+        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        if "auto_titled" in metadata:
+            titled = bool(metadata["auto_titled"])
+        else:
+            entries = (data.get("transcript") or {}).get("entries") or []
+            titled = any(
+                isinstance(e, dict) and (e.get("message") or {}).get("role") == "assistant"
+                for e in entries
+            )
+        if titled:
+            self._auto_rename_attempted = True
+
     def _maybe_auto_rename_session(self) -> None:
         """Kick off a background Haiku call to give the session a short
         title based on its first user → assistant exchange. Idempotent
@@ -9849,18 +9904,20 @@ class _BridgeSession:
             return
         # MessageRole is a `Literal["user", "assistant", ...]` alias,
         # not an enum — attribute access errors at runtime. Compare
-        # against the canonical lowercase string values directly.
-        first_user = next(
-            (m for m in messages if m.role == "user"), None,
-        )
-        first_assistant = next(
-            (m for m in messages if m.role == "assistant"), None,
-        )
-        if first_user is None or first_assistant is None:
-            return
-        user_text = first_user.get_text().strip()
-        assistant_text = first_assistant.get_text().strip()
-        if not user_text:
+        # against the canonical lowercase string values directly. The
+        # title comes from the operator's first words and the reply to
+        # them, never from a memo, an agent's message or a wake prompt.
+        user_text = ""
+        assistant_text = ""
+        for m in messages:
+            if not user_text:
+                if m.role == "user":
+                    user_text = _operator_words(m.get_text())
+            elif m.role == "assistant":
+                assistant_text = m.get_text().strip()
+                if assistant_text:
+                    break
+        if not user_text or not assistant_text:
             return
         self._auto_rename_attempted = True
         asyncio.create_task(
