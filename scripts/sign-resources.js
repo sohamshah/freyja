@@ -56,6 +56,25 @@ function sign(target, entitlements, label) {
   }
 }
 
+/** True when `target` already has a valid signature from SIGN_IDENTITY.
+ *  scripts/bundle-python.sh signs the Python bundle with the same identity
+ *  and entitlements as step 1 below, and rebuild.sh rebuilds that bundle
+ *  only when its inputs change. So on most rebuilds its binaries arrive
+ *  here already signed, and signing them again cost ~7 s each time.
+ *  An ad-hoc identity ('-') always signs again: an ad-hoc signature does
+ *  not say who made it. */
+function alreadySignedByIdentity(target) {
+  if (SIGN_IDENTITY === '-') return false
+  try {
+    const info = execSync(`codesign --display --verbose=2 "${target}" 2>&1`, { encoding: 'utf8' })
+    if (!info.split('\n').includes(`Authority=${SIGN_IDENTITY}`)) return false
+    execSync(`codesign --verify --strict "${target}"`, { stdio: 'pipe' })
+    return true
+  } catch {
+    return false
+  }
+}
+
 function findFiles(dir, pattern) {
   const results = []
   let entries
@@ -93,8 +112,14 @@ exports.default = async function afterPack(context) {
   if (fs.existsSync(pythonBin)) innerBinaries.push(pythonBin)
   innerBinaries.push(...findFiles(path.join(resourcesDir, 'python-bundle'), /\.(so|dylib)$/))
 
-  console.log(`[sign-resources] signing ${innerBinaries.length} bundled binaries...`)
-  for (const bin of innerBinaries) {
+  const toSign = innerBinaries.filter((bin) => !alreadySignedByIdentity(bin))
+  const kept = innerBinaries.length - toSign.length
+  console.log(
+    `[sign-resources] signing ${toSign.length} bundled binaries` +
+      (kept ? ` (${kept} already signed by "${SIGN_IDENTITY}")` : '') +
+      '...',
+  )
+  for (const bin of toSign) {
     sign(bin, entInherit, path.relative(context.appOutDir, bin))
   }
 

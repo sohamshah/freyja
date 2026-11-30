@@ -56,10 +56,11 @@ function sanitizeId(id: string): string {
  *  to it for backward compat.
  *
  *  Mirrors the (also-now-superseded) shape of
- *  ``bridge/transcript_persistence.py:_sanitize_session_id``. The
- *  one-shot ``migrateLegacySessionFiles()`` migration renames any
- *  legacy-style files at startup so this fallback is a no-op going
- *  forward. */
+ *  ``bridge/transcript_persistence.py:_sanitize_session_id``. Saves and
+ *  loads both go through ``resolveSessionPath``, so a legacy-named file
+ *  keeps working under its old name. (A startup migration used to rename
+ *  these files; it parsed every session file on each launch and was
+ *  removed on 2026-11-30, when no legacy-named files were left.) */
 function sanitizeIdLegacyStrip(id: string): string {
   return id.replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 160)
 }
@@ -1128,71 +1129,6 @@ function addJournalKanbanCards(id: string, session: PersistedSession): void {
     if (!Array.isArray(cards[cardId]?.events)) cards[cardId] = card
   }
   slice.kanbanCards = cards
-}
-
-/** One-shot migration: rename session files written with the legacy
- *  strip-style sanitizer to the modern underscore-replace style.
- *  Idempotent + cheap (readdir + per-file stat + maybe rename); safe
- *  to call on every app start.
- *
- *  Necessary because the renderer's ``sanitizeId`` was changed from
- *  STRIP to UNDERSCORE-REPLACE after files had already been written
- *  under the old scheme. Until those files are renamed, the
- *  ``resolveSessionPath`` fallback kicks in on every lookup; after
- *  the migration runs once it becomes a pure no-op.
- *
- *  Returns counts so the caller can log how much work was done. */
-export function migrateLegacySessionFiles(): { renamed: number; skipped: number } {
-  ensureDir()
-  let renamed = 0
-  let skipped = 0
-  let files: string[] = []
-  try {
-    files = fs.readdirSync(SESSIONS_DIR)
-  } catch {
-    return { renamed, skipped }
-  }
-  for (const f of files) {
-    if (!f.endsWith('.transcript.json') && !f.endsWith('.json')) continue
-    if (f.endsWith('.tmp')) continue
-    if (f === SESSION_INDEX_FILE) continue
-    const fullPath = path.join(SESSIONS_DIR, f)
-    let sessionId: string | undefined
-    try {
-      const raw = fs.readFileSync(fullPath, 'utf8')
-      const parsed = JSON.parse(raw)
-      sessionId = parsed?.id || parsed?.session_id
-    } catch {
-      skipped += 1
-      continue
-    }
-    if (!sessionId) {
-      skipped += 1
-      continue
-    }
-    const suffix = f.endsWith('.transcript.json') ? '.transcript.json' : '.json'
-    const modern = path.join(SESSIONS_DIR, `${sanitizeId(sessionId)}${suffix}`)
-    const legacy = path.join(SESSIONS_DIR, `${sanitizeIdLegacyStrip(sessionId)}${suffix}`)
-    if (fullPath !== legacy || fullPath === modern) {
-      skipped += 1
-      continue
-    }
-    if (fs.existsSync(modern)) {
-      skipped += 1
-      continue
-    }
-    try {
-      fs.renameSync(legacy, modern)
-      renamed += 1
-    } catch {
-      skipped += 1
-    }
-  }
-  if (renamed > 0) {
-    _gatewayMirrorCache.clear()
-    _indexCache = null
-  }
-  return { renamed, skipped }
 }
 
 export async function saveSession(data: PersistedSession): Promise<number> {

@@ -1,4 +1,15 @@
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, nativeImage, shell, nativeTheme } from 'electron'
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  nativeImage,
+  shell,
+  nativeTheme,
+  systemPreferences,
+} from 'electron'
+import { desktopLog } from './desktopLog.js'
 import { classifyPaletteQuery } from './jevRouter.js'
 import { listPalettePrs, readPaletteClipboard } from './paletteSources.js'
 import {
@@ -40,7 +51,6 @@ import {
   readWorkingMemory as persistReadWorkingMemory,
   readRecall as persistReadRecall,
   readBriefing as persistReadBriefing,
-  migrateLegacySessionFiles,
   saveSessionIndex as persistSaveSessionIndex,
   saveSession as persistSaveSession,
   sessionsDirectory as persistSessionsDirectory,
@@ -130,6 +140,24 @@ app.on('child-process-gone', (_event, details) => {
   })
   console.error('[main] child-process-gone:', details)
 })
+
+desktopLog(`launch ${app.getVersion()}${app.isPackaged ? '' : ' (unpackaged)'} from ${process.execPath}`)
+
+// macOS window restoration ("Resume") is off for Freyja. Electron's quit
+// path never tells AppKit that the app ended cleanly, so each launch after
+// a ⌘Q looked like a launch after a crash, and AppKit restored the old
+// windows over the new ones. On 2026-11-30 the one launch that restored
+// state never showed its window. Freyja keeps no state in AppKit
+// restoration, so nothing is lost. AppKit reads this setting at launch, so
+// this call covers the next launch. scripts/rebuild.sh also writes it and
+// clears the saved state before it opens the app.
+if (process.platform === 'darwin' && app.isPackaged) {
+  try {
+    systemPreferences.setUserDefault('ApplePersistenceIgnoreState', 'boolean', true)
+  } catch (err) {
+    console.warn('[main] could not turn off window restoration:', err)
+  }
+}
 
 // In dev we load vite at http://localhost:5179
 // In prod we load the built renderer from dist-renderer/index.html
@@ -364,10 +392,23 @@ function createWindow() {
     },
   })
 
-  mainWindow.once('ready-to-show', () => {
-    mainWindow?.show()
-    mainWindow?.focus()
-  })
+  desktopLog('window created')
+  // Show the window on its first paint (ready-to-show), so it never
+  // flashes empty. If that event has not come after a few seconds, show the
+  // window anyway: a window that stays hidden leaves a running app with no
+  // way in, which is worse than a brief empty frame.
+  const win = mainWindow
+  let shown = false
+  const showWindow = (reason: string) => {
+    if (shown || win.isDestroyed()) return
+    shown = true
+    clearTimeout(showFallback)
+    win.show()
+    win.focus()
+    desktopLog(`window shown (${reason})`)
+  }
+  const showFallback = setTimeout(() => showWindow('no first paint after 5 s'), 5_000)
+  win.once('ready-to-show', () => showWindow('first paint'))
 
   // Re-announce the voice hotkey on every load — a reload resets the
   // renderer's copy but not the main-process registration, so without
@@ -1574,23 +1615,14 @@ const SCREENSHOT_DELAY_MS = Number(process.env.FREYJA_SCREENSHOT_DELAY || 5000)
 const SCREENSHOT_BURST = process.env.FREYJA_SCREENSHOT_BURST === '1'
 
 app.whenReady().then(async () => {
+  desktopLog('app ready')
   setupIpc()
-  // One-shot file migration: rename legacy strip-style session files
-  // to the modern underscore-replace style so loads work consistently
-  // after the sanitizeId scheme was changed. Idempotent + non-blocking
-  // — runs once on first launch after the rebuild, no-ops on
-  // subsequent launches. Cheap (one readdir + per-file stat).
-  try {
-    const result = migrateLegacySessionFiles()
-    if (result.renamed > 0) {
-      console.log(
-        `[persistence] migrated ${result.renamed} session files to ` +
-        `the modern sanitizer scheme (${result.skipped} unaffected)`,
-      )
-    }
-  } catch (err) {
-    console.warn('[persistence] migration failed:', err)
-  }
+  // Nothing that reads the sessions folder may run before createWindow:
+  // the folder holds gigabytes, and this thread is also the one that shows
+  // the window. A rename migration that parsed every session file here
+  // held each launch for 16 s (8.7 GB of JSON on 2026-11-30) with no
+  // window, and had nothing left to rename.
+  //
   // Override the dock icon in dev runs (npm run dev) so developers see
   // the new topographic mark instead of Electron's default circle.
   // Packaged builds pick up icon.icns automatically via electron-builder,
@@ -1626,6 +1658,7 @@ app.whenReady().then(async () => {
   } catch (err) {
     console.warn('[main] input proxy failed to start:', err)
   }
+  desktopLog('local servers up')
   initBridge()
   createWindow()
   try {
@@ -1776,7 +1809,18 @@ app.whenReady().then(async () => {
 
   app.on('activate', () => {
     // The island is a window too, so count the main window itself.
-    if (!mainWindow) createWindow()
+    if (!mainWindow) {
+      createWindow()
+      return
+    }
+    // A Dock click, or `open` on the running app, lands here. A window
+    // that is hidden or minimized comes back; before, this did nothing,
+    // so an app whose window never showed could not be reached at all.
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    if (!mainWindow.isVisible()) {
+      mainWindow.show()
+      desktopLog('window shown (app activated)')
+    }
   })
 })
 
@@ -1807,6 +1851,7 @@ app.on('will-quit', (event) => {
 })
 
 app.on('before-quit', () => {
+  desktopLog('quitting')
   try {
     globalShortcut.unregisterAll()
   } catch {}

@@ -173,22 +173,33 @@ chmod +x "$BUNDLE_DIR/bin/freyja"
 # Re-sign the Python binary. The copy carries Apple's original code
 # signature, which prevents macOS TCC responsibility inheritance from
 # attributing this process to the parent Electron/.app. Stripping and
-# ad-hoc re-signing fixes this so the bundled Python inherits
-# Accessibility + Screen Recording grants from the parent app.
-echo "Re-signing Python binary for TCC inheritance..."
+# re-signing fixes this so the bundled Python inherits Accessibility +
+# Screen Recording grants from the parent app.
+#
+# With FREYJA_SIGN_IDENTITY set (rebuild.sh sets it), every binary is
+# signed exactly as scripts/sign-resources.js signs it in the packaged app:
+# that identity plus the inherit entitlements. sign-resources.js then skips
+# binaries that already carry the identity, which saves ~7 s on each
+# rebuild that reuses this bundle. Without an identity, ad-hoc signing is
+# enough to run; sign-resources.js signs the packaged copies again.
+SIGN_IDENTITY="${FREYJA_SIGN_IDENTITY:--}"
 ENTITLEMENTS="build/entitlements.mac.inherit.plist"
-codesign --remove-signature "$BUNDLE_DIR/bin/python3" 2>/dev/null || true
-if [ -f "$ENTITLEMENTS" ]; then
-    codesign --force --sign - --entitlements "$ENTITLEMENTS" --timestamp=none "$BUNDLE_DIR/bin/python3"
-else
-    codesign --force --sign - --timestamp=none "$BUNDLE_DIR/bin/python3"
-fi
-echo "  python3 re-signed (ad-hoc)"
+sign_binary() {
+    codesign --remove-signature "$1" 2>/dev/null || true
+    if [ -f "$ENTITLEMENTS" ]; then
+        codesign --force --sign "$SIGN_IDENTITY" --entitlements "$ENTITLEMENTS" --timestamp=none "$1"
+    else
+        codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$1"
+    fi
+}
+echo "Signing bundled binaries (identity: $SIGN_IDENTITY)..."
+sign_binary "$BUNDLE_DIR/bin/python3"
+echo "  signed: python3"
 
 # Also sign any native .so/.dylib extensions
-for lib in $(find "$BUNDLE_DIR" -name '*.so' -o -name '*.dylib' 2>/dev/null); do
-    codesign --remove-signature "$lib" 2>/dev/null || true
-    codesign --force --sign - --timestamp=none "$lib" 2>/dev/null || true
+find "$BUNDLE_DIR" \( -name '*.so' -o -name '*.dylib' \) -print0 |
+while IFS= read -r -d '' lib; do
+    sign_binary "$lib" 2>/dev/null || true
     echo "  signed: $(basename "$lib")"
 done
 

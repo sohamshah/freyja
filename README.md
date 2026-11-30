@@ -70,10 +70,12 @@ Vite hot-reloads the renderer. Bridge and engine edits require an app restart. C
 ```bash
 npm run setup-signing-cert   # one-time — creates a self-signed Keychain cert so
                              # TCC grants persist across rebuilds
-npm run rebuild              # builds, signs, installs to /Applications, launches
+npm run rebuild              # builds, signs, installs to /Applications, relaunches
 ```
 
 `npm run rebuild` replaces `/Applications/Freyja.app` and preserves macOS TCC grants (Screen Recording, Accessibility, Input Monitoring, Full Disk Access) across rebuilds by signing every build with the same self-signed cert. You grant permissions once.
+
+The build runs while the old Freyja keeps running, so a failed build leaves it untouched. The Python bundle is rebuilt only when `uv.lock`, `pyproject.toml`, the native crate or the bundling script changes. When the build is done, the script quits Freyja, swaps the new app in, restarts the gateway and scheduler daemons, and waits until the new window shows. Build output goes to `out/rebuild.log`. Flags: `--build-only` (build and package, install nothing), `--no-open`, `--python` (force a Python bundle rebuild), `--verbose`. An agent inside Freyja can run it too: the script detaches and logs to `~/.freyja/logs/rebuild.log`.
 
 <details>
 <summary>Manual cert setup (if you prefer the Keychain GUI)</summary>
@@ -418,7 +420,8 @@ uv run --extra dev pytest -q
 python3 -m py_compile bridge/freyja_bridge.py engine/runner.py
 
 # Packaging
-npm run rebuild              # build + sign + install + launch
+npm run rebuild              # build + sign + install + relaunch
+npm run rebuild -- --build-only   # build + sign, leave the installed app alone
 npm run package              # build .app only
 npm run dist                 # build .app + DMG
 
@@ -433,7 +436,8 @@ uv run python -m bridge.freyja_bridge
 | Symptom | Fix |
 |---|---|
 | App starts in demo mode | Check `.env` — at minimum `ANTHROPIC_API_KEY` must be set. Check bridge startup logs (`FREYJA_DEBUG_LOG=1`). |
-| Packaged bridge can't import modules | Re-run `./scripts/bundle-python.sh` then `npm run rebuild` |
+| Packaged bridge can't import modules | Run `npm run rebuild -- --python` to rebuild the Python bundle |
+| Freyja runs but shows no window | Click its Dock icon: that shows a hidden window. `~/.freyja/logs/desktop.log` has each launch's timeline (app ready, window created, window shown) |
 | `freyja_native` missing in dev | Run `uv run maturin develop --release` inside `native/freyja_native/` |
 | Computer-use permissions fail | Grant Screen Recording, Accessibility, Input Monitoring (and Full Disk Access for paths outside `~/`) to `/Applications/Freyja.app`, then restart. If grants vanish after each rebuild, run `npm run setup-signing-cert` — `npm run rebuild` needs the `Freyja Dev` self-signed identity for TCC to persist. Reset with `tccutil reset All co.freyja.desktop`. |
 | `web_search` / `web_fetch` fail | Set `PARALLEL_API_KEY` in `.env` |
