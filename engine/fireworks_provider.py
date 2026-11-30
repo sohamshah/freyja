@@ -50,6 +50,7 @@ from engine.types import (
     ToolInputDeltaEvent,
     ToolUseStartEvent,
     content_blocks_to_text,
+    parse_tool_arguments,
 )
 
 logger = logging.getLogger(__name__)
@@ -647,10 +648,7 @@ class FireworksProvider:
                 tool_call_responses = []
                 for idx in sorted(tool_calls_in_progress.keys()):
                     tc = tool_calls_in_progress[idx]
-                    try:
-                        args = json.loads(tc["arguments"]) if tc["arguments"] else {}
-                    except json.JSONDecodeError:
-                        args = {}
+                    args = parse_tool_arguments(tc["arguments"])
                     tool_call_responses.append(
                         ToolCallResponse(
                             id=tc["id"],
@@ -917,10 +915,7 @@ class FireworksProvider:
             if choice.message.tool_calls:
                 tool_calls = []
                 for tc in choice.message.tool_calls:
-                    try:
-                        args = json.loads(tc.function.arguments) if tc.function.arguments else {}
-                    except json.JSONDecodeError:
-                        args = {}
+                    args = parse_tool_arguments(tc.function.arguments)
                     tool_calls.append(
                         ToolCallResponse(
                             id=tc.id,
