@@ -93,6 +93,7 @@ def test_negative_self_claim_detection_and_its_false_alarms():
         "No changes were made during this session.",
         "I haven't made any edits.",
         "I have not written any files so far.",
+        "I haven't touched any code yet.",
         "Nothing has been written so far.",
         # Scoped to the session, a report on "nothing written" does fire.
         "nothing was written or created this session",
@@ -118,6 +119,8 @@ def test_negative_self_claim_detection_and_its_false_alarms():
         "There is nothing written about this in the docs.",
         # First-person, but narrowed to one place rather than the session.
         "I haven't changed anything in prod.",
+        # First-person, but about one specific kind of thing.
+        "I haven't changed any production permissions.",
     ]:
         assert detect_negative_self_claim(txt) is False, txt
     # The triggering sentence is what the correction quotes back.

@@ -112,7 +112,10 @@ _NEG_OR_PAST = r"(?:\s+haven['’]?t|\s+have\s+not|['’]ve\s+not|\s+didn['’]?
 _SELF_CLAIM_RE = re.compile(
     r"no\s+recollection\s+of\s+(?:making|any)\s+(?:changes|edits)"
     rf"|\b(?:i|we){_NEG_OR_PAST}(?:\s+yet)?\s+(?:made|make)\s+any\s+(?:\w+\s+)?(?:changes|edits|modifications)"
-    rf"|\b(?:i|we){_NEG}(?:\s+yet)?\s+(?:written|created|edited|modified|changed|touched)\s+any(?:thing\b|\s+\w+)"
+    # The object must be the work itself ("anything", "any files", "any
+    # code"): "I haven't changed any production permissions" denies one
+    # specific thing, and fired as forgetting.
+    rf"|\b(?:i|we){_NEG}(?:\s+yet)?\s+(?:written|created|edited|modified|changed|touched)\s+any(?:thing\b|\s+(?:new\s+|other\s+)?(?:files?|code|changes|edits|modifications)\b)"
     r"|\b(?:only|just)\s+(?:did\s+|done\s+)?read[\-\s]only\s+(?:exploration|work)"
     r"|\beverything\b[^.\n]{0,60}\b(?:has\s+been|had\s+been|was|been)\s+(?:\w+\s+)?read[\-\s]only",
     re.IGNORECASE,
