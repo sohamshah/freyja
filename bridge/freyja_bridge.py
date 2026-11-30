@@ -141,6 +141,10 @@ def _redact_credentials(value: Any) -> Any:
 SKILL_PRUNE_MIN_SKILLS = 5
 SKILL_PRUNE_MIN_SKILL_TOKENS = 5_000
 SKILL_PRUNE_SESSION_TOKEN_THRESHOLD = 50_000
+# Share of the usable window past which loaded skills are pruned even while
+# the prompt is cached; the runtime starts halving old tool results here too
+# (engine.constants.CONTEXT_PRESSURE_THRESHOLD).
+SKILL_PRUNE_MIN_PRESSURE = 0.40
 SKILL_MAINTENANCE_MAX_TOKENS = 4_000
 
 
@@ -9282,7 +9286,27 @@ class _BridgeSession:
             return False
         if session_input_tokens < SKILL_PRUNE_SESSION_TOKEN_THRESHOLD:
             return False
-        return True
+        return self._skill_prune_pays(session_input_tokens)
+
+    def _skill_prune_pays(self, session_input_tokens: int) -> bool:
+        """Whether pruning loaded skills is worth what it costs now: context
+        pressure is high, or the prompt is no longer cached.
+
+        Maintenance is a model call over the whole prompt with other tools
+        (it cannot read the session's cache), and replacing skill results
+        with stubs makes the next request write the prompt to the cache
+        again. It freed 5-10k tokens. In one GPT session on a 1.05M window it
+        ran six times at 16-37% pressure, re-armed by each skill load; five of
+        the six were followed by a full cache rewrite at the next turn, $54 in
+        all. Below SKILL_PRUNE_MIN_PRESSURE a few thousand tokens of skills
+        cost little to keep. Unchanged where the provider caches nothing."""
+        window = self._effective_window()
+        if window and session_input_tokens / window >= SKILL_PRUNE_MIN_PRESSURE:
+            return True
+        try:
+            return not self.runner.context_outlook(self.session).prompt_cached
+        except Exception:  # noqa: BLE001
+            return False
 
     async def _run_skill_maintenance(self, session_input_tokens: int) -> None:
         if (
