@@ -6364,7 +6364,10 @@ class _BridgeSession:
             # a transcript between the two for its first turn to compact.
             outlook = self.runner.context_outlook(self.session)
             estimated = outlook.used_tokens
-            pressure_trigger = outlook.will_compact
+            # Not for the price step alone: it costs on a request, and a
+            # restore may only show the session (switching to it restores
+            # it). The next request compacts first if it needs to.
+            pressure_trigger = outlook.will_compact and not outlook.at_price_step
 
             # Trigger 2 — Slack idle-revisit. Slack sessions don't have
             # explicit lifecycle boundaries (no /clear, no new-tab to

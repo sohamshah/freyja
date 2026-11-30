@@ -117,6 +117,20 @@ async def test_a_restore_under_70_percent_of_the_usable_window_is_not_compacted(
     assert _compactions(rows) == []
 
 
+async def test_a_restore_past_the_price_step_alone_is_not_compacted(monkeypatch, tmp_path, rows):
+    # 400k is past GPT-6.2's 272k price step but 42% of the usable window.
+    # Switching to a session restores it: compacting for the step would pay a
+    # summary for a session that may only be read. Its next request compacts.
+    sess, runner, session, provider = _restoring(monkeypatch, tmp_path, tokens=400_000)
+    provider.model_id = "gpt-6.2-astra"
+
+    with patch("bridge.freyja_bridge.emit"):
+        assert await sess.try_restore_transcript()
+
+    assert _compactions(rows) == []
+    assert runner.context_outlook(session).will_compact
+
+
 # ─── the first turn after a restore ──────────────────────────────────
 # A restored session has a fresh runner: no call has measured it, so every
 # pressure reader read 0% until its first call reported. That call went out

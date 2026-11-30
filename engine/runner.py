@@ -1183,6 +1183,9 @@ class ContextOutlook:
     effective_window: int
     will_compact: bool
     prompt_cached: bool
+    at_price_step: bool = False
+    """``will_compact`` only because the prompt nears the model's long-prompt
+    price step: the compaction pays off on the request, not before one."""
 
     @property
     def fraction(self) -> float:
@@ -3384,10 +3387,12 @@ class AsyncAgentRunner:
             if context_window > 0 else 0
         )
         step = self._price_step()
-        will_compact = effective > 0 and (
-            used / effective > CONTEXT_COMPACTION_THRESHOLD
-            or (step is not None and used > step * PRICE_STEP_COMPACTION_FRACTION)
+        past_window = effective > 0 and used / effective > CONTEXT_COMPACTION_THRESHOLD
+        at_price_step = (
+            effective > 0 and not past_window
+            and step is not None and used > step * PRICE_STEP_COMPACTION_FRACTION
         )
+        will_compact = past_window or at_price_step
         try:
             cached = self._cached_prompt(session) is not None
         except Exception:  # noqa: BLE001
@@ -3397,6 +3402,7 @@ class AsyncAgentRunner:
             effective_window=effective,
             will_compact=will_compact,
             prompt_cached=cached,
+            at_price_step=at_price_step,
         )
 
     def _price_step(self) -> int | None:
