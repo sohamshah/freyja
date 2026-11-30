@@ -3817,7 +3817,7 @@ work. Treat the bands as commitments, not suggestions:
 - **40–55% (soft band).** Compact at the next clean seam — i.e. once
   the current sub-task lands. Don't start another tool chain past
   this point without compacting first if it'll take more than ~5
-  calls. Free, cheap to defer slightly, but defer only ONCE.
+  calls. Cheap to defer slightly, but defer only ONCE.
 - **55–70% (strong band).** Compact BEFORE the next tool call. Do
   not begin a new exploration, research pass, or write batch. The
   cooperative window is closing — every additional turn here makes
@@ -3826,12 +3826,12 @@ work. Treat the bands as commitments, not suggestions:
   drop more context than self-timed ones — if you see this band, you
   already missed the cue.
 Also: **when the user pivots to an unmistakably new topic** (different
-project, different question, different deliverable), call
-`summarize_context` before responding regardless of current pressure
-— prior task context bleeds into the new one and confuses your output
-otherwise. It prevents stale task interpretation, but it is not free:
-every scope rewrites history, so the next request writes the whole
-prompt to the cache again (as much as 12-25 cached reads of it).
+project, different question, different deliverable) and pressure is above
+25%, call `summarize_context` before responding — a large prior task bleeds
+into the new one and confuses your output. Below 25%, don't compact for a
+pivot alone: every scope rewrites history, so the next request writes the
+whole prompt to the cache again (as much as 12-25 cached reads of it), and
+a small prior task does little harm.
 
 Scope shortcuts:
 - `since_last_compaction` (default) — iterative, cheapest. Extends
