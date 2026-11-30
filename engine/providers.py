@@ -21,6 +21,7 @@ from datetime import date, datetime, timezone
 from dataclasses import dataclass, field
 from typing import Any, TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
+from engine.constants import CONTEXT_COMPACTION_THRESHOLD, PRICE_STEP_COMPACTION_FRACTION
 from engine.types import (
     APIUsage,
     FailoverReason,
@@ -930,6 +931,59 @@ def long_prompt_threshold(model_id: str) -> int | None:
     if entry is None and model_id:
         entry = MODEL_LONG_PROMPT_PRICING_PER_M.get(standard_tier_model_id(model_id))
     return entry[0] if entry is not None else None
+
+
+@dataclass(frozen=True)
+class PriceStepPressure:
+    """A prompt measured against its model's long-prompt price step, for a
+    model whose runtime compaction point at the step (PRICE_STEP_COMPACTION_
+    FRACTION of it) comes before the window's (CONTEXT_COMPACTION_THRESHOLD of
+    the usable window). The pressure notes then count toward the step: GPT-6.2
+    compacts at about 245k of a 1.05M window, so notes read against the window
+    said "27% · no action needed" right before every call cost twice as much.
+
+    ``ratio`` puts the prompt on the window bands' scale: the compaction point
+    at the step reads as CONTEXT_COMPACTION_THRESHOLD, so the notes escalate
+    toward it as they do toward the window's."""
+
+    used: int
+    step: int
+    compact_at: int
+    factor: float | None
+    ratio: float
+
+    def describe(self) -> str:
+        """How far the prompt is from the step and what crossing it costs."""
+        cost = f"about {self.factor:g}x" if self.factor else "more"
+        if self.used < self.step:
+            return (
+                f"{self.step - self.used:,} tokens short of the {self.step:,}-token "
+                f"price step, past which every call costs {cost}"
+            )
+        return f"past the {self.step:,}-token price step, so every call costs {cost}"
+
+
+def price_step_pressure(model_id: str, used: int, effective_window: int) -> PriceStepPressure | None:
+    """``used`` prompt tokens against ``model_id``'s long-prompt price step,
+    or None when the model has no step or the window's compaction point
+    comes first (see PriceStepPressure)."""
+    step = long_prompt_threshold(model_id)
+    if not step or effective_window <= 0:
+        return None
+    compact_at = int(step * PRICE_STEP_COMPACTION_FRACTION)
+    if compact_at >= effective_window * CONTEXT_COMPACTION_THRESHOLD:
+        return None
+    base_id = model_id if model_id in MODEL_LONG_PROMPT_PRICING_PER_M else standard_tier_model_id(model_id)
+    base = MODEL_PRICING_PER_M.get(base_id)
+    long_rates = MODEL_LONG_PROMPT_PRICING_PER_M[base_id][1]
+    factor = round(long_rates[0] / base[0], 1) if base and base[0] else None
+    return PriceStepPressure(
+        used=used,
+        step=step,
+        compact_at=compact_at,
+        factor=factor,
+        ratio=used / compact_at * CONTEXT_COMPACTION_THRESHOLD,
+    )
 
 
 def standard_tier_model_id(model_id: str) -> str:

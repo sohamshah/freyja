@@ -67,8 +67,10 @@ from engine.providers import (
     ModelFallbackChain,
     ModelProvider,
     ProviderError,
+    PriceStepPressure,
     ProviderResponse,
     long_prompt_threshold,
+    price_step_pressure,
 )
 from engine.session import ImageFitResult, Session
 from engine.tools import ToolRegistry, ToolResultTruncator
@@ -2443,7 +2445,10 @@ class AsyncAgentRunner:
         return response
 
     def _current_pressure_ratio(self) -> float:
-        """Live pressure ratio = effective context tokens / effective window.
+        """Live pressure ratio = effective context tokens / effective window,
+        or the ratio toward the model's long-prompt price step when that is
+        the nearer limit (_price_step_pressure), so the bands escalate toward
+        whichever compaction point comes first.
 
         ``effective_window`` = ``context_window - max_tokens_per_turn`` —
         the same math used by `_emit_pressure_telemetry_if_changed` in the
@@ -2460,9 +2465,28 @@ class AsyncAgentRunner:
             reserved = int(getattr(self.config, "max_tokens_per_turn", 0) or 0)
             effective = max(1, window - reserved)
             used = int(self.usage.effective_context_tokens())
-            return used / effective
+            step = self._price_step_pressure()
+            return max(used / effective, step.ratio if step else 0.0)
         except Exception:  # noqa: BLE001
             return 0.0
+
+    def _price_step_pressure(self) -> PriceStepPressure | None:
+        """The prompt against the model's long-prompt price step, or None when
+        the window's compaction point comes first (providers.PriceStepPressure).
+        The pressure notes then name the step instead of the window."""
+        try:
+            provider = self.fallback_chain.current if self.fallback_chain else self.provider
+            window = int(getattr(provider, "context_window", 0) or 0)
+            if window <= 0:
+                return None
+            reserved = int(getattr(self.config, "max_tokens_per_turn", 0) or 0)
+            return price_step_pressure(
+                str(getattr(provider, "model_id", "") or ""),
+                int(self.usage.effective_context_tokens()),
+                max(1, window - reserved),
+            )
+        except Exception:  # noqa: BLE001
+            return None
 
     def _build_pressure_note(self, ratio: float) -> str:
         """Channel 2: pressure-aware advisory text.
@@ -2497,10 +2521,16 @@ class AsyncAgentRunner:
         decile_low = int(ratio * 10) * 10
         decile_high = min(99, decile_low + 9)
         band_label = f"{decile_low}-{decile_high}%"
+        step = self._price_step_pressure()
+        if step is not None:
+            state = f"The prompt is {step.used:,} tokens, {step.describe()}."
+        else:
+            state = f"Context window is at {band_label} of capacity."
         if ratio >= 0.70:
+            forced_at = f"{step.compact_at:,} tokens" if step is not None else "70%"
             recommendation = (
                 "call summarize_context() NOW — runtime fallback is imminent "
-                "(forced compaction at 70%) and forced summaries lose more "
+                f"(forced compaction at {forced_at}) and forced summaries lose more "
                 "context than self-timed ones"
             )
         elif ratio >= 0.55:
@@ -2518,7 +2548,7 @@ class AsyncAgentRunner:
         return (
             "\n\n"
             "<system-reminder>\n"
-            f"Context window is at {band_label} of capacity. "
+            f"{state} "
             f"Recommendation: {recommendation}.\n"
             "</system-reminder>"
         )
@@ -2661,12 +2691,22 @@ class AsyncAgentRunner:
                 # if it ever ends up in a cached prefix.
                 decile_low = int(ratio * 10) * 10
                 decile_high = min(99, decile_low + 9)
+                step = self._price_step_pressure()
+                if step is not None:
+                    crossed = (
+                        f"during this turn the prompt grew to {step.used:,} tokens, "
+                        f"{step.describe()}"
+                    )
+                    forced_at = f"At {step.compact_at:,} tokens"
+                else:
+                    crossed = f"window crossed {decile_low}-{decile_high}% during this turn"
+                    forced_at = "Past 70%"
                 self._channel3_advisory_pending = (
-                    f"[!CTX PRESSURE: window crossed {decile_low}-{decile_high}% "
-                    f"during this turn (was band {band_then} at turn start). "
+                    f"[!CTX PRESSURE: {crossed} "
+                    f"(was band {band_then} at turn start). "
                     "Finish your current immediate goal, then call "
                     "summarize_context() before issuing more tool calls. "
-                    "Past 70% the runtime compacts the history before its "
+                    f"{forced_at} the runtime compacts the history before its "
                     "next request.]"
                 )
         except Exception:  # noqa: BLE001

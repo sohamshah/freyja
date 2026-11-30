@@ -304,3 +304,29 @@ def test_the_tag_past_70_percent_says_what_happens():
     assert tag.startswith("[ctx: 72% (36,000/50,000)")
     assert "rejected" not in tag
     assert "the runtime compacts the history before its next request" in tag
+
+
+async def test_a_price_step_nearer_than_the_window_is_what_the_cues_name():
+    # GPT-6.2 bills a call at about 2x past a 272k prompt, on a 1.05M window.
+    # The runtime compacts at 90% of the step (244,800 tokens), long before
+    # 70% of the window, so the cues count toward the step: 150k and 230k are
+    # 15% and 23% of the window, which read as "no action needed".
+    from bridge.freyja_bridge import _build_pressure_tag
+
+    runner, provider = _runner([_end(150_000), _tools("c1", 230_000), _end(231_000)])
+    provider.model_id = "gpt-6.2-astra"
+    provider.context_window = 1_000_000 + RESERVED
+    session = Session.create(system_prompt="t")
+    await runner.run(session, "first task")
+
+    await runner.run(session, "second task")
+
+    note = provider.requests[1][-1].get_text()
+    assert "The prompt is 150,000 tokens, 122,000 tokens short of the 272,000-token price step" in note
+    assert "every call costs about 2x" in note
+    advisory = runner.consume_channel3_advisory()
+    assert "during this turn the prompt grew to 230,000 tokens" in advisory
+    assert "At 244,800 tokens the runtime compacts the history" in advisory
+    tag = _build_pressure_tag(runner)
+    assert tag.startswith("[ctx: 23% (231,000/1,000,000) · 41,000 tokens short of the 272,000-token price step")
+    assert "no action needed" not in tag

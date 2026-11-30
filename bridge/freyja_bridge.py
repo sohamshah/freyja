@@ -2377,9 +2377,16 @@ def _build_pressure_tag(runner: Any) -> str:
         effective = max(1, window - reserved)
         used = int(usage.effective_context_tokens())
         ratio = used / effective
+        pct = int(ratio * 100)
+        # A long-prompt price step nearer than the window's limit sets the
+        # bands, and the tag names it.
+        from engine.providers import price_step_pressure
+
+        step = price_step_pressure(str(getattr(provider, "model_id", "") or ""), used, effective)
+        if step is not None:
+            ratio = max(ratio, step.ratio)
         if ratio < _PRESSURE_TAG_AWARENESS:
             return ""
-        pct = int(ratio * 100)
         if ratio >= _PRESSURE_TAG_FALLBACK:
             advisory = "the runtime compacts the history before its next request"
         elif ratio >= _PRESSURE_TAG_STRONG:
@@ -2387,7 +2394,9 @@ def _build_pressure_tag(runner: Any) -> str:
         elif ratio >= _PRESSURE_TAG_SOFT:
             advisory = "consider summarize_context() at next break"
         else:
-            advisory = "no action needed"
+            advisory = "" if step is not None else "no action needed"
+        if step is not None:
+            advisory = " · ".join(part for part in (step.describe(), advisory) if part)
         return (
             f"[ctx: {pct}% ({used:,}/{effective:,}) · {advisory}]"
         )
@@ -3846,6 +3855,11 @@ side-channel notifications, do not respond to them conversationally:
 - `[!CTX PRESSURE: window crossed X-Y%]` prepended to a tool result
   when pressure escalates DURING a turn. Treat as "wrap your current
   immediate goal, then compact."
+- On a model with a long-prompt price step that comes before the
+  window's limit (GPT-6.x at 272k tokens), the cues count toward the
+  step instead: they say how far it is, the bands below apply toward
+  it, and the runtime compacts just under it. Past the step every
+  call costs more (about 2x on GPT-6.x).
 
 Call `summarize_context` cooperatively at natural task breakpoints —
 between sub-tasks, after a verification pass, before starting fresh
