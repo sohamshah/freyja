@@ -71,6 +71,31 @@ async def test_a_restored_session_goes_on_from_the_spend_it_saved(tmp_path, monk
     assert restarted.cumulative_cost == 551.0
 
 
+async def test_usage_carries_the_sessions_token_totals_across_turns_and_restores(tmp_path, monkeypatch):
+    # The runner's usage is reset each turn, and the app took its fields for
+    # the session's totals: one session showed 1,401 input tokens of ~279k.
+    import engine.providers as providers
+
+    monkeypatch.setattr(providers, "compute_cost", lambda _model, **_kw: 1.0)
+    first = _bridge_session(tmp_path, "test-tokens")
+    await first.initialize()
+    first.session.add_user_message("hello")
+    call = {"provider": "anthropic", "model": "claude-sonnet-5-5", "input_tokens": 1000,
+            "output_tokens": 200, "cache_read_tokens": 50_000, "cache_write_tokens": 3000}
+    with patch("bridge.freyja_bridge.emit"):
+        first._on_llm_call(call)  # turn 1
+        first._on_llm_call(call)  # turn 2
+        first._save_transcript()
+        restarted = _bridge_session(tmp_path, "test-tokens")
+        assert await restarted.try_restore_transcript()
+        restarted._on_llm_call(call)
+
+    fields = restarted._session_usage_fields()
+    assert (fields["sessionInputTokens"], fields["sessionOutputTokens"],
+            fields["sessionCacheReadTokens"], fields["sessionCacheWriteTokens"],
+            fields["cost"]) == (3000, 600, 150_000, 9000, 3.0)
+
+
 async def test_a_transcript_saved_before_it_kept_its_spend_takes_the_apps_total(tmp_path):
     import bridge.transcript_persistence as tp
 

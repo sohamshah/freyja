@@ -145,6 +145,24 @@ await check('usage that moves the cost updates the row', async () => {
   const kid = H().sessions.find((s) => s.id === 'kid')
   assert.ok(kid.totalCost > 0, `cost ${kid.totalCost}`)
 })
+await check("a session's token totals are the session's, not the last turn's", async () => {
+  // The bridge's token fields are the running turn's: one session showed
+  // 1,401 input tokens of the ~279k it had used.
+  useHarness.setState({ activeSessionId: 'root', sessions: [row('root')] })
+  H().handleEvent({
+    type: 'usage', sessionId: 'root', inputTokens: 1401, outputTokens: 826, cacheReadTokens: 341055,
+    cacheWriteTokens: 680, sessionInputTokens: 279000, sessionOutputTokens: 52000,
+    sessionCacheReadTokens: 9100000, sessionCacheWriteTokens: 700000, cost: 12, contextTokens: 344000,
+    contextWindow: 1000000,
+  })
+  const u = H().usage
+  assert.deepEqual(
+    [u.totalInputTokens, u.totalOutputTokens, u.totalCacheReadTokens, u.totalCacheWriteTokens],
+    [279000, 52000, 9100000, 700000],
+  )
+  assert.equal(u.lastTurnOutputTokens, 826)
+  assert.equal(H().sessions.find((s) => s.id === 'root').totalInputTokens, 279000)
+})
 
 console.log('\nkanban cards')
 const { deriveSnapshotFromTask } = await import('./src/renderer/lib/kanbanSnapshot.ts')

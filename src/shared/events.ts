@@ -1378,7 +1378,14 @@ export type BridgeEvent = Received & (
       outputTokens: number
       cacheReadTokens: number
       cacheWriteTokens: number
+      /** The session's total spend. The token fields above are the running
+       *  turn's; the session's totals are the session* fields (absent on a
+       *  sub-agent's usage, whose token fields are its run's). */
       cost: number
+      sessionInputTokens?: number
+      sessionOutputTokens?: number
+      sessionCacheReadTokens?: number
+      sessionCacheWriteTokens?: number
       /** Provider's real context window — authoritative dashboard denominator. */
       contextWindow?: number
       /** Estimated composition of the request context (system prompt + tool
@@ -1398,6 +1405,10 @@ export type BridgeEvent = Received & (
       cacheReadTokens: number
       cacheWriteTokens: number
       cost: number
+      sessionInputTokens?: number
+      sessionOutputTokens?: number
+      sessionCacheReadTokens?: number
+      sessionCacheWriteTokens?: number
       /** Provider's real context window — authoritative dashboard denominator. */
       contextWindow?: number
       systemPromptTokens?: number

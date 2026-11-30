@@ -4545,7 +4545,7 @@ def _new_tracing_registry(
     artifact_store: SessionArtifactStore | None = None,
     session_ledger: "SessionLedger | None" = None,
     label_for_session=None,
-    get_cumulative_cost=None,
+    get_session_usage=None,
     get_context_composition=None,
     tool_context=None,
 ):
@@ -4901,12 +4901,6 @@ def _new_tracing_registry(
                         context_tok = int(u.effective_context_tokens())
                     except Exception:  # noqa: BLE001
                         context_tok = in_tok
-                    cost = 0.0
-                    if get_cumulative_cost is not None:
-                        try:
-                            cost = float(get_cumulative_cost() or 0.0)
-                        except Exception:  # noqa: BLE001
-                            cost = 0.0
                     usage_event = {
                         "type": "usage",
                         "sessionId": session_id,
@@ -4915,11 +4909,17 @@ def _new_tracing_registry(
                         "outputTokens": out_tok,
                         "cacheReadTokens": cr_tok,
                         "cacheWriteTokens": cw_tok,
-                        "cost": cost,
+                        "cost": 0.0,
                         "contextWindow": _runner_ctx_window(
                             get_runner() if get_runner else None
                         ),
                     }
+                    # The session's totals: its cost and session*Tokens.
+                    if get_session_usage is not None:
+                        try:
+                            usage_event.update(get_session_usage() or {})
+                        except Exception:  # noqa: BLE001
+                            pass
                     # Context-composition breakdown (system / tools / transcript
                     # + tool count) so the panel can show what fills the floor.
                     if get_context_composition is not None:
@@ -5144,6 +5144,12 @@ class _BridgeSession:
         # pricing and silently undercounted by 5× on Opus and other
         # providers, and ignored cache reads + cache writes entirely).
         self.cumulative_cost: float = 0.0
+        # The tokens of those same calls, summed. The runner's usage is
+        # reset at each turn, so it holds the turn's tokens, not the
+        # session's.
+        self.session_tokens: dict[str, int] = {
+            "input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
+        }
 
         # Last observed pressure band — used to emit a telemetry event
         # only when the band changes, not on every LLM call. Bands match
@@ -5852,7 +5858,7 @@ class _BridgeSession:
             artifact_store=self.artifact_store,
             session_ledger=self.session_ledger,
             label_for_session=_label_for_session,
-            get_cumulative_cost=lambda: self.cumulative_cost,
+            get_session_usage=self._session_usage_fields,
             get_context_composition=lambda: self._context_composition(),
             tool_context=ToolContext(
                 session_id=self.id,
@@ -7698,9 +7704,12 @@ class _BridgeSession:
             return (0, 0, 0, 0, 0.0)
 
     def _usage_totals(self) -> dict[str, float]:
-        """The session's spend so far, saved with its transcript
-        (metadata.usage_totals) so a later runtime starts from it."""
-        return {"cost_usd": float(self.cumulative_cost)}
+        """The session's spend and tokens so far, saved with its transcript
+        (metadata.usage_totals) so a later runtime starts from them."""
+        return {
+            "cost_usd": float(self.cumulative_cost),
+            **{f"{k}_tokens": int(v) for k, v in self.session_tokens.items()},
+        }
 
     def seed_usage_totals(self, totals: Any) -> None:
         """Start from the spend an earlier runtime of this session recorded:
@@ -7715,10 +7724,27 @@ class _BridgeSession:
             return
         try:
             cost = float(totals.get("cost_usd") or 0.0)
+            tokens = {k: int(totals.get(f"{k}_tokens") or 0) for k in self.session_tokens}
         except (TypeError, ValueError):
             return
         if cost > self.cumulative_cost:
             self.cumulative_cost = cost
+        for k, v in tokens.items():
+            if v > self.session_tokens[k]:
+                self.session_tokens[k] = v
+
+    def _session_usage_fields(self) -> dict[str, Any]:
+        """The session totals every usage event carries: ``cost`` and the
+        ``session*Tokens``. Its inputTokens / outputTokens / cache fields
+        are the running turn's (the runner's usage, reset each turn)."""
+        t = self.session_tokens
+        return {
+            "cost": float(self.cumulative_cost),
+            "sessionInputTokens": int(t["input"]),
+            "sessionOutputTokens": int(t["output"]),
+            "sessionCacheReadTokens": int(t["cache_read"]),
+            "sessionCacheWriteTokens": int(t["cache_write"]),
+        }
 
     def _mark_usage_compacted(self, context_tokens_after: int) -> None:
         """Measure the context by its size after a compaction or a restore
@@ -8277,7 +8303,7 @@ class _BridgeSession:
             }
         )
         self._mirror_compaction_event("compaction_complete", complete_details)
-        _cum_in, cum_out, _cum_cr, _cum_cw, cost = self._current_usage_fields()
+        _cum_in, cum_out, _cum_cr, _cum_cw, _cost = self._current_usage_fields()
         emit(
             {
                 "type": "usage_snapshot",
@@ -8287,7 +8313,7 @@ class _BridgeSession:
                 "outputTokens": cum_out,
                 "cacheReadTokens": 0,
                 "cacheWriteTokens": 0,
-                "cost": cost,
+                **self._session_usage_fields(),
                 "contextWindow": _runner_ctx_window(self.runner),
                 **self._context_composition(),
             }
@@ -11775,9 +11801,9 @@ class _BridgeSession:
             #     Uses `effective_context_tokens()` which mirrors
             #     OpenClaw's "last value" pattern (last_input +
             #     last_cache_read + last_cache_write + output).
-            #   - `inputTokens` / output are cumulative billing totals so
-            #     session total spend still accrues across every
-            #     tool-use round trip.
+            #   - `inputTokens` / output are this turn's (the runner's
+            #     usage is reset each turn); the session's totals are the
+            #     `session*Tokens` fields (_session_usage_fields).
             cum_in = int(getattr(usage, "input", 0) or 0)
             cum_out = int(getattr(usage, "output", 0) or 0)
             cum_cr = int(getattr(usage, "cache_read", 0) or 0)
@@ -11804,7 +11830,7 @@ class _BridgeSession:
                     "outputTokens": cum_out,
                     "cacheReadTokens": cum_cr,
                     "cacheWriteTokens": cum_cw,
-                    "cost": float(self.cumulative_cost),
+                    **self._session_usage_fields(),
                     "contextWindow": _runner_ctx_window(self.runner),
                     # Context-composition breakdown (system / tools / transcript +
                     # tool count) so the ActivityPanel's segmented bar can render.
@@ -12859,6 +12885,9 @@ class _BridgeSession:
             # reads / writes) instead of the old hard-coded formula.
             if cost is not None:
                 self.cumulative_cost += float(cost)
+            for key, n in (("input", in_tok), ("output", out_tok),
+                           ("cache_read", cr_tok), ("cache_write", cw_tok)):
+                self.session_tokens[key] += n
 
             # Telemetry: persist per-call metrics for the metrics dashboard.
             # Also emit a live event so the renderer can update in real time
@@ -18098,7 +18127,7 @@ async def _handle_command(state: _BridgeState, cmd: dict[str, Any]) -> None:
                     "outputTokens": out_tok,
                     "cacheReadTokens": cr_tok,
                     "cacheWriteTokens": cw_tok,
-                    "cost": float(sess.cumulative_cost),
+                    **sess._session_usage_fields(),
                     "contextWindow": _runner_ctx_window(sess.runner),
                     **sess._context_composition(),
                 }

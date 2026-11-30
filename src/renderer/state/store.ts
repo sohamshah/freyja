@@ -3108,10 +3108,12 @@ function applyEventToSlice(slice: SessionSlice, ev: BridgeEvent): SessionSlice {
       next.usage = {
         ...slice.usage,
         currentContextTokens: contextTokens,
-        totalInputTokens: ev.inputTokens,
-        totalOutputTokens: ev.outputTokens,
-        totalCacheReadTokens: ev.cacheReadTokens,
-        totalCacheWriteTokens: ev.cacheWriteTokens,
+        // The session's totals. inputTokens etc. are the running turn's
+        // (a sub-agent's are its run's, and it sends no session fields).
+        totalInputTokens: ev.sessionInputTokens ?? ev.inputTokens,
+        totalOutputTokens: ev.sessionOutputTokens ?? ev.outputTokens,
+        totalCacheReadTokens: ev.sessionCacheReadTokens ?? ev.cacheReadTokens,
+        totalCacheWriteTokens: ev.sessionCacheWriteTokens ?? ev.cacheWriteTokens,
         totalCost: ev.cost,
         lastTurnInputTokens: contextTokens,
         lastTurnOutputTokens: ev.outputTokens,
@@ -3136,10 +3138,10 @@ function applyEventToSlice(slice: SessionSlice, ev: BridgeEvent): SessionSlice {
       next.usage = {
         ...slice.usage,
         currentContextTokens: contextTokens,
-        totalInputTokens: ev.inputTokens,
-        totalOutputTokens: ev.outputTokens,
-        totalCacheReadTokens: ev.cacheReadTokens,
-        totalCacheWriteTokens: ev.cacheWriteTokens,
+        totalInputTokens: ev.sessionInputTokens ?? ev.inputTokens,
+        totalOutputTokens: ev.sessionOutputTokens ?? ev.outputTokens,
+        totalCacheReadTokens: ev.sessionCacheReadTokens ?? ev.cacheReadTokens,
+        totalCacheWriteTokens: ev.sessionCacheWriteTokens ?? ev.cacheWriteTokens,
         contextWindow:
           ev.contextWindow && ev.contextWindow > 0
             ? ev.contextWindow
