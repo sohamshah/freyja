@@ -79,7 +79,8 @@ _BASH_EFFECT_PATTERNS = (
     # redirects.
     r"(^|[^>=\-])>>?(?![=&]|\s*&)\s*[^\s|&]+",
     r"\btee\b",
-    r"\b(mkdir|mv|cp|rm|rmdir|ln|touch|chmod|chown|truncate|dd|sed\s+-i|patch)\b",
+    # `dd=$(dirname $p)` and `echo $dd` set and read a variable; no `dd` runs.
+    r"(?<![${])\b(mkdir|mv|cp|rm|rmdir|ln|touch|chmod|chown|truncate|dd|sed\s+-i|patch)\b(?!=)",
     r"\b(npm|pnpm|yarn|bun)\s+(i|install|add|remove|ci|run\s+build)\b",
     r"\b(uv|pip|pip3|poetry)\s+(install|add|sync|remove)\b",
     r"\b(make|cargo|go)\s+(build|install|run|test|generate)\b",
@@ -94,6 +95,117 @@ _BASH_EFFECT_RE = re.compile("|".join(_BASH_EFFECT_PATTERNS), re.IGNORECASE)
 _BASH_HARMLESS_REDIRECT_RE = re.compile(
     r"(?:\d+|&)?>>?\s*(?:/dev/(?:null|stdout|stderr)\b|&(?:\d+|-))"
 )
+# A heredoc body and a quoted string are data: python fed to `python3 -`,
+# SQL, a sed or jq program, a message. A `>` or a verb in them is not a
+# shell write — `if n > 50:` in heredoc python, `s/x/<REDACTED>/` in a sed
+# script and `'MM-DD'` in SQL all made read-only commands into "actions".
+# The data is set aside, and only a script in it that writes files counts.
+# A command that runs a nested shell (`bash -c '…'`, `ssh host '…'`) keeps
+# its quotes, because there the quoted text is shell code.
+_HEREDOC_START_RE = re.compile(r"(?<!<)<<-?\s*(['\"]?)([A-Za-z_][\w.-]*)\1")
+# A command word, not a path or file name (config.fish, ~/.ssh, deploy.sh).
+_NESTED_CODE_RE = re.compile(r"(?<![\w.\-])(?:(?:ba|z|k|da|fi)?sh|ssh|eval|su)(?=\s|$|<)")
+_SCRIPT_WRITE_RE = re.compile(
+    # awk's `print $0 > "out"` (python's print always takes a parenthesis)
+    r"\bprintf?(?:\s+[^(\s;{}\n][^;{}\n]*)?\s*>"
+    r"|\bopen\((?:[^()\n]|\([^()\n]*\))*?,\s*(?:mode\s*=\s*)?['\"][bt]?[wax][bt+]?['\"]"
+    r"|\.(?:write_text|write_bytes|touch|mkdir|unlink|rmdir)\("
+    r"|\bos\.(?:remove|unlink|rename|replace|makedirs|mkdir|rmdir)\("
+    r"|\bshutil\.(?:copy\w*|move|rmtree)\("
+    r"|\b(?:writeFile|appendFile|mkdir|rm|unlink|rename|copyFile)(?:Sync)?\("
+)
+# Quoted text is swapped for this placeholder (holding the text's index), so a
+# quoted redirect target (`> "deps_$2.json"`) can still be read back.
+_DATA_MARK_RE = re.compile("\x01(\\d+)\x01")
+
+
+def _quote_end(code: str, i: int) -> int:
+    """Index of the quote closing the one at ``code[i]``, or -1. Inside
+    double quotes, `$(…)` and backticks nest their own quoting."""
+    if code[i] == "'":
+        return code.find("'", i + 1)
+    j, n = i + 1, len(code)
+    while j < n:
+        c = code[j]
+        if c == "\\":
+            j += 2
+        elif c == '"':
+            return j
+        elif code.startswith("$(", j):
+            depth, j = 1, j + 2
+            while j < n and depth:
+                c = code[j]
+                if c == "\\":
+                    j += 1
+                elif c in "'\"":
+                    j = _quote_end(code, j)
+                    if j < 0:
+                        return -1
+                elif c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                j += 1
+        elif c == "`":
+            j = code.find("`", j + 1)
+            if j < 0:
+                return -1
+            j += 1
+        else:
+            j += 1
+    return -1
+
+
+def _split_shell_data(command: str) -> tuple[str, list[str], bool]:
+    """Split ``command`` into its shell code and the data it carries.
+
+    Heredoc bodies are dropped from the code and quoted strings are replaced
+    with a placeholder; both go to the data list. The flag is False, and the
+    command comes back unchanged, when it runs nested shell code or its
+    quotes don't balance, so the caller over-counts rather than misses a
+    write.
+    """
+    code_lines: list[str] = []
+    data: list[str] = []
+    pending: list[str] = []  # heredoc delimiters still waiting for their body
+    body: list[str] = []
+    for line in command.split("\n"):
+        if pending:
+            if line.strip() == pending[0]:
+                pending.pop(0)
+                data.append("\n".join(body))
+                body = []
+            else:
+                body.append(line)
+            continue
+        code_lines.append(line)
+        pending.extend(m.group(2) for m in _HEREDOC_START_RE.finditer(line))
+    if pending:
+        return command, [], False
+    code = "\n".join(code_lines)
+    out: list[str] = []
+    i, n = 0, len(code)
+    while i < n:
+        c = code[i]
+        if c == "\\":
+            out.append(code[i:i + 2])
+            i += 2
+            continue
+        if c in "'\"":
+            j = _quote_end(code, i)
+            if j < 0:
+                return command, [], False
+            out.append(f"\x01{len(data)}\x01")
+            data.append(code[i + 1:j])
+            i = j + 1
+            continue
+        out.append(c)
+        i += 1
+    code = "".join(out)
+    if _NESTED_CODE_RE.search(code):
+        return command, [], False
+    return code, data, True
+
 
 # Strong negative self-claims that, when the ledger holds real effects, almost
 # certainly mean the agent forgot work it did. Only claims about the agent's
@@ -151,13 +263,16 @@ def classify_tool(tool_name: str) -> str:
 def classify_bash_command(command: str) -> str:
     """Classify a bash command as ``"effect"`` or ``"observation"``.
 
-    Effect = matches a known mutating verb/redirect. Everything else is an
+    Effect = a known mutating verb/redirect in the shell code, or a script in
+    a heredoc or quoted string that writes files. Everything else is an
     observation (the agent looked at something via the shell).
     """
     if not command or not command.strip():
         return "observation"
-    command = _BASH_HARMLESS_REDIRECT_RE.sub(" ", command)
-    return "effect" if _BASH_EFFECT_RE.search(command) else "observation"
+    code, data, _ = _split_shell_data(_BASH_HARMLESS_REDIRECT_RE.sub(" ", command))
+    if _BASH_EFFECT_RE.search(code) or any(_SCRIPT_WRITE_RE.search(d) for d in data):
+        return "effect"
+    return "observation"
 
 
 _PORCELAIN_VERB = {

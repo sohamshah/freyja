@@ -51,6 +51,15 @@ def test_classify_bash_command_tells_writes_from_reads():
         "grep -rn foo . 2>/dev/null > hits.txt",
         "date >> log 2>/dev/null",
         "jq '.x' in.json > out.json",
+        # The redirect sits outside the heredoc and quotes it feeds.
+        "cat > notes.md <<'EOF'\nsee 'a > b'\nEOF",
+        'jq . in.json > "out $n.json"',
+        # Quoted text is code when a nested shell runs it.
+        "bash -c 'echo hi > out.txt'",
+        # Heredoc python that writes a file is a write, `>` or not.
+        "python3 - <<'EOF'\np = 'a.py'\nopen(p, 'w').write(s)\nEOF",
+        "python3 -c \"from pathlib import Path; Path('a.md').write_text('x')\"",
+        "awk '{print $1 > \"ids.txt\"}' rows.tsv",
     ]:
         assert classify_bash_command(cmd) == "effect", cmd
     for cmd in [
@@ -79,6 +88,19 @@ def test_classify_bash_command_tells_writes_from_reads():
         "jq '.items[] | select(.n >= 3)' data.json",
         "echo 'a -> b'",
         "rg 'x => y' src",
+        # A `>` or a verb inside data — heredoc python, a sed program, SQL,
+        # a grep pattern — writes nothing; neither does a variable named dd.
+        "python3 - <<'EOF'\nif len(rows) > 50:\n    print(json.load(open('a.json')))\nEOF",
+        "sed -E 's/[A-Za-z0-9]{30,}/<REDACTED>/g' secrets.md",
+        "psql -c \"select to_char(t, 'MM-DD') from runs\"",
+        "grep -n '<style\\|patch' page.html",
+        "for p in a/b; do dd=$(dirname $p); echo $dd; done",
+        "awk 'length($0)>300{print NR}' ~/.zshrc",
+        # Quotes nest inside "$(…)"; a shell named in a path or a pattern
+        # runs nothing.
+        "echo \"$(git log -1 --format=\"%an's > %s\")\"",
+        "grep -n '>' ~/.config/fish/config.fish",
+        "grep -E 'eval .*>' ~/.zshrc",
     ]:
         assert classify_bash_command(cmd) == "observation", cmd
 
