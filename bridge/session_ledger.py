@@ -75,7 +75,6 @@ RESEARCH_TOOLS = frozenset({"web_search", "web_fetch", "fetch_url", "twitter_sea
 # with a `git status --porcelain` before/after delta for exact file attribution.
 _BASH_EFFECT_PATTERNS = (
     r"\bgit\s+(commit|push|merge|rebase|reset|checkout\s+-b|cherry-pick|tag|apply|am|revert|stash\s+(push|pop|apply)|clean)\b",
-    r"\bgh\s+(pr|release|issue)\s+(create|edit|merge|close)\b",
     # Output redirection into a file (not >&2). `->`, `=>` and `>=` are
     # arrows and comparisons (jq, gcloud filters, code in -c strings), not
     # redirects.
@@ -209,6 +208,261 @@ def _split_shell_data(command: str) -> tuple[str, list[str], bool]:
     return code, data, True
 
 
+# Commands that change something off this machine: an HTTP write, a GitHub
+# write, a cluster or cloud change. Matched per command, on words rather
+# than text, so a GET, a POST that only sends a filter, `--help` and
+# `--dry-run` stay reads.
+_SEGMENT_SPLIT_RE = re.compile(r"&&|\|\||[;|&\n()`]")
+_HTTP_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_LOOPBACK_URL_RE = re.compile(
+    r"^(?:https?://)?(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\])(?:[:/?#]|$)", re.IGNORECASE
+)
+_URL_RE = re.compile(r"^(?:https?://|(?:localhost|127\.\d+\.\d+\.\d+)[:/])", re.IGNORECASE)
+# POST endpoints that only answer a question: search and query APIs, and
+# model inference (a vulnerability lookup and a model probe were the only
+# false writes in ~15k real commands).
+_QUERY_POST_RE = re.compile(
+    r"(?:/(?:_search|search|query|query_range|_count|graphql|v1/messages|v1/messages/count_tokens"
+    r"|chat/completions|v1/completions|v1/embeddings|v1/responses)"
+    r"|:(?:predict|rawPredict|streamRawPredict|generateContent|streamGenerateContent|countTokens))"
+    r"/?(?:[?#]|$)"
+)
+_GH_WRITES = {
+    "pr": {"create", "merge", "review", "comment", "close", "edit", "reopen", "ready",
+           "lock", "unlock"},
+    "issue": {"create", "comment", "close", "edit", "reopen", "delete", "transfer", "lock",
+              "unlock", "pin", "unpin"},
+    "release": {"create", "delete", "edit", "upload"},
+    "repo": {"create", "delete", "edit", "fork", "rename", "archive"},
+    "workflow": {"run", "enable", "disable"},
+    "run": {"rerun", "cancel", "delete"},
+    "secret": {"set", "delete"},
+    "variable": {"set", "delete"},
+    "label": {"create", "edit", "delete"},
+}
+_KUBECTL_WRITES = frozenset({
+    "apply", "create", "delete", "patch", "scale", "edit", "set", "replace", "label",
+    "annotate", "cordon", "uncordon", "drain", "taint", "autoscale", "expose", "run",
+})
+_KUBECTL_READS = frozenset({
+    "get", "describe", "logs", "top", "exec", "port-forward", "explain", "api-resources",
+    "api-versions", "config", "version", "auth", "diff", "wait", "cp", "attach",
+    "cluster-info", "events", "help", "proxy",
+})
+_AZ_WRITES = frozenset({"create", "delete", "update", "set", "start", "stop", "restart",
+                        "purge", "upload"})
+_GCLOUD_WRITES = frozenset({"create", "delete", "update", "deploy", "patch", "set-iam-policy",
+                            "add-iam-policy-binding", "remove-iam-policy-binding"})
+_AWS_WRITE_OP_RE = re.compile(r"^(?:put|create|delete|update|terminate|modify)-[a-z]")
+
+
+def _curl_writes(args: list[str]) -> bool:
+    method = ""
+    sends = upload = get = head = False
+    i = 0
+    while i < len(args):
+        t = args[i]
+        nxt = args[i + 1] if i + 1 < len(args) else ""
+        if t in ("-X", "--request"):
+            method, i = nxt, i + 1
+        elif t.startswith("--request="):
+            method = t.split("=", 1)[1]
+        elif t.split("=", 1)[0] in ("--data", "--data-raw", "--data-binary", "--data-ascii",
+                                    "--data-urlencode", "--json", "--form", "--form-string"):
+            sends = True
+        elif t == "--upload-file":
+            upload = True
+        elif t == "--get":
+            get = True
+        elif t == "--head":
+            head = True
+        elif len(t) > 1 and t[0] == "-" and t[1] != "-":
+            for j, ch in enumerate(t[1:], start=2):
+                if ch in "dF":
+                    sends = True
+                elif ch == "X":
+                    method = t[j:] or nxt
+                elif ch == "T":
+                    upload = True
+                elif ch == "G":
+                    get = True
+                    continue
+                elif ch == "I":
+                    head = True
+                    continue
+                elif ch in "sSLfkvinqN#":
+                    continue
+                break  # the rest of the word (or the next one) is this flag's value
+        i += 1
+    if method:
+        verb = method.upper()
+    elif head or get:
+        verb = "GET"
+    elif upload:
+        verb = "PUT"
+    else:
+        verb = "POST" if sends else "GET"
+    if verb == "POST":
+        urls = [a for a in args if _URL_RE.match(a)]
+        if urls and all(_QUERY_POST_RE.search(u) for u in urls) and not any(
+            re.search(r"\bmutation\b", a) for a in args
+        ):
+            return False
+    return verb in _HTTP_WRITE_METHODS
+
+
+def _wget_writes(args: list[str]) -> bool:
+    for i, t in enumerate(args):
+        if t.startswith(("--post-data", "--post-file")):
+            return True
+        if t == "--method" and i + 1 < len(args):
+            return args[i + 1].upper() in _HTTP_WRITE_METHODS
+        if t.startswith("--method="):
+            return t.split("=", 1)[1].upper() in _HTTP_WRITE_METHODS
+    return False
+
+
+def _httpie_writes(args: list[str]) -> bool:
+    positional = [t for t in args if not t.startswith("-")]
+    if positional and positional[0].upper() in _HTTP_WRITE_METHODS | {"GET", "HEAD", "OPTIONS"}:
+        return positional[0].upper() in _HTTP_WRITE_METHODS
+    # `field=value`, `field:=json` and `field@file` send a body, so POST;
+    # `name==value` is a query parameter and `Header:value` a header.
+    return any(re.match(r"^[^=:@\s]+(?::=|=(?!=)|@)", t) for t in positional[1:])
+
+
+def _gh_writes(args: list[str]) -> bool:
+    if not args:
+        return False
+    if args[0] != "api":
+        return len(args) > 1 and args[1] in _GH_WRITES.get(args[0], ())
+    method, fields = "", False
+    for i, t in enumerate(args[1:], start=1):
+        if t in ("-X", "--method") and i + 1 < len(args):
+            method = args[i + 1]
+        elif t.startswith(("--method=", "-X")) and len(t) > 2:
+            method = t.split("=", 1)[1] if "=" in t else t[2:]
+        elif t in ("-f", "-F", "--field", "--raw-field", "--input") or t.startswith(
+            ("-f", "-F", "--field=", "--raw-field=", "--input=")
+        ):
+            fields = True
+    if method:
+        return method.upper() in _HTTP_WRITE_METHODS
+    if "graphql" in args:
+        # A GraphQL query goes out as a POST too; only a mutation writes.
+        return any(re.search(r"\bmutation\b", t) for t in args)
+    return fields
+
+
+def _kubectl_writes(args: list[str]) -> bool:
+    skip = False
+    for i, t in enumerate(args):
+        if t.startswith("-"):
+            skip = "=" not in t  # a global flag's value follows it
+            continue
+        if skip and t not in _KUBECTL_WRITES | _KUBECTL_READS | {"rollout"}:
+            skip = False
+            continue
+        if t == "rollout":
+            rest = [a for a in args[i + 1:] if not a.startswith("-")]
+            return bool(rest) and rest[0] in ("restart", "undo", "pause", "resume")
+        return t in _KUBECTL_WRITES
+    return False
+
+
+def _leading_words(args: list[str]) -> list[str]:
+    """The subcommand path: the words before the first flag."""
+    words = []
+    for t in args:
+        if t.startswith("-"):
+            break
+        words.append(t)
+    return words
+
+
+def _az_writes(args: list[str]) -> bool:
+    if args[:1] == ["rest"]:
+        for i, t in enumerate(args):
+            if t in ("--method", "-m") and i + 1 < len(args):
+                return args[i + 1].upper() in _HTTP_WRITE_METHODS
+            if t.startswith("--method="):
+                return t.split("=", 1)[1].upper() in _HTTP_WRITE_METHODS
+        return False
+    return any(w in _AZ_WRITES for w in _leading_words(args))
+
+
+def _gcloud_writes(args: list[str]) -> bool:
+    return any(w in _GCLOUD_WRITES for w in _leading_words(args))
+
+
+def _aws_writes(args: list[str]) -> bool:
+    words, skip = [], False
+    for t in args:
+        if t.startswith("-"):
+            skip = "=" not in t
+            continue
+        if skip:
+            skip = False
+            continue
+        words.append(t)
+    if len(words) < 2:
+        return False
+    return bool(_AWS_WRITE_OP_RE.match(words[1])) or (
+        words[0] == "s3" and words[1] in ("rm", "mv", "sync", "mb", "rb")
+    )
+
+
+_REMOTE_TOOLS = {
+    "curl": _curl_writes, "wget": _wget_writes, "http": _httpie_writes,
+    "https": _httpie_writes, "xh": _httpie_writes, "gh": _gh_writes,
+    "kubectl": _kubectl_writes, "az": _az_writes, "gcloud": _gcloud_writes,
+    "aws": _aws_writes,
+}
+
+
+def _tool_aliases(code: str) -> dict[str, str]:
+    """Variables a command sets to one of the tools (`GH=/opt/homebrew/bin/gh`,
+    `K=kubectl`), so `$GH pr create` reads as `gh pr create`."""
+    aliases = {}
+    for m in re.finditer(r"(?<![\w$])([A-Za-z_]\w*)=([^\s;&|)]+)", code):
+        tool = m.group(2).strip("'\"").rsplit("/", 1)[-1]
+        if tool in _REMOTE_TOOLS:
+            aliases[m.group(1)] = tool
+    return aliases
+
+
+def _segment_writes_remotely(
+    segment: str, data: list[str], aliases: dict[str, str] | None = None
+) -> bool:
+    """True when one shell command changes something off this machine."""
+    words = [
+        _DATA_MARK_RE.sub(lambda m: data[int(m.group(1))], w).strip("'\"")
+        for w in segment.split()
+    ]
+    if any(w in ("--help", "-h") or w.startswith(("--dry-run", "--dryrun")) for w in words):
+        return False
+    for i, w in enumerate(words):
+        var = re.fullmatch(r"\$\{?(\w+)\}?", w)
+        tool = (aliases or {}).get(var.group(1), "") if var else w.rsplit("/", 1)[-1]
+        check = _REMOTE_TOOLS.get(tool)
+        if check is None or (i and words[i - 1] in ("which", "command", "type", "man")):
+            continue
+        args = words[i + 1:]
+        if tool in ("curl", "wget", "http", "https", "xh"):
+            urls = [a for a in args if _URL_RE.match(a)]
+            if urls and all(_LOOPBACK_URL_RE.match(u) for u in urls):
+                return False  # a local service, not the outside world
+        return check(args)
+    return False
+
+
+def _writes_remotely(code: str, data: list[str]) -> bool:
+    aliases = _tool_aliases(code)
+    return any(
+        _segment_writes_remotely(s, data, aliases) for s in _SEGMENT_SPLIT_RE.split(code)
+    )
+
+
 # Where a write is scratch: the temp dirs, plus the session's own project
 # folder (SessionLedger.scratch_dirs). Saving `curl` output to /tmp or `az`
 # listings to the project folder changes nothing the operator owns, so it
@@ -218,7 +472,6 @@ _TEMP_DIRS = tuple(sorted({
     "/var/folders", "/private/var/folders",
     os.path.realpath(tempfile.gettempdir()),
 }))
-_SEGMENT_SPLIT_RE = re.compile(r"&&|\|\||[;|&\n()`]")
 _REDIRECT_TARGET_RE = re.compile(r"(?<![>=\-])>>?(?![=&]|\s*&)\s*([^\s|&;()<>]+)")
 _FILE_VERB_RE = re.compile(r"(?<![${])\b(mkdir|touch|rm|rmdir|tee|cp|mv|ln)\b(?!=)")
 
@@ -262,6 +515,7 @@ def bash_writes_only_scratch(
     code, data, split = _split_shell_data(_BASH_HARMLESS_REDIRECT_RE.sub(" ", command))
     if not split or any(_SCRIPT_WRITE_RE.search(d) for d in data):
         return False
+    aliases = _tool_aliases(code)
     for seg in _SEGMENT_SPLIT_RE.split(code):
         words = seg.split()
         if words[:1] == ["cd"]:
@@ -283,7 +537,7 @@ def bash_writes_only_scratch(
             ):
                 return False
             seg = seg[:m.start()]
-        if _BASH_EFFECT_RE.search(seg):
+        if _BASH_EFFECT_RE.search(seg) or _segment_writes_remotely(seg, data, aliases):
             return False
     return True
 
@@ -374,14 +628,20 @@ def classify_tool(tool_name: str) -> str:
 def classify_bash_command(command: str) -> str:
     """Classify a bash command as ``"effect"`` or ``"observation"``.
 
-    Effect = a known mutating verb/redirect in the shell code, or a script in
-    a heredoc or quoted string that writes files. Everything else is an
-    observation (the agent looked at something via the shell).
+    Effect = a known mutating verb/redirect in the shell code, a command that
+    changes something off this machine (an HTTP write, a GitHub, cluster or
+    cloud change), or a script in a heredoc or quoted string that writes
+    files. Everything else is an observation (the agent looked at something
+    via the shell).
     """
     if not command or not command.strip():
         return "observation"
     code, data, _ = _split_shell_data(_BASH_HARMLESS_REDIRECT_RE.sub(" ", command))
-    if _BASH_EFFECT_RE.search(code) or any(_SCRIPT_WRITE_RE.search(d) for d in data):
+    if (
+        _BASH_EFFECT_RE.search(code)
+        or _writes_remotely(code, data)
+        or any(_SCRIPT_WRITE_RE.search(d) for d in data)
+    ):
         return "effect"
     return "observation"
 

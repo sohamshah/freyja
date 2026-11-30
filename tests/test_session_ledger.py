@@ -61,6 +61,17 @@ def test_classify_bash_command_tells_writes_from_reads():
         "python3 - <<'EOF'\np = 'a.py'\nopen(p, 'w').write(s)\nEOF",
         "python3 -c \"from pathlib import Path; Path('a.md').write_text('x')\"",
         "awk '{print $1 > \"ids.txt\"}' rows.tsv",
+        # Changes off this machine: HTTP writes, GitHub, cluster and cloud.
+        "curl -s -X POST https://slack.com/api/chat.postMessage --data @msg.json",
+        "curl -sd 'title=x' https://api.example.com/items",
+        "gh pr review 12 -R org/repo --approve",
+        "GH=/opt/homebrew/bin/gh; $GH pr merge 12 --squash",
+        "gh api -X POST repos/o/r/pulls/1/reviews --input p.json",
+        "gh api graphql -f query='mutation { resolveReviewThread(input: {}) { thread { id } } }'",
+        "kubectl --context prod -n app rollout restart deploy/api",
+        "az keyvault secret set --vault-name v --name n --value x",
+        "gcloud run deploy api --image gcr.io/p/api",
+        "aws s3api put-object --bucket b --key k --body f",
     ]:
         assert classify_bash_command(cmd) == "effect", cmd
     for cmd in [
@@ -102,6 +113,17 @@ def test_classify_bash_command_tells_writes_from_reads():
         "echo \"$(git log -1 --format=\"%an's > %s\")\"",
         "grep -n '>' ~/.config/fish/config.fish",
         "grep -E 'eval .*>' ~/.zshrc",
+        # Reads that look like writes: GETs, a local service, a POST that
+        # only queries, a GraphQL query, help and dry runs.
+        "curl -s 'https://slack.com/api/conversations.history?channel=C1'",
+        "curl -s -G https://slack.com/api/search.messages --data-urlencode q=x",
+        "curl -s -X PUT 'http://127.0.0.1:9222/json/new?https://example.com'",
+        "curl -s -X POST https://api.osv.dev/v1/query -d '{\"package\": {}}'",
+        "gh api graphql -f query='{ viewer { login } }'",
+        "gh api -X GET search/issues -f q=bug",
+        "kubectl --context prod -n app get pods",
+        "kubectl apply -f app.yaml --dry-run=client",
+        "az vm create --help",
     ]:
         assert classify_bash_command(cmd) == "observation", cmd
 
