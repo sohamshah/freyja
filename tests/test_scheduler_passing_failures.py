@@ -269,6 +269,8 @@ def cannot_run(monkeypatch):
     monkeypatch.setattr(runtime, "fire_job", fire)
     monkeypatch.setattr(service_mod, "why_runs_wait", lambda: "the Mac is in DarkWake")
     monkeypatch.setattr(service_mod, "time", SimpleNamespace(time=time.time, monotonic=lambda: mac.awake))
+    # Every stretch awake counts from its start.
+    monkeypatch.setattr(service_mod, "_DARK_WAKE_AT_MOST_SECONDS", 0)
     return mac
 
 
@@ -331,6 +333,36 @@ async def test_a_due_job_runs_anyway_once_it_has_waited_half_an_hour(cannot_run)
     assert [(e["job_id"], e["reason"], e["waited_seconds"]) for e in waited] == [
         (job.id, "the Mac is in DarkWake", 30 * 60),
     ]
+
+
+async def test_a_sleeping_macs_maintenance_wakes_do_not_add_up_to_the_wait(cannot_run, monkeypatch):
+    monkeypatch.setattr(service_mod, "_DARK_WAKE_AT_MOST_SECONDS", 180)
+    # The clock runs while the Mac is awake and while it sleeps.
+    cannot_run.slept = 0.0
+    monkeypatch.setattr(service_mod, "time", SimpleNamespace(
+        time=lambda: time.time() + cannot_run.slept + cannot_run.awake,
+        monotonic=lambda: cannot_run.awake,
+    ))
+    service = SchedulerService(SimpleNamespace())
+    job = _due(_briefer())
+    # A night with the lid closed: 40 s in DarkWake every 15 minutes, for
+    # 15 hours, 40 minutes awake in all.
+    for _ in range(60):
+        await service._tick()
+        cannot_run.awake += 40
+        await service._tick()
+        cannot_run.slept += 15 * 60
+    assert cannot_run.fired == []
+
+    # Awake for good, its reading wrong: the run starts once the stretch is
+    # past a DarkWake's length and the half hour.
+    await _tick(service)
+    cannot_run.awake += 32 * 60
+    await _tick(service)
+    assert cannot_run.fired == []
+    cannot_run.awake += 60
+    await _tick(service)
+    assert cannot_run.fired == [job.id]
 
 
 async def test_a_job_due_later_waits_its_own_half_hour(cannot_run):

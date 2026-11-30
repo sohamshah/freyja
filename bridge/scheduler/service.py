@@ -184,15 +184,24 @@ _FAILURE_WINDOW_RUNS = (
 )
 
 # A due run waits out DarkWake and a lost network (machine.py), at most
-# this long counted while the Mac is awake: time.monotonic() stops while it
-# sleeps. The DarkWake reading comes from an undocumented IOKit function;
-# read wrong for good (a headless Mac mini that never sleeps), it held every
-# run forever. A sleeping Mac is in DarkWake a few seconds at a time: 1 to
-# 12 minutes in all from 06:00 to 09:00, at most 35 in a whole night (pmset,
-# Oct 30 to Nov 5), so a run held from 06:00 until the Mac is opened still
-# waits for it. One that runs anyway and fails for want of a network is
-# retried without counting.
+# this long counted while the Mac stays awake. The DarkWake reading comes
+# from an undocumented IOKit function; read wrong for good (a headless Mac
+# mini that never sleeps), it held every run forever. One that runs anyway
+# and fails for want of a network is retried without counting.
 _RUNS_WAIT_AT_MOST_SECONDS = 30 * 60
+
+# Only the part of a stretch awake past this counts toward that wait. A
+# sleeping Mac wakes for under a minute at a time (DarkWake: 523 wakes, at
+# most 46 s each; macOS caps its SleepService window at 180 s), about 40 s
+# every 15 minutes with the lid closed. Counted whole, those wakes added up
+# to the 30 minutes in about 11 hours, and a Mac left asleep over a weekend
+# started its runs in DarkWake. A Mac whose reading is wrong stays awake for
+# good, and its runs start after 33 minutes.
+_DARK_WAKE_AT_MOST_SECONDS = 180
+
+# The clock time between two looks beyond the time the Mac was awake that
+# says it slept in between: time.monotonic() stops while it sleeps.
+_SLEPT_AT_LEAST_SECONDS = 5
 
 # After such a wait, due runs start once the Mac has read as awake and
 # online this long, counted while it is awake. Read as it went back to
@@ -311,8 +320,13 @@ class SchedulerService:
         # When the Mac first read as able to run jobs again after a wait, by
         # time.monotonic(); None while it cannot (_AWAKE_BEFORE_RUNS_SECONDS).
         self._able_since: float | None = None
-        # When each due job began to wait for the Mac, by time.monotonic().
-        self._waiting_since: dict[str, float] = {}
+        # How long each due job has waited for the Mac, in awake time that
+        # counts (_DARK_WAKE_AT_MOST_SECONDS); the last look at the clocks
+        # (time.monotonic(), time.time()); and the start of the stretch the
+        # Mac has been awake since, by time.monotonic().
+        self._waited: dict[str, float] = {}
+        self._last_look: tuple[float, float] | None = None
+        self._awake_from = 0.0
         # Each job's last fire handed to the gateway or the app: its slot,
         # how many times in a row that slot was handed, when it may be
         # handed again if it comes back due, by time.monotonic(), and when
@@ -651,7 +665,7 @@ class SchedulerService:
             candidates.append(job_id)
             due.append(job)
         if not candidates:
-            self._waiting_since.clear()
+            self._waited.clear()
             return
         # Started in DarkWake or offline, a run fails with "Connection
         # error". Due jobs stay due and start once the Mac is awake and
@@ -685,7 +699,7 @@ class SchedulerService:
             logger.info("due jobs start: the wait is over (%s)", self._runs_wait_for)
             self._runs_wait_for = None
             self._able_since = None
-            self._waiting_since.clear()
+            self._waited.clear()
         for job_id in candidates:
             asyncio.create_task(
                 self._try_claim_and_fire(job_id, waited_for=reason),
@@ -695,14 +709,25 @@ class SchedulerService:
     def _waited_too_long(self, job_ids: list[str]) -> list[str]:
         """Those of the due ``job_ids`` that have waited for the Mac for
         ``_RUNS_WAIT_AT_MOST_SECONDS``, and run anyway. The rest wait on."""
-        now = time.monotonic()
-        self._waiting_since = {j: self._waiting_since.get(j, now) for j in job_ids}
-        overdue = [
-            j for j in job_ids
-            if now - self._waiting_since[j] >= _RUNS_WAIT_AT_MOST_SECONDS
-        ]
+        step = self._awake_time_that_counts()
+        self._waited = {
+            j: self._waited[j] + step if j in self._waited else 0.0 for j in job_ids
+        }
+        overdue = [j for j in job_ids if self._waited[j] >= _RUNS_WAIT_AT_MOST_SECONDS]
         self._waiting_job_ids.update(j for j in job_ids if j not in overdue)
         return overdue
+
+    def _awake_time_that_counts(self) -> float:
+        """The awake time since the last look that counts toward a wait:
+        that of a stretch the Mac has been awake longer than any DarkWake
+        lasts. None of a stretch that began since: the Mac slept between the
+        looks, and its clock time ran on without its awake time."""
+        mono, wall = time.monotonic(), time.time()
+        last, self._last_look = self._last_look, (mono, wall)
+        if last is None or (wall - last[1]) - (mono - last[0]) > _SLEPT_AT_LEAST_SECONDS:
+            self._awake_from = mono
+            return 0.0
+        return max(0.0, mono - max(last[0], self._awake_from + _DARK_WAKE_AT_MOST_SECONDS))
 
     async def _try_claim_and_fire(self, job_id: str, *, waited_for: str | None = None) -> None:
         """Acquire the job's record lock, re-read the job under it,
@@ -796,7 +821,7 @@ class SchedulerService:
             run_lock = None
             if waited_for is not None:
                 # A DarkWake or offline reading that is wrong shows here.
-                waited = time.monotonic() - self._waiting_since.get(job.id, time.monotonic())
+                waited = self._waited.get(job.id, 0.0)
                 logger.warning(
                     "job %s (%s) waited %d min (%s) and runs anyway",
                     job.id, job.name, waited // 60, waited_for,
