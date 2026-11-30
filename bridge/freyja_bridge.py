@@ -13579,7 +13579,9 @@ class _BridgeSession:
             "make sure it's still accurate. Heartbeat with progress if you're "
             "still working on them, complete them if they're done, or cancel "
             "if you've moved on. Tasks the operator sees but you've forgotten "
-            "about make the dashboard lie. Don't mention this reminder to the user.",
+            "about make the dashboard lie. Send these task calls next to your "
+            "next real tool call, not in a response of their own. Don't "
+            "mention this reminder to the user.",
             "",
             "Open tasks not touched recently:",
         ]

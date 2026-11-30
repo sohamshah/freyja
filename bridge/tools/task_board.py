@@ -540,7 +540,10 @@ class TaskBoardTool:
                 ↓
             cancelled  (work no longer relevant)
 
-Mark a task `active` BEFORE you start it — that's what shows the operator you're working on it. Multiple tasks can be `active` simultaneously when work is genuinely parallel (e.g. a background sub-agent working on one while you draft the next section).
+Mark a task `active` when you start it — that's what shows the operator you're working on it. A task you start right away: `create` it with `status=active` (one call, no separate `claim`). Multiple tasks can be `active` simultaneously when work is genuinely parallel (e.g. a background sub-agent working on one while you draft the next section).
+
+## Batch task calls with real work
+Every response costs a full model round trip, and a response that only updates tasks costs as much as one that does work. Send task calls in the same response as the tool calls that do the work: claim or create the task next to the first command for it, complete it next to the first call of the next step. Never spend a response on task bookkeeping alone, and do not update a task just to restate what you are already doing.
 
 ## Never mark `done` if
 - Tests are failing
@@ -555,7 +558,7 @@ Use `block` (with a `note` explaining why) for "stuck and need input." Use `canc
 Pass `add_blocked_by=["task_001"]` on an `update` action to gate task X on task Y. Or `add_blocks=["task_002"]` to declare that X must finish before Y starts (symmetric — sets both sides). Cycles are rejected automatically. A task with any non-terminal blocker is reported with `isBlocked=true` in list/show output; skip those when claiming next work.
 
 ## Heartbeats
-For work that takes minutes, call `action=heartbeat` with optional `progress` (0-100) and `note` so the operator sees you're still active. Heartbeats are cheap; use them.
+For one task that runs many minutes, send `action=heartbeat` with optional `progress` (0-100) and `note` so the operator sees you're still active. Send it next to your next real tool call, never in a response of its own. Skip it when the task will finish within a few more steps.
 
 ## Handoff payload on completion
 `complete` accepts `summary` (one-line outcome), `result` (longer detail), and `artifacts` (file paths or refs produced). The operator sees these in the rail — it's how they know what your work produced.
@@ -566,7 +569,7 @@ When spawning a worker with `sub_agent`, pass `task_id` so the worker inherits t
 ## Action summary
 - `list` — see all tasks (ordered: todo → active → blocked → done → cancelled, then priority, then created)
 - `show task_id=…` — full task with event history + deps
-- `create title=… body=… priority=… assignee=…` — new task; starts in `todo`
+- `create title=… body=… priority=… assignee=… status=…` — new task; starts in `todo`, or `status=active` to claim it in the same call
 - `claim task_id=…` — flip to `active`, set assignee, optional starting progress
 - `update task_id=… status=… progress=… body=… add_blocked_by=[…] add_blocks=[…] remove_blocked_by=[…] remove_blocks=[…]` — generic modification
 - `heartbeat task_id=… progress=… note=…` — liveness ping for long-running work
@@ -607,7 +610,7 @@ When spawning a worker with `sub_agent`, pass `task_id` so the worker inherits t
                     "status": {
                         "type": "string",
                         "enum": list(TASK_STATUSES),
-                        "description": "Explicit status override (rarely needed — prefer claim/complete/block/cancel)",
+                        "description": "On create: the starting status (active claims the task at once). On update: an explicit override (rarely needed — prefer claim/complete/block/cancel)",
                     },
                     "add_blocked_by": {
                         "type": "array",
@@ -714,6 +717,9 @@ When spawning a worker with `sub_agent`, pass `task_id` so the worker inherits t
                 raise ValueError(
                     "no task with id " + ", ".join(missing) + "; nothing was created"
                 )
+            initial = str(arguments.get("status") or "todo").strip().lower()
+            if initial not in TASK_STATUSES:
+                raise ValueError(f"invalid status {initial!r}; nothing was created")
             task = await self._board.create(
                 title=str(arguments.get("title") or "").strip(),
                 body=str(arguments.get("body") or "").strip(),
@@ -721,6 +727,30 @@ When spawning a worker with `sub_agent`, pass `task_id` so the worker inherits t
                 priority=int(arguments.get("priority") or 2),
                 actor=actor,
             )
+            # A starting status is applied in the same call. It was dropped:
+            # every `create status=active` landed in todo and cost the model
+            # another round trip to `claim` it.
+            if initial != "todo":
+                progress = arguments.get("progress")
+                if initial == "active":
+                    progress = max(int(progress or 0), 5)
+                elif initial == "done":
+                    progress = 100
+                await self._board.update(
+                    task.id,
+                    actor=actor,
+                    status=initial,
+                    assignee=(
+                        task.assignee or self._actor_label
+                        if initial == "active"
+                        else None
+                    ),
+                    progress=int(progress) if progress is not None else None,
+                    note=(
+                        str(arguments.get("note") or "").strip()
+                        or ("Claimed task" if initial == "active" else None)
+                    ),
+                )
             affected = await self._apply_dependency_edits(task.id, arguments, actor)
             payload = {"action": action, "task": self._task_view(self._board._tasks.get(task.id, task))}  # noqa: SLF001
             if affected.get("linked"):

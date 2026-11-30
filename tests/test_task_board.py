@@ -59,3 +59,13 @@ def test_a_finished_dependency_no_longer_reads_as_blocking():
     after = call(t, action="show", task_id="task_002")
     assert "blocked by:" not in after.content and "(blocked)" not in after.content
     assert "depended on (finished): task_001" in after.content
+
+
+def test_create_with_status_active_claims_the_task_in_one_call():
+    # Every `create status=active` landed in todo and needed a separate claim.
+    t = tool()
+    out = call(t, action="create", title="Map the infra", status="active", progress=0)
+    assert not out.is_error
+    task = ids(t)["task_001"]
+    assert task.status == "active" and task.started_at is not None
+    assert task.assignee == "parent" and task.progress == 5
