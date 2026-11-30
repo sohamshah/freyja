@@ -131,10 +131,28 @@ async def test_stopping_the_turn_stops_the_whole_process_group(tmp_path):
 
 async def test_a_timeout_stops_it_and_keeps_the_output(tmp_path):
     tool = BashTool(working_dir=str(tmp_path))
-    result = await _run(tool, "echo PARTIAL; sleep 5", timeout=0.1)
+    result = await _run(tool, "echo PARTIAL; sleep 5 > /dev/null & sleep 5", timeout=0.1)
     assert result.is_error
     assert "timed out after 0.1 seconds" in result.content
     assert "PARTIAL" in result.content
+    assert "background (`&`, `nohup … &`) were stopped too" in result.content
+
+
+async def test_a_job_left_on_the_commands_output_does_not_hold_the_call(tmp_path, monkeypatch):
+    # A sub-agent's `cmd &` (no session context) held the call until the
+    # 120 s time limit, which then killed the job.
+    monkeypatch.setattr(bs, "JOBS_GRACE_S", 0.05)
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    tool = BashTool(working_dir=str(tmp_path))
+    marker = _marker(1)
+    started = time.monotonic()
+    result = await _run(tool, f"echo STARTED; ({marker}; echo LATE) &", timeout=10)
+    assert time.monotonic() - started < 2
+    assert not result.is_error and "STARTED" in result.content
+    assert _alive(marker)
+    (log,) = (tmp_path / "freyja-background").glob("*.log")
+    assert str(log) in result.content
+    await _until(lambda: "LATE" in log.read_text(), timeout=5)
 
 
 async def test_a_backgrounded_command_still_has_its_time_limit(tmp_path):

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -37,6 +39,14 @@ MISSING_BASH_SUMMARY_ERROR = (
     "Error: `summary` is required for bash commands. Provide a short user-facing "
     "description of what will be executed, and do not repeat the full command."
 )
+
+# A lone `&` (not `&&`, `2>&1`, `&>` or `|&`): the command starts a job in
+# the background.
+_BACKGROUND_AMPERSAND = re.compile(r"(?<![&|>])&(?![&>])")
+
+# Background jobs left writing to a finished command's output, kept until
+# their output closes so the log file gets closed.
+_LINGERING_JOBS: set[asyncio.Task] = set()
 
 
 # Patterns that indicate dangerous commands
@@ -250,16 +260,24 @@ Commands are classified by risk level:
 - DANGEROUS: Destructive commands (rm -rf, git push --force) - requires explicit y/n confirmation
 
 The command runs with a timeout (default 120s) and captures both stdout and stderr.
+At the timeout the command and everything it started are stopped, background
+jobs included. A command that needs longer (a full test suite, a build, an eval
+run) should set a larger `timeout`; `&` does not make it run longer.
 
 If `command` is long, multiline, or contains an inline script, provide `summary`
 with a short user-facing description. Never repeat the full command in `summary`.
 
-For long-running commands, consider using & for background execution.
+To start a job that must keep running after this call (a dev server, a watcher),
+put it in the background with its output in a file:
+`nohup cmd > /tmp/job.log 2>&1 &`. The call returns when the shell exits. You
+get no notice when such a job ends: read its log, or check it with `kill -0 PID`.
+If a background job still writes to this command's output, the call returns
+anyway, the job keeps running, and the result names the log its output goes to.
 
-If the operator messages you while a command is running (after ~15s, or at
-once if they cut in), the command moves to the background instead of being
-stopped: the result says so and shows the output so far, the command keeps
-running, and a memo arrives when it exits.""",
+In a main session, if the operator messages you while a command is running
+(after ~15s, or at once if they cut in), the command moves to the background
+instead of being stopped: the result says so and shows the output so far, the
+command keeps running, and a memo arrives when it exits.""",
             parameters={
                 "type": "object",
                 "properties": {
@@ -378,14 +396,24 @@ running, and a memo arrives when it exits.""",
             if outcome == "timeout":
                 await running.stop()
                 partial = _format_output(bytes(running.stdout), bytes(running.stderr), None)
+                jobs_note = (
+                    "\nJobs it started in the background (`&`, `nohup … &`) were "
+                    "stopped too: the timeout stops the whole process group. "
+                    "For a long run, set a larger `timeout`."
+                    if _BACKGROUND_AMPERSAND.search(command)
+                    else ""
+                )
                 return ToolResult(
                     call_id=call_id,
                     content=(
                         f"Error: Command timed out after {timeout} seconds and was "
-                        f"stopped\nSummary: {summary}\n\nOutput before the timeout:\n{partial}"
+                        f"stopped\nSummary: {summary}{jobs_note}\n\n"
+                        f"Output before the timeout:\n{partial}"
                     ),
                     is_error=True,
                 )
+            if outcome == "background_jobs":
+                return self._leave_jobs_running(call_id, running, tool_ctx)
             if outcome != "exited" and tool_ctx is not None:
                 return self._move_to_background(
                     call_id, command, summary, running, tool_ctx,
@@ -407,6 +435,38 @@ running, and a memo arrives when it exits.""",
                 content=f"Error executing command: {e}\nSummary: {summary}",
                 is_error=True,
             )
+
+    def _leave_jobs_running(
+        self,
+        call_id: str,
+        running: StreamingProcess,
+        tool_ctx: ToolContext | None,
+    ) -> ToolResult:
+        """The shell exited, but jobs it started with `&` still write to its
+        output. Return now and keep draining that output into a log, so the
+        jobs neither hold the call until its time limit nor die of a closed
+        pipe."""
+        out_dir = (
+            Path(tool_ctx.output_dir)
+            if tool_ctx is not None
+            else Path(tempfile.gettempdir()) / "freyja-background"
+        )
+        log_path = out_dir / f"{new_background_id()}.log"
+        code = running.proc.returncode
+        content = _format_output(bytes(running.stdout), bytes(running.stderr), code)
+        running.detach(log_path)
+        drain = asyncio.get_running_loop().create_task(running.finished())
+        _LINGERING_JOBS.add(drain)
+        drain.add_done_callback(_LINGERING_JOBS.discard)
+        pgid = running.proc.pid
+        content += (
+            "\n\nThe shell exited, but jobs it started in the background still "
+            f"write to its output. They keep running; their output now goes to "
+            f"{log_path}. Stop them with `kill -TERM -- -{pgid}` (their process "
+            "group). Next time send a background job's output to a file: "
+            "`cmd > file.log 2>&1 &`."
+        )
+        return ToolResult(call_id=call_id, content=content, is_error=code != 0)
 
     def _move_to_background(
         self,

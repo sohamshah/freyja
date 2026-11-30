@@ -48,6 +48,9 @@ SOFT_YIELD_AFTER_S = 15.0
 TERM_GRACE_S = 1.0
 # How often a running command is checked for its time limit or a yield request.
 POLL_S = 0.25
+# After the shell exits, how long its output may stay open before the call
+# returns anyway: something it started with `&` still holds the pipes.
+JOBS_GRACE_S = 0.5
 # The log a tool result shows inline when a command moves to the background.
 TAIL_LINES = 40
 
@@ -215,8 +218,14 @@ class StreamingProcess:
         should_yield: Callable[[float], str | None] | None,
         poll_s: float | None = None,
     ) -> str:
-        """``"exited"``, ``"timeout"``, or a yield reason. Cancellation stops
-        the process group and propagates."""
+        """``"exited"``, ``"timeout"``, ``"background_jobs"``, or a yield
+        reason. Cancellation stops the process group and propagates.
+
+        ``"background_jobs"``: the shell exited, but jobs it started with
+        `&` still hold its stdout/stderr. Waiting for those pipes to close
+        held every `cmd &` until the time limit, which then killed the job.
+        (``proc.wait()`` waits for the pipes too; ``returncode`` does not.)
+        """
         if poll_s is None:
             poll_s = POLL_S
         try:
@@ -224,6 +233,9 @@ class StreamingProcess:
                 done, _ = await asyncio.wait({self._done}, timeout=poll_s)
                 if done:
                     return "exited"
+                if self.proc.returncode is not None:
+                    done, _ = await asyncio.wait({self._done}, timeout=JOBS_GRACE_S)
+                    return "exited" if done else "background_jobs"
                 ran = time.monotonic() - started
                 if timeout is not None and ran >= timeout:
                     return "timeout"
