@@ -116,6 +116,31 @@ def test_no_marker_when_nothing_before_the_reminders_can_carry_it() -> None:
         assert empty == before
 
 
+def test_a_reminder_wrapped_tail_marks_the_nearest_earlier_block() -> None:
+    # An operator follow-up after the reply starts with a reminder header. With
+    # no marker at all, a live request read only up to the summary breakpoint
+    # and billed 156,448 tokens uncached.
+    follow_up = "<system-reminder>The operator sent this follow-up.</system-reminder>\nand the tenant?"
+    msgs = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "t", "signature": "s"},
+            {"type": "text", "text": "the reply"},
+        ]},
+        {"role": "user", "content": follow_up},
+    ]
+    _try_cache_conversation_tail(msgs)
+    assert msgs[-1]["content"] == follow_up
+    assert [b["text"] for b in _marked(msgs[1])] == ["the reply"]
+
+    # Same once the runner has appended its reminders as their own block.
+    msgs[1]["content"][-1].pop("cache_control")
+    msgs[-1] = _user(_text(follow_up), _text(REMINDER))
+    _try_cache_conversation_tail(msgs)
+    assert _count_cache_breakpoints(msgs) == 1
+    assert [b["text"] for b in _marked(msgs[1])] == ["the reply"]
+
+
 # ─── budget ───────────────────────────────────────────────────────────
 
 

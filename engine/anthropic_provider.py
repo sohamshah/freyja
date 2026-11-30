@@ -1888,9 +1888,19 @@ def _try_cache_conversation_tail(anthropic_messages: list[dict[str, Any]]) -> No
     tokens of guidance, which is the cost shape the tail-append seam was
     designed for.
 
-    No-ops when the tail message already carries a marker (it IS the compaction
-    summary), when there is no marker budget left, or when the tail has no
-    stable block to attach to.
+    When the tail message has no such block
+    ───────────────────────────────────────
+    Some user messages carry the marker in their own text: an operator
+    follow-up that arrives mid-turn starts with a reminder header, and so does
+    the first message after a stop. With no breakpoint at all, such a request
+    read only up to the compaction summary (one call billed 156,448 tokens
+    uncached). The breakpoint then goes on the nearest earlier block that can
+    carry one, such as the reply before the follow-up, so the request reads
+    what the previous request cached and writes only what came since.
+
+    No-ops when the block it would mark is already marked (the compaction
+    summary), when there is no marker budget left, or when no block can carry
+    a marker.
     """
     if not anthropic_messages:
         return
@@ -1899,34 +1909,31 @@ def _try_cache_conversation_tail(anthropic_messages: list[dict[str, Any]]) -> No
         # are marked outside the messages list and so aren't counted here.
         return
 
-    last = anthropic_messages[-1]
-    content = last.get("content")
-
-    if isinstance(content, str):
-        # No reminders were appended (or they were fused in, which the runner
-        # no longer does). The whole message is stable.
-        if not content or _EPHEMERAL_REMINDER_MARKER in content:
-            return
-        last["content"] = [
-            {"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}
-        ]
-        return
-
-    if not isinstance(content, list) or not content:
-        return
-
-    for block in reversed(content):
-        if not isinstance(block, dict):
+    for message in reversed(anthropic_messages):
+        if message.get("role") == "system":
             continue
-        if block.get("cache_control"):
-            # Already the compaction-summary breakpoint — one is enough.
-            return
-        if block.get("type") == "text" and _EPHEMERAL_REMINDER_MARKER in (
-            block.get("text") or ""
-        ):
+        content = message.get("content")
+        if isinstance(content, str):
+            if content.strip() and _EPHEMERAL_REMINDER_MARKER not in content:
+                message["content"] = [
+                    {"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}
+                ]
+                return
             continue
-        block["cache_control"] = {"type": "ephemeral"}
-        return
+        for block in reversed(content if isinstance(content, list) else []):
+            if not isinstance(block, dict):
+                continue
+            if block.get("cache_control"):
+                # Already the compaction-summary breakpoint — one is enough.
+                return
+            if block.get("type") in ("thinking", "redacted_thinking"):
+                continue  # the API takes no cache_control on these
+            if block.get("type") == "text" and _EPHEMERAL_REMINDER_MARKER in (
+                block.get("text") or ""
+            ):
+                continue
+            block["cache_control"] = {"type": "ephemeral"}
+            return
 
 
 def create_anthropic_provider(
