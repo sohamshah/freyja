@@ -670,6 +670,17 @@ MODEL_REGISTRY: dict[str, dict[str, object]] = {
         "reasoning_default": "high",
     },
     # Google Gemini (GEMINI_API_KEY)
+    # Gemini 4 Neon (2026-11-18): low/medium/high/xhigh, default high.
+    # Probed 2026-11-30: MINIMAL 400s, XHIGH answers, and neither
+    # thinkingBudget 0 nor any level turns its thinking off.
+    "gemini-4-neon": {
+        "provider": "google",
+        "context_window": 1_048_576,
+        "thinking": True,
+        "reasoning_mode": "effort",
+        "reasoning_levels": ("low", "medium", "high", "xhigh"),
+        "reasoning_default": "high",
+    },
     "gemini-4-argon": {
         "provider": "google",
         "context_window": 1_048_576,
@@ -701,12 +712,15 @@ MODEL_REGISTRY: dict[str, dict[str, object]] = {
         "reasoning_levels": ("low", "medium", "high", "xhigh"),
         "reasoning_default": "high",
     },
+    # 3.1 Pro has no MINIMAL rung (400, probed 2026-11-30, and the thinking
+    # docs list low/medium/high). The picker offered "minimal" anyway, and
+    # the provider quietly sent LOW for it.
     "gemini-3.1-pro-preview": {
         "provider": "google",
         "context_window": 1_048_576,
         "thinking": True,
         "reasoning_mode": "effort",
-        "reasoning_levels": ("minimal", "low", "medium", "high"),
+        "reasoning_levels": ("low", "medium", "high"),
         "reasoning_default": "high",
     },
     "gemini-3.8-flash": {
@@ -860,6 +874,8 @@ MODEL_PRICING_PER_M: dict[str, tuple[float, float, float] | tuple[float, float, 
     # both double on Dec 1, 2026 (MODEL_PRICE_CHANGES). Hydrogen has no
     # intro price. Caching is implicit only; thinking tokens bill at the
     # output rate. No prompt-length tiers (aistudio pricing page, 2026-11-17).
+    # Neon (2026-11-18): $3/$15, $0.15 cached, flat, no intro price.
+    "gemini-4-neon": (3.0, 15.0, 0.15),
     "gemini-4-argon": (2.0, 10.0, 0.10),
     "gemini-4-carbon": (2.0, 10.0, 0.10),
     "gemini-4-hydrogen": (1.50, 7.50, 0.075),
@@ -872,7 +888,9 @@ MODEL_PRICING_PER_M: dict[str, tuple[float, float, float] | tuple[float, float, 
     "gemini-3.8-flash": (0.75, 3.75, 0.075),
     "gemini-3.6-flash": (0.75, 3.75, 0.075),
     "gemini-3.5-flash-lite": (0.30, 2.50, 0.03),
-    "gemini-3.1-flash-lite": (0.10, 0.40, 0.025),
+    # 3.1 Flash-Lite: $0.25 in (text/image/video; audio $0.50), $1.50 out,
+    # $0.025 cached (pricing page, 2026-11-30). Was $0.10/$0.40 here.
+    "gemini-3.1-flash-lite": (0.25, 1.50, 0.025),
 }
 
 
@@ -1128,10 +1146,13 @@ FALLBACK_CHAINS: dict[str, list[str]] = {
     # Retired Gemini ids (3.7/3.5 Flash routed to 3.8/3.6, 3.1 Flash 404,
     # the access-limited 2.5 models) live in RETIRED_MODEL_REPLACEMENTS
     # below, not here.
-    "gemini-4-carbon": ["gemini-4-argon", "gemini-4-hydrogen"],
-    "gemini-4-hydrogen": ["gemini-4-argon", "gemini-3.8-flash"],
-    "gemini-4-argon": ["gemini-4-hydrogen", "gemini-3.8-flash"],
-    "gemini-3.1-pro-preview": ["gemini-4-argon", "gemini-3.8-flash"],
+    # Neon scores level with Carbon and above Argon for less, so it is the
+    # first stand-in for both; Argon now costs Carbon's price.
+    "gemini-4-neon": ["gemini-4-carbon", "gemini-4-hydrogen"],
+    "gemini-4-carbon": ["gemini-4-neon", "gemini-4-hydrogen"],
+    "gemini-4-hydrogen": ["gemini-4-neon", "gemini-3.8-flash"],
+    "gemini-4-argon": ["gemini-4-hydrogen", "gemini-4-neon"],
+    "gemini-3.1-pro-preview": ["gemini-4-neon", "gemini-4-hydrogen"],
     "gemini-3.8-flash": ["gemini-3.6-flash", "gemini-3.5-flash-lite"],
     "gemini-3.6-flash": ["gemini-3.8-flash", "gemini-3.5-flash-lite"],
     "gemini-3.5-flash-lite": ["gemini-3.1-flash-lite", "gemini-3.6-flash"],

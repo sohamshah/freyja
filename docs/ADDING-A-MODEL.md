@@ -137,7 +137,11 @@ call (title generation, judge synthesis, compaction summaries) 400s on
 that model. Argon reproduced this exactly on 2026-10-28 until it was
 added. The reasoning ladders in #11 and #13 must omit `minimal` too.
 
-`_XHIGH_MODELS` in the same file lists the Gemini models with an XHIGH thinking level above HIGH (Gemini 4 Hydrogen). Only those get XHIGH for an `xhigh` or `max` effort; every other Gemini stays at HIGH, because Argon and Carbon answer XHIGH with a 400. google-genai 2.0.0 has no XHIGH member but sends the string.
+`_XHIGH_MODELS` in the same file lists the Gemini models with an XHIGH thinking level above HIGH (Gemini 4 Hydrogen and Neon). Only those get XHIGH for an `xhigh` or `max` effort; every other Gemini stays at HIGH, because Argon, Carbon, 3.1 Pro and the 3.x Flash models answer XHIGH with a 400. google-genai 2.0.0 has no XHIGH member but sends the string.
+
+Every rung in a Gemini ladder must reach the wire as itself; `tests/test_gemini_thinking_floor.py` checks this for each Google model in `MODEL_REGISTRY`. A rung the model lacks is not a 400 in Freyja, because the provider floors it, so the picker would show one level while the model runs another (3.1 Pro offered `minimal` this way until 2026-11-30).
+
+The legacy `thinkingBudget: 0` turned thinking off on 3.8 Flash, 3.6 Flash and 3.1 Flash-Lite in a probe on 2026-11-30, but Neon and Hydrogen still thought, 3.1 Pro answered 400 ("only works in thinking mode") and 3.5 Flash-Lite answered 400. Google's thinking docs no longer list `thinking_budget` for these models, so Freyja does not use it and offers no `none` rung on Gemini.
 
 Two Gemini-specific notes while you are in this file:
 

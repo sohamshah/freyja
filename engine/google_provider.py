@@ -80,12 +80,14 @@ _EFFORT_TO_THINKING_LEVEL: dict[str, str] = {
 }
 
 # Models with an XHIGH thinking level above HIGH. Gemini 4 Hydrogen
-# (2026-11-12) is the only one: probed 2026-11-17, Hydrogen answered XHIGH
+# (2026-11-12) was the first: probed 2026-11-17, Hydrogen answered XHIGH
 # with 200 while Argon and Carbon answered 400. google-genai 2.0.0 has no
 # XHIGH member but passes the string through. Everywhere else "xhigh" and
 # "max" stay at HIGH, so a ladder mistake can't turn into a 400.
 _XHIGH_MODELS: tuple[str, ...] = (
     "gemini-4-hydrogen",
+    # Neon (2026-11-18): XHIGH answered 200 (probed 2026-11-30).
+    "gemini-4-neon",
 )
 
 
@@ -123,6 +125,8 @@ _MINIMAL_UNSUPPORTED_MODELS: tuple[str, ...] = (
     # both answered MINIMAL with the same 400 (probed 2026-11-17).
     "gemini-4-carbon",
     "gemini-4-hydrogen",
+    # Neon (2026-11-18): the same 400 (probed 2026-11-30).
+    "gemini-4-neon",
 )
 
 

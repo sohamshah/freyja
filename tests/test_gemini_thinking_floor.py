@@ -75,12 +75,30 @@ def test_default_output_cap_leaves_room_for_thinking():
 
 @pytest.mark.parametrize(
     "model,level",
-    [("gemini-4-hydrogen", "XHIGH"), ("gemini-4-argon", "HIGH"), ("gemini-4-carbon", "HIGH")],
+    [
+        ("gemini-4-hydrogen", "XHIGH"), ("gemini-4-neon", "XHIGH"),
+        ("gemini-4-argon", "HIGH"), ("gemini-4-carbon", "HIGH"),
+    ],
 )
 def test_xhigh_reaches_the_wire_only_on_models_that_have_it(model, level):
-    """Hydrogen has an XHIGH level; Argon and Carbon answer it with 400
-    (probed 2026-11-17), so there it stays at HIGH."""
+    """Hydrogen and Neon have an XHIGH level; Argon and Carbon answer it with
+    400 (probed 2026-11-17), so there it stays at HIGH."""
     for effort in ("xhigh", "max"):
         tc = _provider(model)._build_thinking_config(ThinkingConfig(enabled=True, effort=effort))
         assert tc is not None and tc.thinking_level.value == level
 
+
+
+def test_every_level_the_picker_offers_reaches_the_wire_as_that_level():
+    """A rung in a Gemini model's ladder must be sent as itself. 3.1 Pro
+    offered "minimal", which it answers with 400 (probed 2026-11-30), and
+    the provider quietly sent LOW instead, so the picker said one level
+    while the model ran another."""
+    from engine.providers import MODEL_REGISTRY
+
+    google = {m: e for m, e in MODEL_REGISTRY.items() if e["provider"] == "google"}
+    assert "gemini-4-neon" in google
+    for model, entry in google.items():
+        for level in entry["reasoning_levels"]:
+            tc = _provider(model)._build_thinking_config(ThinkingConfig(enabled=True, effort=level))
+            assert tc is not None and tc.thinking_level.value == level.upper(), (model, level)

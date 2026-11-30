@@ -3201,15 +3201,18 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "description": "320B/18B MoE, first natively multimodal GLM (image in). Near-flagship coding at ~1/9 the price ($0.15/$0.50). Reasoning always on. Great fanout slot.",
     },
     # ─── Google Gemini (GEMINI_API_KEY) ────────────────────────────────
+    # Scores in the descriptions: Artificial Analysis Intelligence Index
+    # (v5.0.2) and its measured output speeds, read 2026-11-30; the peers
+    # named are at their max effort. Prices: Google's pricing page, same day.
     {
-        "id": "gemini-4-argon",
+        "id": "gemini-4-neon",
         "family": "google",
-        "label": "Gemini 4 Argon",
+        "label": "Gemini 4 Neon",
         "tier": "max",
         "contextWindow": 1_048_576,
         "thinking": True,
         "envVar": "GEMINI_API_KEY",
-        "description": "Google's flagship (GA Oct 13, 2026). Frontier coding, agentic, math and science work. 1M ctx, 64k out (1M with long decode); text, image, video, audio and PDF in. Intro $2/$10 through Nov 30, 2026, then $4/$20. Paid tier only.",
+        "description": "Google's newest frontier Gemini (Nov 18, 2026), between Carbon's depth and Hydrogen's speed. The highest-scoring Gemini: Artificial Analysis index 62 at xhigh, 60 at its default high (GPT-6.2 Astra 62, Opus 5.5 59, Fable 5.2 65), and first on the coding-agent index. $3/$15 per MTok ($0.15 cached); Google puts its cost per task 32% under Carbon. ~100 tok/s. Thinking low to xhigh, never off. 1M ctx, 64k out; text, image, video, audio and PDF in.",
     },
     {
         "id": "gemini-4-carbon",
@@ -3219,10 +3222,7 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "contextWindow": 1_048_576,
         "thinking": True,
         "envVar": "GEMINI_API_KEY",
-        # Gated from its 2026-10-28 announcement until the API served it
-        # (GA 2026-11-10). Probed 2026-11-17: LOW/MEDIUM/HIGH answer,
-        # MINIMAL and XHIGH are 400s, so it keeps Argon's ladder.
-        "description": "Google's strongest model (GA Nov 10, 2026): gains over Argon on coding, agentic work and cyber defense. 1M ctx, 64k out; text, image, video, audio and PDF in. Intro $2/$10 through Nov 30, 2026, then $4/$20.",
+        "description": "Google's deepest reasoner, for the hardest long projects (GA Nov 10, 2026). Artificial Analysis index 60 at high, 58 at its default medium: level with Neon at high, but slower (~60 tok/s) and pricier. $4/$20 per MTok ($0.20 cached) from Dec 1, 2026 (intro $2/$10 through Nov 30). Thinking low, medium or high; no xhigh. 1M ctx, 32k out; text, image, video, audio and PDF in.",
     },
     {
         "id": "gemini-4-hydrogen",
@@ -3232,7 +3232,17 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "contextWindow": 1_048_576,
         "thinking": True,
         "envVar": "GEMINI_API_KEY",
-        "description": "Fast Gemini 4 for agentic work and everyday coding (Nov 12, 2026). Scores just above Argon at $1.50/$7.50 flat, and finishes tasks ~2.5x faster than 3.8 Flash. The only Gemini with an xhigh thinking level. 1M ctx.",
+        "description": "Fast Gemini 4 for everyday coding and agentic work (Nov 12, 2026). Artificial Analysis index 54 at xhigh, 51 at its default high: Argon's score for well under half Argon's price, near Sonnet 5.5 (55). $1.50/$7.50 per MTok ($0.075 cached). Fastest Gemini 4 at ~170 tok/s; Google says it makes 5x fewer fabricated claims than 3.8 Flash. Thinking low to xhigh, never off. 1M ctx, 64k out.",
+    },
+    {
+        "id": "gemini-4-argon",
+        "family": "google",
+        "label": "Gemini 4 Argon",
+        "tier": "max",
+        "contextWindow": 1_048_576,
+        "thinking": True,
+        "envVar": "GEMINI_API_KEY",
+        "description": "First Gemini 4 (GA Oct 13, 2026), now outclassed. Artificial Analysis index 51 at high, 48 at its default medium. From Dec 1, 2026 it costs Carbon's $4/$20 per MTok ($0.20 cached; intro $2/$10 through Nov 30), while Hydrogen scores the same for $1.50/$7.50. Keep it to match earlier runs. ~78 tok/s. Thinking low, medium or high. 1M ctx, 32k out.",
     },
     {
         "id": "gemini-3.1-pro-preview",
@@ -3242,7 +3252,7 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "contextWindow": 1_048_576,
         "thinking": True,
         "envVar": "GEMINI_API_KEY",
-        "description": "Previous Google flagship (Feb 2026). Now $2/$12 under 200k ctx and $4/$18 above — Argon is cheaper and stronger; keep for matching earlier runs. 1M ctx, native multimodal.",
+        "description": "Previous Google flagship (preview, Feb 2026). $2/$12 per MTok up to 200k prompt tokens, $4/$18 above ($0.20/$0.40 cached). No current Artificial Analysis index score. Gemini 4 replaces it: Hydrogen is cheaper and faster (~170 vs ~120 tok/s). Keep it to match earlier runs. Thinking low, medium or high; no minimal, never off. 1M ctx, 64k out.",
     },
     {
         "id": "gemini-3.8-flash",
@@ -3252,7 +3262,7 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "contextWindow": 1_048_576,
         "thinking": True,
         "envVar": "GEMINI_API_KEY",
-        "description": "Newest workhorse Flash (Sep 2026). Tuned for long-horizon software engineering and autonomous agents; same price as 3.7 with better benchmarks. 1M ctx, 64k out. Intro $0.75/$3.75 through 2026.",
+        "description": "Workhorse Flash (Sep 2, 2026) for long-horizon coding and agents. Artificial Analysis index 31 at high, 30 at its default medium; ~104 tok/s. $0.75/$3.75 per MTok ($0.075 cached) through Dec 31, 2026, then $1.50/$7.50, which is Hydrogen's price (Hydrogen scores 51). Thinking low, medium or high; no minimal. 1M ctx, 64k out.",
     },
     {
         "id": "gemini-3.6-flash",
@@ -3262,7 +3272,7 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "contextWindow": 1_048_576,
         "thinking": True,
         "envVar": "GEMINI_API_KEY",
-        "description": "Token-efficient Flash (Jul 2026). Same intro pricing as 3.8 — prefer 3.8 unless matching earlier runs.",
+        "description": "Token-efficient Flash (Jul 21, 2026), ~160 tok/s. No current Artificial Analysis index score. Same prices as 3.8 Flash: $0.75/$3.75 per MTok ($0.075 cached) through Dec 31, 2026, then $1.50/$7.50. The one Flash that keeps a minimal thinking rung. Prefer 3.8 Flash or Hydrogen unless matching earlier runs. 1M ctx, 64k out.",
     },
     {
         "id": "gemini-3.5-flash-lite",
@@ -3272,7 +3282,7 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "contextWindow": 1_048_576,
         "thinking": True,
         "envVar": "GEMINI_API_KEY",
-        "description": "Low-latency Lite tier (Jul 2026). High-volume subagents and quick lookups.",
+        "description": "Low-latency Lite (Jul 21, 2026) for high-volume sub-agents and quick lookups. Artificial Analysis index 12 at minimal; ~330 tok/s, the fastest Gemini. $0.30/$2.50 per MTok ($0.03 cached). Thinking minimal to high. 1M ctx, 64k out.",
     },
     {
         "id": "gemini-3.1-flash-lite",
@@ -3282,7 +3292,7 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "contextWindow": 1_048_576,
         "thinking": True,
         "envVar": "GEMINI_API_KEY",
-        "description": "Cheapest Gemini tier. Good for high-volume subagents and quick lookups.",
+        "description": "Cheapest Gemini (GA May 7, 2026): $0.25/$1.50 per MTok ($0.025 cached; audio in $0.50). Artificial Analysis index 6; ~310 tok/s. For bulk simple work; 3.5 Flash Lite scores twice as high for a little more. Thinking minimal to high. 1M ctx, 64k out.",
     },
 ]
 
@@ -3538,6 +3548,12 @@ MODEL_REASONING_META: dict[str, dict[str, Any]] = {
     # We map our "minimal" UI rung onto Gemini MINIMAL and surface the same
     # four levels so the existing reasoning UI works unchanged.
     # Gemini 4 Argon has no MINIMAL rung (400s, probed 2026-10-28) — low/medium/high.
+    # Neon (2026-11-18): Hydrogen's ladder, default high (probed 2026-11-30).
+    "gemini-4-neon": {
+        "reasoningMode": "effort",
+        "reasoningLevels": ["low", "medium", "high", "xhigh"],
+        "reasoningDefault": "high",
+    },
     "gemini-4-argon": {
         "reasoningMode": "effort",
         "reasoningLevels": ["low", "medium", "high"],
@@ -3555,9 +3571,10 @@ MODEL_REASONING_META: dict[str, dict[str, Any]] = {
         "reasoningLevels": ["low", "medium", "high", "xhigh"],
         "reasoningDefault": "high",
     },
+    # 3.1 Pro: MINIMAL is a 400 (probed 2026-11-30); low/medium/high.
     "gemini-3.1-pro-preview": {
         "reasoningMode": "effort",
-        "reasoningLevels": ["minimal", "low", "medium", "high"],
+        "reasoningLevels": ["low", "medium", "high"],
         "reasoningDefault": "high",
     },
     # 3.7-flash has no MINIMAL tier (400s) — lowest is LOW.

@@ -10,7 +10,7 @@ Local files go through Gemini's Files API: the tool uploads the file, polls
 
 Default model is ``gemini-3.8-flash``: as of Sep 2026 it's the model every
 example in the official video-understanding docs uses, with
-``gemini-4-argon`` (Oct 2026) as the "best quality" option. Both can be
+``gemini-4-neon`` (Nov 2026) as the "best quality" option. Both can be
 overridden per-call.
 """
 
@@ -36,7 +36,9 @@ DEFAULT_VIDEO_MODEL = "gemini-3.8-flash"
 # id (e.g. the now-shut-down `gemini-3-pro-preview` or
 # `gemini-3.1-flash-lite-preview`).
 RECOMMENDED_MODELS = {
-    "gemini-4-argon",                  # highest quality (Oct 2026)
+    "gemini-4-neon",                   # highest quality (Nov 2026)
+    "gemini-4-hydrogen",
+    "gemini-4-argon",
     "gemini-3.8-flash",                # default per docs
     "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
@@ -161,7 +163,7 @@ Guidelines:
                         "type": "string",
                         "description": (
                             f"Gemini model id. Defaults to {DEFAULT_VIDEO_MODEL}. "
-                            "Use gemini-4-argon for best quality on tricky video."
+                            "Use gemini-4-neon for best quality on tricky video."
                         ),
                         "default": DEFAULT_VIDEO_MODEL,
                     },

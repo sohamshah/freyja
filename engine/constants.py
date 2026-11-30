@@ -111,6 +111,7 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     "glm-5.3-flash": 1_048_576,
     "glm-5.3-fireworks": 1_048_576,
     "glm-5.3-flash-fireworks": 1_048_576,
+    "gemini-4-neon": 1_048_576,
     "gemini-4-carbon": 1_048_576,
     "gemini-4-hydrogen": 1_048_576,
     "gemini-4-argon": 1_048_576,
