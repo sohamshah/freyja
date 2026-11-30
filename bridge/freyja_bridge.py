@@ -53,6 +53,16 @@ if str(_DESKTOP_DIR) not in sys.path:
 # imports bridge-local modules bare; everything goes through `bridge.*`.
 sys.path[:] = [p for p in sys.path if p and Path(p).resolve() != _BRIDGE_DIR]
 
+# Run as a script (the app's bridge and the scheduler daemon both are), this
+# file is the module __main__. Every other module imports from it as
+# bridge.freyja_bridge, which loaded the file a second time: a copy with its
+# own globals. A scheduled run put its listener in that copy's registry
+# while the app's sessions emitted through this one, so a run started in
+# the app never heard its own turn and ended "never started", with no cost
+# and no reply, after the turn had done its work.
+if __name__ == "__main__":
+    sys.modules.setdefault("bridge.freyja_bridge", sys.modules[__name__])
+
 from engine.compaction import SummaryCompaction
 from bridge.appshot import APPSHOT_PROMPT_RULE, block_from_meta as appshot_block_from_meta
 from bridge.artifact_store import (
