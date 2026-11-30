@@ -8811,12 +8811,40 @@ class _BridgeSession:
         except Exception:  # noqa: BLE001
             pending_drafts = []
 
+        # What the fork cannot see in the transcript: what earlier reviews of
+        # this session decided, how its loaded skills have done elsewhere,
+        # what each skill on disk is for, and its own step budget.
+        try:
+            from bridge.knowledge.learning import drafter_context
+
+            earlier = drafter_context.earlier_reviews(self.id)
+            outcomes = drafter_context.loaded_skill_outcomes(loaded_skill_names)
+        except Exception:  # noqa: BLE001
+            earlier, outcomes = [], []
+        try:
+            descriptions = {
+                s.name: s.description
+                for s in (self.skill_store.list_skills() if self.skill_store else [])
+            }
+        except Exception:  # noqa: BLE001
+            descriptions = {}
+        try:
+            from bridge.tools.agent_types import get_agent_type
+
+            step_cap = get_agent_type("skill-drafter-fork").max_iterations
+        except Exception:  # noqa: BLE001
+            step_cap = None
+
         injected = build_forked_drafter_injection(
             loaded_skill_names=loaded_skill_names,
             all_skill_names=all_skill_names,
             negative_library_excerpt=negative_excerpt,
             operator_guidance=operator_guidance,
             pending_drafts=pending_drafts,
+            skill_descriptions=descriptions,
+            loaded_skill_outcomes=outcomes,
+            earlier_reviews=earlier,
+            step_cap=step_cap,
         )
 
         # Snapshot under no lock: the drafter fires from the post-turn hook, so
@@ -8908,6 +8936,16 @@ class _BridgeSession:
                 model=drafter_model,
             )
             self._append_drafter_decision("skip", rationale=decision.rationale)
+            return
+
+        from bridge.knowledge.learning.fork_output import resolve_amendment
+
+        amend_error = resolve_amendment(decision)
+        if amend_error:
+            self._emit_drafter_pass(
+                run_id=run_id, decision="error", rationale=amend_error, model=drafter_model,
+            )
+            self._append_drafter_decision("error", rationale=amend_error[:200])
             return
 
         from bridge.knowledge.learning.publish import publish_candidate

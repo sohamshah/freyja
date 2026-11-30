@@ -250,13 +250,29 @@ class CadenceCounter:
         if not had_user_message:
             return state, False
 
+        # Scheduled jobs keep what they learn in the job's own notes; their
+        # reviews only re-proposed the same amendment (7 drafts of one skill
+        # in a day from one job).
+        if self.session_id.startswith("scheduler:"):
+            return state, False
+
         threshold = self.threshold
         new_count = int(state.get("turns_since_last_review", 0)) + 1
+        own = _session_turns(state, self.session_id) + 1
+        _set_session_turns(state, self.session_id, own)
+
+        # The count is shared, so a trip lands on whichever session takes the
+        # threshold-th turn. A session reviewed a turn or two ago has nothing
+        # new; leave the trip armed for the next session that does.
+        if new_count >= threshold and own < MIN_SESSION_TURNS_BETWEEN_REVIEWS:
+            state["turns_since_last_review"] = new_count
+            return state, False
 
         if new_count >= threshold:
             state["turns_since_last_review"] = 0
             state["last_trip_ts"] = _now_ms()
             state["last_trip_session_id"] = self.session_id
+            _set_session_turns(state, self.session_id, 0)
             logger.info(
                 "CadenceCounter[%s] tripped at count=%d threshold=%d",
                 self.session_id, new_count, threshold,
@@ -304,6 +320,7 @@ class CadenceCounter:
                 state["forced"] = False
                 state["last_trip_ts"] = _now_ms()
                 state["last_trip_session_id"] = self.session_id
+                _set_session_turns(state, self.session_id, 0)
                 return state, None
             _with_lock(_reset)
             logger.debug(
@@ -312,6 +329,31 @@ class CadenceCounter:
             )
         except Exception:  # noqa: BLE001
             logger.exception("CadenceCounter[%s] reset persist failed", self.session_id)
+
+
+#: User turns a session needs since its own last review before a trip may
+#: review it again.
+MIN_SESSION_TURNS_BETWEEN_REVIEWS = 3
+_MAX_TRACKED_SESSIONS = 200
+
+
+def _session_turns(state: dict[str, Any], session_id: str) -> int:
+    entry = (state.get("sessions") or {}).get(session_id) or {}
+    try:
+        return int(entry.get("turns") or 0)
+    except (TypeError, ValueError, AttributeError):
+        return 0
+
+
+def _set_session_turns(state: dict[str, Any], session_id: str, turns: int) -> None:
+    sessions = state.get("sessions")
+    if not isinstance(sessions, dict):
+        sessions = {}
+    sessions[session_id] = {"turns": turns, "ts": _now_ms()}
+    if len(sessions) > _MAX_TRACKED_SESSIONS:
+        keep = sorted(sessions.items(), key=lambda kv: (kv[1] or {}).get("ts", 0))
+        sessions = dict(keep[-_MAX_TRACKED_SESSIONS:])
+    state["sessions"] = sessions
 
 
 def _now_ms() -> int:

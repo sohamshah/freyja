@@ -353,10 +353,17 @@ def test_cadence_persists_across_counter_instances(tmp_freyja_home, monkeypatch)
     c2 = rs.make_counter("session-B")
     assert c2.count == 3  # picks up where A left off
     assert c2.on_turn_complete(had_user_message=True) is False
+    # The shared count reaches the threshold here, but B has had only two
+    # turns: too few to review, so the trip waits for B's third turn.
+    assert c2.on_turn_complete(had_user_message=True) is False
     assert c2.on_turn_complete(had_user_message=True) is True
     state = rs.read_cadence_state()
     assert state["last_trip_session_id"] == "session-B"
     assert state["turns_since_last_review"] == 0
+    # Scheduled jobs never count or trip.
+    job = rs.make_counter("scheduler:sched_x.ephemeral")
+    assert not any(job.on_turn_complete(had_user_message=True) for _ in range(10))
+    assert rs.read_cadence_state()["turns_since_last_review"] == 0
 
 
 def test_cadence_reset_for_immediate_run_clears_count_and_forced(tmp_freyja_home, monkeypatch):

@@ -208,7 +208,8 @@ THREAT_PATTERNS = [
     # ── Exfiltration: DNS and staging ──
     # Command position only: "host" is also an English word ("an SSH host
     # alias", "when host mDNS labels are long" were both flagged).
-    (r'(?:^[ \t]*(?:\$[ \t]+)?|[;&|`][ \t]*|\$\([ \t]*)(dig|nslookup|host)[ \t]+[^\n]*\$\{?[A-Za-z_]',
+    (r'(?:^[ \t]*(?:\$[ \t]+)?|[;&|`][ \t]*|\$\([ \t]*)'
+     r'(dig|nslookup|host)[ \t]+[^\n]*\$\{?[A-Za-z_]',
      "dns_exfil", "critical", "exfiltration",
      "DNS lookup with variable interpolation (possible DNS exfiltration)"),
     (r'>\s*/tmp/[^\s]*\s*&&\s*(curl|wget|nc|python)',
@@ -267,7 +268,8 @@ THREAT_PATTERNS = [
     # ── Destructive operations ──
     # The root itself ("rm -rf /", "rm -rf /*"), not any absolute path:
     # "rm -rf /tmp/pgN" was flagged as critical.
-    (r'\brm[ \t]+(?:-[^\s]+[ \t]+)*-[^\s]*[rR][^\s]*[ \t]+(?:-[^\s]+[ \t]+)*/(?:\*|[ \t]|$|["\';&|])',
+    (r'\brm[ \t]+(?:-[^\s]+[ \t]+)*-[^\s]*[rR][^\s]*[ \t]+'
+     r'(?:-[^\s]+[ \t]+)*/(?:\*|[ \t]|$|["\';&|])',
      "destructive_root_rm", "critical", "destructive",
      "recursive delete from root"),
     (r'rm\s+(-[^\s]*)?r.*\$HOME|\brmdir\s+.*\$HOME',

@@ -643,68 +643,163 @@ FORK_DRAFTER_CONTEXT = (
 )
 
 
-FORK_OPERATING_BLOCK = (
-    "\n─── How to run this review ───\n\n"
-    "1. Look at what the session actually DID, not what it set out to "
-    "do. The last third of the conversation — corrections, "
-    "verification, the thing that finally worked — carries more signal "
-    "than the opening plan.\n"
-    "2. If a candidate would share a name with an existing skill, call "
-    "``load_skill('<name>')`` and read the current SKILL.md BEFORE "
-    "deciding. Never propose a full-body replacement from memory: the "
-    "body you emit REPLACES the file verbatim on approval, so a "
-    "rewrite-from-memory silently deletes most of the existing skill. "
-    "Read it, weave your additions into the real text, emit the whole "
-    "amended body.\n"
-    "3. If you are unsure whether a class-level skill already covers "
-    "the genre, call ``search_skills`` or ``list_skills``.\n"
-    "4. Emit exactly one decision block (format below). One candidate "
-    "per review — if two genuinely distinct skills are warranted, pick "
-    "the stronger one and mention the other in your rationale.\n\n"
-    "AMEND vs. REPLACE: a candidate that deletes 100+ lines or half of "
-    "an existing skill is flagged ``destructive`` to the operator and "
-    "needs a double-tap confirm. Avoid that unless the existing skill "
-    "is wrong end to end.\n"
+# The fork used to carry the Hermes review prompt verbatim, plus the
+# skill-creator block and the emission bar. In a fork that reads as three
+# voices disagreeing: Hermes opens "Be ACTIVE, most sessions produce an
+# update" and the emission bar answers "that is FALSE"; Hermes points at
+# skill_manage, skill_view, support files and a curator CLI that do not exist
+# here, and its "say 'Nothing to save.' and stop" contradicts the output
+# contract. The guide below keeps every signal and every do-not-capture rule
+# from those blocks, says each once, and drops what does not apply to a fork.
+# The single-call and sub-agent drafters still use the original blocks.
+
+FORK_REVIEW_GUIDE = (
+    "─── What to look for ───\n\n"
+    "Look at what the session actually did, not what it set out to do. "
+    "Corrections carry the most value, and the last third of a session (the "
+    "thing that finally worked) more than the opening plan. Signals:\n"
+    "  · The user corrected how the work was done: style, tone, format, "
+    "verbosity, the order of steps, asking instead of acting, a tool that "
+    "should or should not have been used. Frustration ('stop doing X', "
+    "'just do it', 'why are you asking me') counts. A correction about how "
+    "a class of task is done belongs in the skill that governs that task, "
+    "so the next session starts out knowing it.\n"
+    "  · A technique, workaround or debugging path was found by trial and "
+    "would be missed again by default.\n"
+    "  · A loaded skill was wrong, missing a step, outdated, or loaded for a "
+    "task it does not govern. The [LOADED SKILLS] data below shows how each "
+    "one has done across sessions: repeated false_trigger outcomes mean its "
+    "description is too broad; correction or outdated outcomes mean its "
+    "content is wrong.\n\n"
+    "─── The bar ───\n\n"
+    "Most reviews should save nothing, and a review that correctly saves "
+    "nothing is a success. A skill that should not exist costs every future "
+    "session (it loads when it does not apply, takes context, and the "
+    "operator has to reject it); a missed lesson costs once and comes back.\n"
+    "  · Re-derivability, the main test: could a capable agent recover this "
+    "cheaply by reading the code it is working in or by reasoning? If yes, "
+    "skip. A description of how a codebase is wired is documentation, not a "
+    "skill. Hard-won, empirical, counterintuitive or default-correcting "
+    "knowledge is savable however narrow it is.\n"
+    "      Save: 'Lag CHOP averages the spectrum to about 1e-06; do not use it "
+    "for smoothing.' (found by trial)\n"
+    "      Skip: 'The widgets use show_widget and widget_spec.' (one grep "
+    "away)\n"
+    "  · The corrective test: finish the sentence 'Without this, a future "
+    "agent would predictably do ___ wrong.' If you cannot, skip.\n"
+    "  · The trigger is a recurring activity ('cut a release', 'drive "
+    "Chrome over CDP'), never a place ('working in this repo'). A place "
+    "trigger fires on every session there and never helps.\n\n"
+    "─── Where it goes ───\n\n"
+    "Prefer, in order: (1) amend the loaded skill that governed this work; "
+    "(2) amend an existing class-level skill from [SKILLS ON DISK]; (3) "
+    "create a new class-level skill. A new skill's name names the recurring "
+    "activity, never today's task: no PR or ticket numbers, dates, "
+    "codenames, versions, 'fix-x' or 'debug-y'. One decision per review: if "
+    "two changes are warranted, make the stronger one and name the other in "
+    "your rationale. If two existing skills overlap, say so in the "
+    "rationale.\n\n"
+    "Do not capture:\n"
+    "  · Facts about the user, the project or the state of the work. Those "
+    "belong in memory, not in a skill.\n"
+    "  · Environment failures the user can fix: a missing binary, an "
+    "expired login, an uninstalled package. If the fix is worth keeping, "
+    "capture the fix, never 'X does not work'.\n"
+    "  · Claims that a tool or feature is broken. They harden into refusals "
+    "the agent cites long after the problem is fixed.\n"
+    "  · Transient errors that a retry solved. If anything, the lesson is "
+    "the retry.\n"
+    "  · One-off task narratives ('summarize today's market').\n"
+    "  · What an earlier review of this session already proposed, unless "
+    "later turns changed or strengthened it.\n"
 )
 
 
+FORK_CRAFT_BLOCK = (
+    "\n─── Writing the skill ───\n\n"
+    "  · The description is the only part always in context, and it "
+    "decides when the skill loads. Name the activity and concrete triggers: "
+    "tool names, error strings, file types, phrases the user says. When a "
+    "neighbouring task could match, say when NOT to use it; about a quarter "
+    "of skill loads so far were false triggers.\n"
+    "  · The body holds only what a capable agent would get wrong without "
+    "it. Lead with the failure it prevents. Be concise. No 'when to use' "
+    "section (the description does that), no 'This skill captures…' or "
+    "'I noticed…', no README or changelog material. Under 500 lines.\n"
+    "  · Steps are imperative ('Run X before Y'). Stable preferences are "
+    "declarative ('Reviews use single-line comments'), not 'Always …', "
+    "which would override what the user asks for later.\n"
+    "  · Rationale: 1-3 sentences on what this session taught. The operator "
+    "reads it to decide whether the framing matches what happened.\n"
+)
+
+
+def fork_budget_block(step_cap: int | None) -> str:
+    """How many steps the fork has, and why to spend few. Nine forks hit the
+    old cap of 6 without emitting a block: nobody had told them it existed."""
+    if not step_cap:
+        return ""
+    last = max(1, step_cap)
+    return (
+        "\n─── Budget ───\n\n"
+        f"You have at most {last} steps (model calls). Every tool call "
+        "re-reads this whole conversation, so each one is expensive. Decide "
+        "from what is already here where you can. Load a skill only to amend "
+        "it, and read a file only to check a claim you are about to write "
+        f"into a skill. Emit the decision block by step {last}: a run that "
+        "ends without one is wasted.\n"
+    )
+
+
 FORK_OUTPUT_CONTRACT = (
-    "\n─── Output contract (this is the part that is acted on) ───\n\n"
-    "End your reply with ONE fenced block, opened with FOUR backticks "
-    "and labelled ``skill-candidate``. Four, not three, so a SKILL.md "
-    "body containing ordinary ``` code fences does not terminate the "
-    "block early. The block contains a single JSON object.\n\n"
-    "To save a candidate:\n\n"
-    "````skill-candidate\n"
-    "{\n"
-    '  "decision": "save",\n'
-    '  "rationale": "1-3 sentences: what this session taught that '
-    'justifies a durable skill.",\n'
-    '  "name": "kebab-case-name",\n'
-    '  "description": "When this applies. This IS the trigger — it is '
-    'the only part always in context for future sessions.",\n'
-    '  "skill_type": "build",\n'
-    '  "triggers": ["error string", "tool name", "file pattern"],\n'
-    '  "tags": ["deploy"],\n'
-    '  "body": "Full SKILL.md body as a JSON string, newlines escaped."\n'
-    "}\n"
-    "````\n\n"
-    "To skip:\n\n"
+    "\n─── Output contract (the only part that is acted on) ───\n\n"
+    "End your reply with ONE fenced block, opened with FOUR backticks and "
+    "labelled ``skill-candidate``, holding a single JSON object. Four, so a "
+    "body with its own ``` fences cannot close it early. Say what you have "
+    "to say before the block; nothing after it is read. A reply with no "
+    "block counts as a failed run, so emit one even to skip.\n\n"
+    "Skip:\n\n"
     "````skill-candidate\n"
     '{"decision": "skip", "rationale": "One line on why nothing here '
     'clears the bar."}\n'
     "````\n\n"
-    "Rules:\n"
-    "  · ``skill_type`` is one of build / guard / reference / workflow.\n"
-    "  · ``name`` is lowercase letters, digits, hyphens; 3-60 chars.\n"
-    "  · ``body`` is the complete SKILL.md body — it replaces the file "
-    "verbatim on approval. Do not abbreviate it or leave placeholders.\n"
-    "  · The block must be valid JSON. Escape newlines and quotes "
-    "inside ``body``.\n"
-    "  · Emit the block even when skipping. A reply with no block is "
-    "read as a failed run, not as a decision.\n"
-    "  · Say what you have to say BEFORE the block. Nothing after it "
-    "is read.\n"
+    "Amend a skill on disk (the usual case for an existing skill): send "
+    "edits against its current SKILL.md body, which you must have read, in "
+    "this conversation or with ``load_skill``. They are applied to the file "
+    "and everything you leave alone stays as it is.\n\n"
+    "````skill-candidate\n"
+    "{\n"
+    '  "decision": "save",\n'
+    '  "name": "existing-skill-name",\n'
+    '  "rationale": "1-3 sentences: what this session taught.",\n'
+    '  "edits": [\n'
+    '    {"find": "exact text now in the skill", "replace": "new text"},\n'
+    '    {"after": "## Pitfalls", "insert": "- A new pitfall."},\n'
+    '    {"append": "## A new section\\n..."}\n'
+    "  ]\n"
+    "}\n"
+    "````\n\n"
+    "Each ``find`` or ``after`` must match exactly one place; quote enough "
+    "to be unique. Add ``description`` to change the trigger, or leave it "
+    "out to keep the current one.\n\n"
+    "New skill, or a rewrite of one that is wrong from end to end:\n\n"
+    "````skill-candidate\n"
+    "{\n"
+    '  "decision": "save",\n'
+    '  "name": "kebab-case-activity",\n'
+    '  "rationale": "1-3 sentences.",\n'
+    '  "description": "When this applies, with its triggers.",\n'
+    '  "skill_type": "build",\n'
+    '  "triggers": ["error string", "tool name"],\n'
+    '  "tags": ["deploy"],\n'
+    '  "body": "The full SKILL.md body as a JSON string."\n'
+    "}\n"
+    "````\n\n"
+    "A ``body`` replaces the whole file on approval. Never send one for an "
+    "existing skill unless you mean to replace all of it.\n\n"
+    "Rules: valid JSON, with newlines and quotes escaped inside strings. "
+    "``name`` is lowercase letters, digits and hyphens, 3-60 characters. "
+    "``skill_type`` is build, guard, reference or workflow.\n"
 )
 
 
@@ -715,27 +810,35 @@ def build_forked_drafter_injection(
     negative_library_excerpt: str = "",
     operator_guidance: str = "",
     pending_drafts: list[tuple[str, str]] | None = None,
+    skill_descriptions: dict[str, str] | None = None,
+    loaded_skill_outcomes: list[str] | None = None,
+    earlier_reviews: list[str] | None = None,
+    step_cap: int | None = None,
 ) -> str:
     """The single user message injected at the end of a forked session.
-
-    ``pending_drafts`` is ``(name, path)`` for each draft from this session
-    that still awaits the operator.
-
-    Carries everything the old sub-agent got from its system prompt plus
-    the data sections the old user message carried — minus
-    ``[CONVERSATION]``, which the fork has natively and in full.
 
     Order matters. The mode switch comes first because it has to win
     against a system prompt that spent 20 KB telling the model to be the
     operator's assistant; the output contract comes last because it is
     what the model is holding in mind as it starts writing.
+
+    ``pending_drafts`` is ``(name, path)`` for each draft from this session
+    that still awaits the operator. ``skill_descriptions`` maps skill names
+    to their descriptions for the catalog. ``loaded_skill_outcomes`` and
+    ``earlier_reviews`` are pre-rendered lines (see drafter_context).
     """
     from bridge.knowledge.learning.constants import DRAFTER_MAX_LISTED_SKILLS
 
+    descriptions = skill_descriptions or {}
+
+    def _catalog_line(name: str) -> str:
+        desc = " ".join((descriptions.get(name) or "").split())
+        if len(desc) > 160:
+            desc = desc[:159] + "…"
+        return f"  - {name}: {desc}" if desc else f"  - {name}"
+
     listed_all = all_skill_names[:DRAFTER_MAX_LISTED_SKILLS]
-    all_block = (
-        "\n".join(f"  - {name}" for name in listed_all) if listed_all else "  (none yet)"
-    )
+    all_block = "\n".join(_catalog_line(n) for n in listed_all) if listed_all else "  (none yet)"
     if len(all_skill_names) > DRAFTER_MAX_LISTED_SKILLS:
         all_block += (
             f"\n  … {len(all_skill_names) - DRAFTER_MAX_LISTED_SKILLS} more not shown"
@@ -746,6 +849,23 @@ def build_forked_drafter_injection(
         if loaded_skill_names
         else "  (none — no skill was loaded in this session)"
     )
+    if loaded_skill_outcomes:
+        loaded_block += (
+            "\n  How they have done in past sessions (last 30 days):\n"
+            + "\n".join(f"    {line}" for line in loaded_skill_outcomes)
+            + "\n    (false_trigger: loaded for a task it does not govern; "
+            "ignored: loaded, no effect; correction: the user corrected what "
+            "it governs; outdated: followed and failed; partial: some of it "
+            "followed.)"
+        )
+
+    earlier_block = ""
+    if earlier_reviews:
+        earlier_block = (
+            "[EARLIER REVIEWS OF THIS SESSION — newest first]\n"
+            + "\n".join(f"  - {line}" for line in earlier_reviews)
+            + "\nReview mainly what happened after the newest of these.\n\n"
+        )
 
     neg_block = (negative_library_excerpt or "").strip() or "(no recent rejections)"
 
@@ -780,16 +900,18 @@ def build_forked_drafter_injection(
     return (
         FORK_DRAFTER_CONTEXT
         + f"\n{current_datetime_block()}\n\n"
-        + HERMES_SKILL_REVIEW_PROMPT
-        + FORK_OPERATING_BLOCK
-        + SKILL_CRAFT_BLOCK
-        + FREYJA_EMISSION_BAR
-        + "\n\n─── Reference data ───\n\n"
-        "[SKILLS ON DISK]\n"
+        + FORK_REVIEW_GUIDE
+        + FORK_CRAFT_BLOCK
+        + fork_budget_block(step_cap)
+        + "\n─── Reference data ───\n\n"
+        + earlier_block
+        + "[SKILLS ON DISK]\n"
         f"{all_block}\n\n"
         "[LOADED IN THIS SESSION]\n"
         f"{loaded_block}\n\n"
-        "[RECENTLY REJECTED — do not re-propose these shapes]\n"
+        "[RECENTLY REJECTED — the operator did not want these changes. A "
+        "rejection does not freeze a skill: a different, well-grounded "
+        "change is fine]\n"
         f"{neg_block}\n"
         f"{pending_block}"
         f"{guidance_block}"

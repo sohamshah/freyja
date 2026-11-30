@@ -801,7 +801,10 @@ class SlackAdapter:
             try:
                 await respond(
                     replace_original=False,
-                    text=f"⚠️ Couldn't {action} this skill draft: {_resolve_failure_text(result.reason)}",
+                    text=(
+                        f"⚠️ Couldn't {action} this skill draft: "
+                        f"{_resolve_failure_text(result.reason)}"
+                    ),
                 )
             except Exception:  # noqa: BLE001
                 logger.exception("skill candidate failure respond failed")

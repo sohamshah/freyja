@@ -69,6 +69,9 @@ class ForkDecision:
     triggers: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     body: str = ""
+    #: Changes to an existing skill's SKILL.md body, applied by the bridge
+    #: (see ``apply_edits``). Set instead of ``body`` for an amendment.
+    edits: list[dict[str, str]] = field(default_factory=list)
     #: Set when a block was found but could not be used. The caller reports
     #: this rather than silently treating a malformed save as a skip.
     error: str = ""
@@ -154,7 +157,8 @@ def parse_fork_decision(text: str) -> ForkDecision | None:
     name = str(data.get("name") or "").strip().lower()
     description = str(data.get("description") or "").strip()
     body = str(data.get("body") or "")
-    skill_type = str(data.get("skill_type") or "build").strip().lower()
+    skill_type = str(data.get("skill_type") or "").strip().lower()
+    edits, edits_error = _clean_edits(data.get("edits"))
 
     if not name:
         return ForkDecision(decision="skip", rationale=rationale, error="save with no name")
@@ -166,6 +170,26 @@ def parse_fork_decision(text: str) -> ForkDecision | None:
                 f"name {name!r} is not a valid skill name "
                 "(lowercase letters, digits, . _ -; 3-60 chars)"
             ),
+        )
+    if edits_error:
+        return ForkDecision(decision="skip", rationale=rationale, error=edits_error)
+    if edits and body.strip():
+        return ForkDecision(
+            decision="skip", rationale=rationale,
+            error="save has both a body and edits; send one",
+        )
+    if edits:
+        # An amendment: the bridge applies the edits to the skill on disk and
+        # keeps its description, type, triggers and tags unless given here.
+        return ForkDecision(
+            decision="save",
+            rationale=rationale,
+            name=name,
+            description=description,
+            skill_type=skill_type if skill_type in VALID_SKILL_TYPES else "",
+            triggers=_clean_list(data.get("triggers")),
+            tags=_clean_list(data.get("tags")),
+            edits=edits,
         )
     if not body.strip():
         return ForkDecision(decision="skip", rationale=rationale, error="save with no body")
@@ -194,3 +218,110 @@ def parse_fork_decision(text: str) -> ForkDecision | None:
         tags=_clean_list(data.get("tags")),
         body=body,
     )
+
+
+_EDIT_SHAPES = "{find, replace}, {after, insert} or {append}"
+
+
+def _clean_edits(raw: Any) -> tuple[list[dict[str, str]], str]:
+    """Validate the ``edits`` list. Returns (edits, error)."""
+    if raw is None or raw == []:
+        return [], ""
+    if not isinstance(raw, list):
+        return [], "edits must be a list"
+    out: list[dict[str, str]] = []
+    for i, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            return [], f"edit {i} is not an object; use {_EDIT_SHAPES}"
+        def text(key: str) -> str:
+            value = item.get(key)
+            return value if isinstance(value, str) else ""
+
+        if text("find").strip() and isinstance(item.get("replace"), str):
+            out.append({"find": item["find"], "replace": item["replace"]})
+        elif text("after").strip() and text("insert").strip():
+            out.append({"after": item["after"], "insert": item["insert"]})
+        elif text("append").strip():
+            out.append({"append": item["append"]})
+        else:
+            return [], f"edit {i} has none of {_EDIT_SHAPES}"
+    return out, ""
+
+
+def _locate(text: str, needle: str) -> tuple[int, int] | str:
+    """Span of the one place ``needle`` occurs in ``text``, or an error.
+
+    Exact first; then a match that ignores differences in whitespace, because
+    a model quoting a file it read a few steps ago often re-wraps a line or
+    drops trailing spaces."""
+    count = text.count(needle)
+    if count == 1:
+        start = text.index(needle)
+        return start, start + len(needle)
+    if count > 1:
+        return f"{count} places match; quote more of the surrounding text"
+    parts = needle.split()
+    if not parts:
+        return "nothing to find"
+    pattern = re.compile(r"\s+".join(re.escape(p) for p in parts))
+    matches = list(pattern.finditer(text))
+    if len(matches) == 1:
+        return matches[0].span()
+    if matches:
+        return f"{len(matches)} places match; quote more of the surrounding text"
+    return "not found in the current SKILL.md"
+
+
+def apply_edits(body: str, edits: list[dict[str, str]]) -> tuple[str, str]:
+    """Apply ``edits`` in order to an existing SKILL.md body.
+
+    Returns (new_body, error). On any error nothing is applied: a half-applied
+    amendment is worse than none."""
+    text = body
+    for i, edit in enumerate(edits, 1):
+        if "append" in edit:
+            text = text.rstrip("\n") + "\n\n" + edit["append"].strip("\n") + "\n"
+            continue
+        needle = edit.get("find") or edit.get("after") or ""
+        span = _locate(text, needle)
+        if isinstance(span, str):
+            preview = " ".join(needle.split())[:80]
+            return body, f'edit {i} ("{preview}"): {span}'
+        start, end = span
+        if "find" in edit:
+            text = text[:start] + edit["replace"] + text[end:]
+        else:
+            text = text[:end] + "\n" + edit["insert"].strip("\n") + text[end:]
+    return text, ""
+
+
+def resolve_amendment(decision: ForkDecision) -> str:
+    """Turn an edits-form save into a full candidate, in place: apply the
+    edits to the skill's SKILL.md body on disk and fill the fields the
+    drafter left out from the skill's own. Returns an error, or ""."""
+    if not decision.edits:
+        return ""
+    from bridge.knowledge.learning.paths import safe_skill_filename, skills_root
+    from bridge.knowledge.skill_store import _parse_skill_md
+
+    path = skills_root() / safe_skill_filename(decision.name) / "SKILL.md"
+    if not path.is_file():
+        return (
+            f"edits for {decision.name!r}, which is not in the skill library; "
+            "send a body instead"
+        )
+    record = _parse_skill_md(path, "user")
+    if record is None:
+        return f"could not read the SKILL.md of {decision.name!r}"
+    body, error = apply_edits(record.instructions, decision.edits)
+    if error:
+        return error
+    if len(body) > MAX_BODY_CHARS:
+        return f"the amended body is {len(body)} chars, over the {MAX_BODY_CHARS} cap"
+    decision.body = body
+    decision.description = decision.description or record.description
+    skill_type = decision.skill_type or record.skill_type
+    decision.skill_type = skill_type if skill_type in VALID_SKILL_TYPES else "build"
+    decision.triggers = decision.triggers or list(record.triggers)
+    decision.tags = decision.tags or list(record.tags)
+    return ""

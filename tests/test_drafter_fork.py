@@ -692,3 +692,62 @@ def test_a_fork_never_shares_its_metadata_dict_with_the_session_it_came_from() -
     other.restore_transcript({"version": 1, "metadata": shared, "transcript": None})
     other.metadata["project_session_id"] = "sub_2"
     assert shared["project_session_id"] == "sub_parent"
+
+
+async def test_an_amendment_is_applied_to_the_skill_on_disk(monkeypatch) -> None:
+    # The drafter sends edits instead of re-typing a 20k-char skill as a JSON
+    # string; untouched text and the frontmatter fields carry over.
+    from bridge.knowledge.learning.paths import skills_root
+
+    skill = skills_root() / "release-ops"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: release-ops\ndescription: When cutting a release\ntype: workflow\n"
+        "tags: [release]\n---\n# Release\n\n## Steps\n1. Tag the build.\n\n## Pitfalls\n- Old one.\n"
+    )
+    published: list = []
+    monkeypatch.setattr(
+        "bridge.knowledge.learning.publish.publish_candidate",
+        lambda **kw: published.append(kw) or ("cand_1", "safe", None),
+    )
+    edits = (
+        '{"decision":"save","name":"release-ops","rationale":"r","edits":['
+        '{"find":"1. Tag the build.","replace":"1. Check the green build.\\n2. Tag it."},'
+        '{"after":"## Pitfalls","insert":"- A backport is not a deploy."}]}'
+    )
+    emitted: list = []
+    await _run(_bridge_session(_FakeSubAgentTool(_block(edits)), monkeypatch, emitted))
+    [call] = published
+    assert "1. Check the green build.\n2. Tag it." in call["body"]
+    assert "## Pitfalls\n- A backport is not a deploy.\n- Old one." in call["body"]
+    assert call["description"] == "When cutting a release" and call["skill_type"] == "workflow"
+
+    # An edit that matches nothing fails the run with the reason; nothing is published.
+    bad = edits.replace("1. Tag the build.", "no such line")
+    emitted = []
+    await _run(_bridge_session(_FakeSubAgentTool(_block(bad)), monkeypatch, emitted))
+    assert len(published) == 1
+    [failed] = _passes(emitted)
+    assert failed["decision"] == "error" and "not found" in failed["rationale"]
+
+
+def test_the_drafter_is_told_what_earlier_reviews_decided_and_how_loaded_skills_did() -> None:
+    from bridge.knowledge.learning import drafter_context, events
+
+    events.append_drafter_decision("s1", turn_id="turn-4", result="skip", rationale="routine work")
+    events.append_drafter_decision("s1", turn_id="turn-9", result="candidate",
+                                   rationale="saved release-ops", candidate_id="c1")
+    events.append_outcome("release-ops", "s0", category="false_trigger", load_ts=1,
+                          evidence="loaded for a docs question")
+    events.append_outcome("release-ops", "s0", category="clean", load_ts=2)
+
+    earlier = drafter_context.earlier_reviews("s1")
+    assert earlier[0].startswith("turn-9") and "saved release-ops (awaiting the operator)" in earlier[0]
+    assert earlier[1].startswith("turn-4") and "routine work" in earlier[1]
+    [line] = drafter_context.loaded_skill_outcomes(["release-ops"])
+    assert "2 loads" in line and 'Latest false_trigger: "loaded for a docs question"' in line
+
+    text = _injection(earlier_reviews=earlier, loaded_skill_outcomes=[line], step_cap=6,
+                      skill_descriptions={"ema-release-ops": "When cutting a release"})
+    assert "[EARLIER REVIEWS OF THIS SESSION" in text and "at most 6 steps" in text
+    assert "  - ema-release-ops: When cutting a release" in text

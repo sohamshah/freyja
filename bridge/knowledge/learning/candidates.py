@@ -380,7 +380,8 @@ def negative_library_excerpt(limit: int = 10) -> str:
         data = _read_yaml(path)
         if data is None:
             continue
-        if data.get("rejected_by") == "guard" or data.get("rejection_reason") == "skills_guard_dangerous":
+        blocked = data.get("rejection_reason") == "skills_guard_dangerous"
+        if blocked or data.get("rejected_by") == "guard":
             continue
         ts = data.get("rejected_at") or data.get("drafted_at") or 0
         try:
