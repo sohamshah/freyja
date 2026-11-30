@@ -348,6 +348,10 @@ class SummarizeContextTool:
 
         from engine.runner import run_off_loop
 
+        # An earlier compaction's summary, if any: it leads every request since,
+        # so the provider has it cached (see _repair_preserve_facts).
+        earlier_summary = _latest_compaction(transcript)
+
         try:
             # Worker thread, NOT the event loop: compaction blocks on the
             # provider for minutes, and on the loop it froze the whole
@@ -389,31 +393,20 @@ class SummarizeContextTool:
                 if fact and fact not in result.summary:
                     missing.append(fact)
             if missing:
-                repaired = self._repair_preserve_facts(transcript, missing)
+                repaired = self._repair_preserve_facts(
+                    transcript, missing, earlier=earlier_summary,
+                )
                 if repaired:
                     # Re-read the (now repaired) summary from the transcript
                     # so result.summary reflects the appendix we just added.
-                    # Defensive: tolerate transcript shape changes.
-                    try:
-                        last_entry = next(
-                            (
-                                e for e in reversed(transcript.entries)
-                                if getattr(e, "is_compaction", False)
-                            ),
-                            None,
-                        )
-                        if last_entry and last_entry.compaction_summary:
-                            result.summary = last_entry.compaction_summary
-                    except Exception:
-                        pass
+                    last_entry = _latest_compaction(transcript)
+                    if last_entry is not None and last_entry.compaction_summary:
+                        result.summary = last_entry.compaction_summary
                 elif self._on_pinned_facts is not None:
-                    # Cheap scope (tool_results_only / exploration_only) created
-                    # no compaction entry for the appendix to attach to. Instead
-                    # of the old silent no-op, persist the facts to the durable
-                    # action ledger so they survive compaction AND get surfaced
-                    # in the standing write-ledger reminder. This is the fix for
-                    # the bug that silently swallowed the agent's own
-                    # "agent-harness backend is DONE" anchor in session-mpxlhh4o.
+                    # This call wrote no summary (the cheap scopes write none).
+                    # Persist the facts to the durable action ledger, so they
+                    # survive compaction and show in the standing write-ledger
+                    # reminder, instead of dropping them silently.
                     for fact in missing:
                         try:
                             self._on_pinned_facts(fact)
@@ -643,13 +636,21 @@ class SummarizeContextTool:
         except Exception:
             logger.exception("summarize_context pin_changed emit failed")
 
-    def _repair_preserve_facts(self, transcript: Any, missing: list[str]) -> bool:
-        """Append a Preserved Facts appendix to the most recent compaction
-        entry's summary so the missing strings literally appear.
+    def _repair_preserve_facts(
+        self, transcript: Any, missing: list[str], *, earlier: Any = None,
+    ) -> bool:
+        """Append a Preserved Facts appendix to the summary this call wrote so
+        the missing strings literally appear.
 
-        Returns True if an appendix was attached to a compaction entry, False
-        if there was no compaction entry to attach to (the cheap-scope case the
-        caller then handles by persisting to the durable ledger).
+        Returns True if an appendix was attached, False if this call wrote no
+        summary (the caller then persists the facts to the durable ledger).
+        ``earlier`` is the newest compaction entry from before the call. The
+        cheap scopes write no summary, and the newest entry is then that
+        earlier one. Its summary leads every request since it was written, so
+        the provider has it cached: amending it made the next request read only
+        the system prompt and tools and write the summary and all after it
+        again. In one GPT-6.2 session four prunes with preserve_facts each read
+        22,794 cached tokens where the summary's breakpoint was at about 37,700.
 
         Pragmatic, deterministic, no extra LLM call: when the summarizer
         paraphrases a fact the agent flagged as load-bearing, we just
@@ -661,12 +662,12 @@ class SummarizeContextTool:
         preserve_facts_missing field.
         """
         try:
-            target_entry = None
-            for entry in reversed(transcript.entries):
-                if getattr(entry, "is_compaction", False):
-                    target_entry = entry
-                    break
-            if target_entry is None or not target_entry.compaction_summary:
+            target_entry = _latest_compaction(transcript)
+            if (
+                target_entry is None
+                or target_entry is earlier
+                or not target_entry.compaction_summary
+            ):
                 return False
             appendix_lines = ["", "## Preserved Facts (auto-repaired)"]
             for fact in missing:
@@ -856,6 +857,15 @@ def _prompt_cached(compactor: Any, transcript: Any) -> bool:
         return source(transcript) is not None
     except Exception:  # noqa: BLE001
         return False
+
+
+def _latest_compaction(transcript: Any) -> Any:
+    """The transcript's newest compaction entry, or None."""
+    try:
+        entries = transcript.entries
+    except Exception:  # noqa: BLE001
+        return None
+    return next((e for e in reversed(entries) if getattr(e, "is_compaction", False)), None)
 
 
 def _result_text(content: Any) -> str:
