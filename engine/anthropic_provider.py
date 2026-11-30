@@ -198,6 +198,24 @@ INLINE_SYSTEM_MESSAGE_MODELS = {
     "claude-opus-4-8",
 }
 
+# Models that take a per-message effort change while thinking is on: an
+# effort-only system message, {"role": "system", "content": [],
+# "output_config": {"effort": ...}}, under MESSAGE_EFFORT_BETA. Placed after
+# the last user turn, it sets the effort of the reply to that turn. A request
+# whose top-level effort differs from the cached request's reads only the
+# tools, the system prompt and the messages before the first assistant turn
+# from the cache (measured on Opus 5.5 and Sonnet 5.5, 2026-11-30); with the
+# per-message change it reads the whole prompt. Opus 5.5 and Sonnet 5.5
+# accept it next to their refusal fallbacks (probed the same day).
+MESSAGE_EFFORT_MODELS = {
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "claude-fable-5-1",
+    "claude-fable-5-2",
+}
+MESSAGE_EFFORT_BETA = "mid-conversation-output-config-2026-07-01"
+
 # Models that REJECT forced tool_choice ({"type":"tool"} / {"type":"any"}) with
 # a 400 "tool_choice forces tool use is not compatible with this model." Their
 # always-on (Mythos-class) reasoning makes forced tool use incompatible even
@@ -494,6 +512,13 @@ class AnthropicProvider:
             return True
         return self._model not in ALWAYS_THINKING_MODELS
 
+    def takes_reply_effort(self, thinking: ThinkingConfig | None) -> bool:
+        """Whether a request sent with ``thinking`` can lower the effort of its
+        reply alone (``complete(reply_effort=...)``), keeping the cached
+        prompt. Only with thinking on (see MESSAGE_EFFORT_MODELS)."""
+        think_config = thinking or self._config.thinking
+        return self._model in MESSAGE_EFFORT_MODELS and think_config.enabled
+
     async def close(self) -> None:
         """Close the async client to release resources."""
         if hasattr(self, "_async_client") and self._async_client:
@@ -508,6 +533,7 @@ class AnthropicProvider:
         max_tokens: int | None = None,
         thinking: ThinkingConfig | None = None,
         tool_choice: dict | str | None = None,
+        reply_effort: str | None = None,
     ) -> ProviderResponse:
         """
         Send a completion request to Claude (synchronous).
@@ -519,6 +545,10 @@ class AnthropicProvider:
             max_tokens: Maximum tokens to generate
             thinking: Override thinking config for this request
             tool_choice: Anthropic's dict, or "none" to answer in text only
+            reply_effort: An effort for this reply only, sent as a
+                per-message effort change after the last message, so the
+                request keeps ``thinking``'s effort and reads a prompt cached
+                with it. Ignored unless ``takes_reply_effort(thinking)``.
 
         Returns:
             ProviderResponse with content, usage, and thinking blocks
@@ -534,6 +564,7 @@ class AnthropicProvider:
             max_tokens=max_tokens,
             thinking=thinking,
             tool_choice=tool_choice,
+            reply_effort=reply_effort,
         )
 
         # Make request
@@ -1055,6 +1086,7 @@ class AnthropicProvider:
         max_tokens: int | None = None,
         thinking: ThinkingConfig | None = None,
         tool_choice: dict | str | None = None,
+        reply_effort: str | None = None,
     ) -> dict[str, Any]:
         """Build the API request kwargs."""
         # Convert messages to Anthropic format
@@ -1143,6 +1175,16 @@ class AnthropicProvider:
                 output_config = think_config.get_output_config(self._model)
                 if output_config:
                     request_kwargs["output_config"] = output_config
+
+        # A lower effort for this reply only: a per-message effort change after
+        # the last message, behind every breakpoint. The top-level effort stays
+        # the cached request's, so the prompt is still read from the cache (see
+        # MESSAGE_EFFORT_MODELS).
+        if reply_effort and self.takes_reply_effort(think_config):
+            anthropic_messages.append(
+                {"role": "system", "content": [], "output_config": {"effort": reply_effort}}
+            )
+            _add_beta(request_kwargs, MESSAGE_EFFORT_BETA)
 
         # Fast mode (research preview). The SDK doesn't know `speed` yet,
         # so we inject it via `extra_body`, and the beta header via

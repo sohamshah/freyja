@@ -7,11 +7,12 @@ digest of the conversation, billed in full, with long messages cut to 1,800
 characters and the middle dropped past 400,000.
 
 What the request must keep, measured with live probes:
-- the same system prompt, tools and thinking type;
+- the same system prompt, tools, thinking and effort: a different effort
+  reads only up to the first assistant turn on Anthropic, nothing on OpenAI;
+  a lower effort goes in as a per-message change, which keeps the cache;
+- the same tool_choice (none sent), as Anthropic documents;
 - the instruction in a new turn after the reply: on Anthropic, a block added
-  to the cached user turn reads nothing from the cache;
-- Anthropic keeps the cache when only effort or tool_choice change; OpenAI
-  keeps it when only tool_choice changes, not when the effort changes.
+  to the cached user turn reads nothing from the cache.
 """
 
 from __future__ import annotations
@@ -87,11 +88,15 @@ class _CachingProvider:
     async def complete_async(self, *, messages, **kw):
         return await self.stream_to_response(messages=messages, **kw)
 
+    def takes_reply_effort(self, thinking):
+        return thinking is not None and thinking.enabled
+
     def complete(self, messages, *, tools=None, system_prompt=None, max_tokens=None,
-                 thinking=None, tool_choice=None):
+                 thinking=None, tool_choice=None, reply_effort=None):
         self.summary_requests.append({
             "messages": list(messages), "tools": tools, "system_prompt": system_prompt,
             "thinking": thinking, "tool_choice": tool_choice, "max_tokens": max_tokens,
+            "reply_effort": reply_effort,
         })
         usage = APIUsage(input_tokens=40, cache_read_tokens=90_000, output_tokens=500)
         if self.summary_reply is not None:
@@ -239,9 +244,10 @@ async def test_compaction_continues_the_cached_prompt():
         assert request["messages"][-1].role == "user"
         assert request["system_prompt"] == prefix.system_prompt
         assert [t.name for t in request["tools"]] == ["read"]
-        assert request["tool_choice"] == "none"
-    efforts = sorted(r["thinking"].effort for r in provider.summary_requests)
-    assert efforts == ["low", "medium"]
+        # The cached call's settings; only the reply's effort is lowered.
+        assert request["tool_choice"] is None
+        assert request["thinking"] == prefix.thinking
+    assert sorted(r["reply_effort"] for r in provider.summary_requests) == ["low", "medium"]
     assert upserts == [{
         "summary": "Building the parser.",
         "actions_completed": ["I edited parser.py"],
@@ -285,6 +291,36 @@ async def test_a_reply_without_a_summary_falls_back_to_the_digest():
     assert result.summary_continued_prompt is False
     digest = provider.summary_requests[-1]["messages"]
     assert len(digest) == 1 and "CONVERSATION TO SUMMARIZE" in digest[0].get_text()
+
+
+async def test_a_reply_that_calls_a_tool_is_asked_again_with_tool_use_off():
+    holder: dict = {}
+
+    def reply(messages):
+        last = holder["provider"].summary_requests[-1]
+        usage = APIUsage(cache_read_tokens=90_000 if last["tool_choice"] is None else 0,
+                         cache_write_tokens=0 if last["tool_choice"] is None else 90_000)
+        if last["tool_choice"] is None:
+            return ProviderResponse(content="Let me check first.", usage=usage,
+                                    tool_calls=[ToolCallResponse(id="x", name="read", arguments={})])
+        return ProviderResponse(content="<summary>asked again</summary>", usage=usage)
+
+    provider = _CachingProvider(list(_LONG_SESSION), summary_reply=reply)
+    holder["provider"] = provider
+    runner = _runner(provider, compaction=SummaryCompaction(keep_recent_messages=4))
+    session = Session.create(system_prompt="you are terse")
+    for text in _TWO_TURNS:
+        assert (await runner.run(session, text)).success
+
+    result = runner.compaction.compact(session.transcript, provider)
+
+    assert result.success and result.summary == "asked again"
+    assert result.summary_continued_prompt is True
+    first, second = provider.summary_requests
+    assert (first["tool_choice"], first["thinking"].effort, first["reply_effort"]) == (None, "high", "medium")
+    assert (second["tool_choice"], second["thinking"].effort, second["reply_effort"]) == ("none", "medium", None)
+    # Both calls are billed.
+    assert result.summarizer_cache_read_tokens == 90_000
 
 
 def test_tool_calls_without_a_result_get_one_before_the_instruction():
@@ -415,6 +451,29 @@ def test_providers_take_tool_choice_none_and_know_their_cache_lifetime():
     assert OpenAIProvider(OpenAIConfig(api_key="test", model="gpt-5.5")).prompt_cache_ttl_s == 300.0
     other = OpenAIProvider(OpenAIConfig(api_key="test", model="gpt-6.1-sol", base_url="https://example.test/v1"))
     assert other.prompt_cache_ttl_s is None
+
+
+def test_anthropic_lowers_only_the_reply_effort_after_the_cached_prompt():
+    from engine.anthropic_provider import MESSAGE_EFFORT_BETA, AnthropicConfig, AnthropicProvider
+
+    high = ThinkingConfig(enabled=True, effort="high")
+    messages = [Message(role="user", content="go"), Message(role="assistant", content="done"),
+                Message(role="user", content="summarize")]
+    opus = AnthropicProvider(AnthropicConfig(api_key="test", model="claude-opus-5-5"))
+    request = opus._build_request(messages, thinking=high, reply_effort="medium")
+
+    assert request["output_config"] == {"effort": "high"}  # the cached call's
+    assert request["messages"][-1] == {"role": "system", "content": [], "output_config": {"effort": "medium"}}
+    assert request["messages"][-2]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert MESSAGE_EFFORT_BETA in request["extra_headers"]["anthropic-beta"]
+
+    # Not with thinking off, and not on a model without per-message effort.
+    sonnet = AnthropicProvider(AnthropicConfig(api_key="test", model="claude-sonnet-5-5"))
+    older = AnthropicProvider(AnthropicConfig(api_key="test", model="claude-opus-4-8"))
+    for provider, thinking in ((sonnet, ThinkingConfig(enabled=False)), (older, high)):
+        assert not provider.takes_reply_effort(thinking)
+        plain = provider._build_request(messages, thinking=thinking, reply_effort="medium")
+        assert plain["messages"][-1]["role"] == "user"
 
 
 def test_openai_sync_complete_sends_tool_choice_and_ignores_thinking(monkeypatch):

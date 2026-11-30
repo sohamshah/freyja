@@ -37,7 +37,7 @@ from engine.constants import (
     WORKING_MEMORY_CALL_TIMEOUT_S,
 )
 from engine.session import TranscriptManager
-from engine.types import ImageBlock, Message, ThinkingConfig
+from engine.types import APIUsage, ImageBlock, Message, ThinkingConfig
 
 if TYPE_CHECKING:
     from engine.providers import ModelProvider, ProviderResponse, StructuredResponse
@@ -66,7 +66,11 @@ class PromptPrefix:
     (long messages cut to 1,800 characters, the middle dropped past 400,000).
 
     Everything here must be what that call sent. One different byte before the
-    new turn, and the provider reads nothing from its cache.
+    new turn, and the provider reads nothing from its cache. The same holds for
+    the request's settings: a different effort reads only the tools, the system
+    prompt and the messages before the first assistant turn on Anthropic, and
+    nothing on OpenAI. The runner's calls send no tool_choice, so neither does
+    the summary.
     """
 
     provider: "ModelProvider"
@@ -122,11 +126,15 @@ def message_signature(messages: list[Message]) -> int:
 # results are added after the summary, as usual.
 _NOT_RUN_YET = "[Not run yet: the conversation is summarized first.]"
 
-# Summary requests that continue the session's prompt may lower the reasoning
-# effort. Anthropic keeps the cache when only the effort changes (checked on
-# Opus 5.5 and Sonnet 5.5). OpenAI takes the effort from the provider's
-# configuration and ignores this, so its requests keep the session's effort,
-# which its cache requires.
+# Summary requests that continue the session's prompt lower the reasoning
+# effort only where the provider can do it for the reply alone
+# (`takes_reply_effort`: a per-message effort change on Anthropic's newer
+# models). A top-level effort different from the cached call's reads only the
+# tools, the system prompt and the messages before the first assistant turn
+# (measured 2026-11-30 on Opus 5.5 and Sonnet 5.5): summaries read ~41k of
+# 350-420k prompts and wrote the rest again. Elsewhere the summary runs at the
+# session's effort; OpenAI always does, since its effort comes from the
+# provider's configuration, and an effort change there reads nothing.
 _SUMMARY_EFFORT = "medium"
 _WORKING_MEMORY_EFFORT = "low"
 _EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -1384,23 +1392,56 @@ CONVERSATION TO EXTRACT FROM:
 
         The instruction starts a new user turn after the reply: on Anthropic, a
         block added to the cached user turn itself reads nothing from the cache
-        (measured on Opus 5.5 and Sonnet 5.5). Tool use is switched off; both
-        APIs keep the cache when only tool_choice changes.
+        (measured on Opus 5.5 and Sonnet 5.5). The request keeps the cached
+        call's thinking, effort and tool_choice (see PromptPrefix), and lowers
+        the effort to ``effort`` only where the provider can do it for the
+        reply alone. The instruction asks for no tool calls. A reply that
+        calls a tool anyway is asked for once more the old way, at the lower
+        effort with tool use off; that request writes the prompt to the cache
+        again, and the response returned carries both calls' usage.
         """
         messages = [
             *prefix.messages,
             *_results_for_open_tool_calls(prefix.messages),
             Message(role="user", content=instruction),
         ]
+        provider = prefix.provider
+        lowered = _effort_at_most(prefix.thinking, effort)
+        reply_effort: dict[str, Any] = {}
+        takes_reply_effort = getattr(provider, "takes_reply_effort", None)
+        if (
+            lowered is not prefix.thinking
+            and callable(takes_reply_effort)
+            and takes_reply_effort(prefix.thinking)
+        ):
+            reply_effort["reply_effort"] = lowered.effort
         start = time.perf_counter()
-        response = prefix.provider.complete(
+        response = provider.complete(
             messages,
             tools=prefix.tools,
             system_prompt=prefix.system_prompt,
             max_tokens=prefix.max_tokens,
-            thinking=_effort_at_most(prefix.thinking, effort),
-            tool_choice="none" if prefix.tools else None,
+            thinking=prefix.thinking,
+            **reply_effort,
         )
+        if response.tool_calls:
+            logger.info(
+                "the reply to a summary request called %s; asking again with tool use off",
+                ", ".join(c.name for c in response.tool_calls),
+            )
+            first = response.usage
+            response = provider.complete(
+                messages,
+                tools=prefix.tools,
+                system_prompt=prefix.system_prompt,
+                max_tokens=prefix.max_tokens,
+                thinking=lowered,
+                tool_choice="none" if prefix.tools else None,
+            )
+            response = dataclasses.replace(response, usage=APIUsage(**{
+                name: int(getattr(first, name, 0) or 0) + int(getattr(response.usage, name, 0) or 0)
+                for name in (f.name for f in dataclasses.fields(APIUsage))
+            }))
         return response, int((time.perf_counter() - start) * 1000)
 
     def _continue_for_summary(
