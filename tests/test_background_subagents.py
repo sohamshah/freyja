@@ -930,6 +930,27 @@ async def test_scheduler_abort_hook_runs_on_timeout(monkeypatch):
     assert aborted.is_set()
 
 
+async def test_a_runs_timeout_counts_only_the_time_the_mac_is_awake(monkeypatch):
+    import time
+
+    import bridge.scheduler.persistence as persistence
+    from bridge.scheduler import runtime as rt
+
+    monkeypatch.setattr(persistence, "read_run_cancel_requested", lambda *_a: False)
+    # The Mac sleeps an hour between two looks; time.monotonic() stops.
+    slept = iter(range(10**6))
+    monkeypatch.setattr(rt, "time", SimpleNamespace(
+        time=lambda: time.time() + 3600 * next(slept), monotonic=time.monotonic,
+    ))
+    finishes = asyncio.ensure_future(asyncio.sleep(0.3))
+
+    outcome = await rt._await_pending_with_cancel_poll(
+        finishes, job_id="j", run_id="r", timeout_seconds=60,
+    )
+
+    assert outcome == "completed"
+
+
 # ─── round 2: queue semantics, safety, stops ──────────────────────────
 
 

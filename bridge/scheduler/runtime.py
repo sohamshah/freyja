@@ -402,7 +402,7 @@ async def _run_fire(
             )
             if cancel_outcome == "timed_out":
                 run.status = "timed_out"
-                run.error = f"wall-clock timeout after {timeout}s"
+                run.error = f"timed out after {timeout:g}s (time the Mac slept is not counted)"
             elif cancel_outcome == "cancelled" or run_cost.stopped:
                 # A turn task stopped before its first step is done when the
                 # run hears of the stop, so the session can be quiet first.
@@ -1395,7 +1395,7 @@ CONVERSATION_RUN_S_PER_1K_TOKENS = 2
 
 
 def run_timeout(job: JobRecord, sess: Any, held_a_conversation: bool) -> float | None:
-    """The wall-clock timeout of a run of ``job`` in ``sess``: the job's,
+    """The timeout of a run of ``job`` in ``sess``: the job's,
     raised to the floor above when the session held a conversation before
     the run's prompt (``held_a_conversation``). None: no timeout."""
     timeout = job.timeout_seconds or (
@@ -1468,7 +1468,8 @@ async def _await_pending_with_cancel_poll(
       · "completed"  — turn finished on its own
       · "cancelled"  — another process set cancel_requested; we
         cancelled the local turn
-      · "timed_out"  — wall-clock budget exceeded; we cancelled
+      · "timed_out"  — the time budget, counted while the Mac is awake,
+        ran out; we cancelled
       · "budget_exceeded" — the run's calls went over its cost cap
         (stop_run_now); we cancelled
 
@@ -1477,16 +1478,20 @@ async def _await_pending_with_cancel_poll(
     """
     from bridge.scheduler.persistence import read_run_cancel_requested
 
-    started = time.time()
+    # Counted while the Mac is awake: time.monotonic() stops while it
+    # sleeps. A run that started as the Mac went to sleep ran in its
+    # minute-long maintenance wakes, and the clock time timed it out: the
+    # Routing radar three nights in a row (an hour each, a few minutes of it
+    # awake), then it was stopped for failing.
+    started = time.monotonic()
     stop_now = _stop_now[run_id] = asyncio.get_running_loop().create_future()
     try:
         while True:
             # If the turn finished while we slept, exit.
             if pending.done():
                 return "completed"
-            # Wall-clock timeout check.
             if timeout_seconds is not None and timeout_seconds > 0:
-                elapsed = time.time() - started
+                elapsed = time.monotonic() - started
                 if elapsed >= timeout_seconds:
                     _run_abort(on_abort)
                     try:
@@ -1518,7 +1523,7 @@ async def _await_pending_with_cancel_poll(
             # — whichever comes first. ``asyncio.wait`` lets us race them.
             poll_window = _CANCEL_POLL_INTERVAL
             if timeout_seconds is not None and timeout_seconds > 0:
-                remaining = timeout_seconds - (time.time() - started)
+                remaining = timeout_seconds - (time.monotonic() - started)
                 poll_window = max(0.05, min(poll_window, remaining))
             try:
                 done, _pending = await asyncio.wait(
