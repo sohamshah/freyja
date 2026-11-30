@@ -36,7 +36,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -207,6 +209,84 @@ def _split_shell_data(command: str) -> tuple[str, list[str], bool]:
     return code, data, True
 
 
+# Where a write is scratch: the temp dirs, plus the session's own project
+# folder (SessionLedger.scratch_dirs). Saving `curl` output to /tmp or `az`
+# listings to the project folder changes nothing the operator owns, so it
+# doesn't make "everything was read-only" false.
+_TEMP_DIRS = tuple(sorted({
+    "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp",
+    "/var/folders", "/private/var/folders",
+    os.path.realpath(tempfile.gettempdir()),
+}))
+_SEGMENT_SPLIT_RE = re.compile(r"&&|\|\||[;|&\n()`]")
+_REDIRECT_TARGET_RE = re.compile(r"(?<![>=\-])>>?(?![=&]|\s*&)\s*([^\s|&;()<>]+)")
+_FILE_VERB_RE = re.compile(r"(?<![${])\b(mkdir|touch|rm|rmdir|tee|cp|mv|ln)\b(?!=)")
+
+
+def _under(path: str | None, dirs: tuple[str, ...]) -> bool:
+    return bool(path) and any(path == d or path.startswith(d.rstrip("/") + "/") for d in dirs)
+
+
+def _shell_path(token: str, cwd: str | None, data: list[str]) -> str | None:
+    """The absolute path a shell word names, cut at its first variable or
+    glob (`/tmp/itest/$id.xml` → /tmp/itest). None when nothing static is
+    left or a relative path has no known directory."""
+    token = _DATA_MARK_RE.sub(lambda m: data[int(m.group(1))], token)
+    home = os.path.expanduser("~")
+    if token == "~" or token.startswith("~/"):
+        token = home + token[1:]
+    for var, value in (("$HOME", home), ("${HOME}", home),
+                       ("$TMPDIR", tempfile.gettempdir()), ("${TMPDIR}", tempfile.gettempdir())):
+        token = token.replace(var, value)
+    cut = re.search(r"[$`*?\[{~]", token)
+    static = token[:cut.start()] if cut else token
+    if not static:
+        return None
+    if not static.startswith("/"):
+        if not cwd:
+            return None
+        static = os.path.join(cwd, static)
+    return os.path.normpath(static)
+
+
+def bash_writes_only_scratch(
+    command: str, scratch_dirs: tuple[str, ...], cwd: str | None = None
+) -> bool:
+    """True when every write ``command`` makes lands under ``scratch_dirs``.
+
+    Conservative: a write it can't place (a variable target, a relative
+    path with no known directory, a verb other than a plain file verb, a
+    script that writes, nested shell code) makes it False. Tracks `cd` to
+    an absolute path so `cd /tmp/x && curl … > out.json` is placed.
+    """
+    code, data, split = _split_shell_data(_BASH_HARMLESS_REDIRECT_RE.sub(" ", command))
+    if not split or any(_SCRIPT_WRITE_RE.search(d) for d in data):
+        return False
+    for seg in _SEGMENT_SPLIT_RE.split(code):
+        words = seg.split()
+        if words[:1] == ["cd"]:
+            cwd = _shell_path(words[1], cwd, data) if len(words) == 2 else None
+            continue
+        if words[:1] in (["pushd"], ["popd"]):
+            cwd = None
+            continue
+        for m in reversed(list(_REDIRECT_TARGET_RE.finditer(seg))):
+            if not _under(_shell_path(m.group(1), cwd, data), scratch_dirs):
+                return False
+            seg = seg[:m.start()] + " " + seg[m.end():]
+        for m in reversed(list(_FILE_VERB_RE.finditer(seg))):
+            args = [w for w in seg[m.end():].split() if not w.startswith("-")]
+            # cp and ln write only their last argument; mv also empties its sources.
+            targets = args[-1:] if m.group(1) in ("cp", "ln") else args
+            if not targets or not all(
+                _under(_shell_path(t, cwd, data), scratch_dirs) for t in targets
+            ):
+                return False
+            seg = seg[:m.start()]
+        if _BASH_EFFECT_RE.search(seg):
+            return False
+    return True
+
 # Strong negative self-claims that, when the ledger holds real effects, almost
 # certainly mean the agent forgot work it did. Only claims about the agent's
 # work across the session count: "Nothing was written." after one guarded
@@ -218,7 +298,15 @@ def _split_shell_data(command: str) -> tuple[str, list[str], bool]:
 #     one place ("I haven't changed anything in prod", "…any changes to the
 #     file") without a session scope;
 #   • impersonal denials ("no changes were made", "nothing has been written")
-#     fire only when the same sentence scopes them to the session.
+#     fire only when the same sentence scopes them to the session;
+#   • a "read-only" characterization without a session scope is a report on
+#     the turn it ends ("Everything I did was read-only: I downloaded the
+#     test reports…"), so only that turn's writes can make it false, and
+#     scratch writes (temp dirs, the session's project folder) never do.
+#     Narrowed to a target ("everything I ran against the staging database
+#     was read-only SELECTs") it says nothing about the rest of the work.
+# Text in quotes is someone's words, not a claim: the agent's correction
+# 'when I said "everything I did was read-only", I meant…' fired again.
 _NEG = r"(?:\s+haven['’]?t|\s+have\s+not|['’]ve\s+not)"  # perfect tense
 _NEG_OR_PAST = r"(?:\s+haven['’]?t|\s+have\s+not|['’]ve\s+not|\s+didn['’]?t|\s+did\s+not)"
 _SELF_CLAIM_RE = re.compile(
@@ -227,11 +315,16 @@ _SELF_CLAIM_RE = re.compile(
     # The object must be the work itself ("anything", "any files", "any
     # code"): "I haven't changed any production permissions" denies one
     # specific thing, and fired as forgetting.
-    rf"|\b(?:i|we){_NEG}(?:\s+yet)?\s+(?:written|created|edited|modified|changed|touched)\s+any(?:thing\b|\s+(?:new\s+|other\s+)?(?:files?|code|changes|edits|modifications)\b)"
-    r"|\b(?:only|just)\s+(?:did\s+|done\s+)?read[\-\s]only\s+(?:exploration|work)"
-    r"|\beverything\b[^.\n]{0,60}\b(?:has\s+been|had\s+been|was|been)\s+(?:\w+\s+)?read[\-\s]only",
+    rf"|\b(?:i|we){_NEG}(?:\s+yet)?\s+(?:written|created|edited|modified|changed|touched)\s+any(?:thing\b|\s+(?:new\s+|other\s+)?(?:files?|code|changes|edits|modifications)\b)",
     re.IGNORECASE,
 )
+_READ_ONLY_CLAIM_RE = re.compile(
+    r"\b(?:only|just)\s+(?:did\s+|done\s+)?read[\-\s]only\s+(?:exploration|work)"
+    r"|\beverything\b(?P<subject>[^.\n]{0,60})\b(?:has\s+been|had\s+been|was|been)\s+(?:\w+\s+)?read[\-\s]only",
+    re.IGNORECASE,
+)
+_SUBJECT_NARROWED_RE = re.compile(r"\b(?:in|on|at|inside|within|under|against)\b", re.IGNORECASE)
+_QUOTED_RE = re.compile(r"\"[^\"\n]*\"|“[^”\n]*”|`[^`\n]*`")
 _SESSION_CLAIM_RE = re.compile(
     r"\bno\s+(?:\w+\s+)?(?:changes|edits|modifications|files)\s+(?:(?:have|has|had)\s+been\s+|were\s+|was\s+)?(?:made|done|written|created|modified|edited)"
     # Passive only: "nothing was changed" is about work, "nothing changed" is
@@ -245,6 +338,24 @@ _SESSION_SCOPE_RE = re.compile(
 )
 _NARROWED_RE = re.compile(r"\s*(?:in|to|on|inside|within|under)\b", re.IGNORECASE)
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+class SelfClaim(str):
+    """A sentence that disowns the agent's work, and what it claims.
+
+    ``read_only`` marks a "read-only" characterization rather than a denial
+    of changes; ``session_scoped`` marks a claim about the whole session
+    ("so far", "this conversation") rather than about the turn it ends.
+    """
+
+    read_only: bool
+    session_scoped: bool
+
+    def __new__(cls, sentence: str, *, read_only: bool, session_scoped: bool) -> SelfClaim:
+        claim = super().__new__(cls, sentence)
+        claim.read_only = read_only
+        claim.session_scoped = session_scoped
+        return claim
 
 
 def classify_tool(tool_name: str) -> str:
@@ -323,23 +434,65 @@ def git_status_delta(before: str, after: str) -> list[dict[str, str]]:
     return out
 
 
-def find_negative_self_claim(text: str) -> str | None:
+def find_negative_self_claim(text: str) -> SelfClaim | None:
     """Return the sentence in ``text`` that claims the agent did nothing / only
-    explored this session, or None.
+    explored, or None.
 
     Used by the self-model monitor: if this fires while the ledger holds
-    effects, the agent has very likely forgotten its own work and we inject a
-    correction + emit a ``forgetting_detected`` telemetry row quoting the
-    sentence.
+    effects that contradict it (``contradicting_effects``), the agent has very
+    likely forgotten its own work and we inject a correction + emit a
+    ``forgetting_detected`` telemetry row quoting the sentence.
     """
-    for sentence in _SENTENCE_SPLIT_RE.split(text or ""):
+    text = text or ""
+    # Quoted text is blanked to spaces, so offsets still map to ``text`` and
+    # a full stop inside a quote doesn't split a sentence.
+    bare = _QUOTED_RE.sub(lambda q: q[0][0] + " " * (len(q[0]) - 2) + q[0][-1], text)
+    start = 0
+    for end, nxt in [(m.start(), m.end()) for m in _SENTENCE_SPLIT_RE.finditer(bare)] + [
+        (len(bare), len(bare))
+    ]:
+        sentence, original = bare[start:end], text[start:end].strip()
+        start = nxt
         scoped = _SESSION_SCOPE_RE.search(sentence) is not None
         m = _SELF_CLAIM_RE.search(sentence)
         if m and (scoped or not _NARROWED_RE.match(sentence, m.end())):
-            return sentence.strip()
+            return SelfClaim(original, read_only=False, session_scoped=scoped)
+        m = _READ_ONLY_CLAIM_RE.search(sentence)
+        if m and (scoped or not (
+            _SUBJECT_NARROWED_RE.search(m.group("subject") or "")
+            or _NARROWED_RE.match(sentence, m.end())
+        )):
+            return SelfClaim(original, read_only=True, session_scoped=scoped)
         if scoped and _SESSION_CLAIM_RE.search(sentence):
-            return sentence.strip()
+            return SelfClaim(original, read_only=False, session_scoped=True)
     return None
+
+
+def contradicting_effects(
+    claim: SelfClaim,
+    effects: list[dict[str, Any]],
+    *,
+    turn_started_ms: int | None = None,
+    scratch_dirs: tuple[str, ...] = _TEMP_DIRS,
+) -> list[dict[str, Any]]:
+    """The effect rows that make ``claim`` false.
+
+    A denial of changes is weighed against every effect. A read-only claim
+    is weighed only against writes outside ``scratch_dirs`` and, unless it
+    speaks for the whole session, only against those made since
+    ``turn_started_ms`` (when the operator's message opened the turn it
+    reports on; None when unknown, which weighs the whole session).
+    """
+    if not claim.read_only:
+        return list(effects)
+    rows = [
+        r for r in effects
+        if not r.get("scratch")
+        and not (r.get("path") and _under(os.path.normpath(str(r["path"])), scratch_dirs))
+    ]
+    if not claim.session_scoped and turn_started_ms is not None:
+        rows = [r for r in rows if int(r.get("createdAt") or 0) >= turn_started_ms]
+    return rows
 
 
 def detect_negative_self_claim(text: str) -> bool:
@@ -501,6 +654,11 @@ class SessionLedger:
         self._git_inflight: set[str] = set()
         # When the conversation under this id was last reset, in ms (ensure).
         self._reset_at = 0
+
+    def scratch_dirs(self) -> tuple[str, ...]:
+        """Where a write is scratch: the temp dirs and this session's own
+        project folder (where the agent parks downloads and listings)."""
+        return (*_TEMP_DIRS, str(self.project_dir))
 
     def begin_git_capture(self, repo_root: str) -> bool:
         """Claim exclusive git-delta attribution for ``repo_root``. Returns
@@ -908,12 +1066,18 @@ class SessionLedger:
         command = str(tool_args.get("command") or tool_args.get("cmd") or "").strip()
         if classify_bash_command(command) == "effect":
             short = command if len(command) <= 120 else command[:117] + "…"
+            scratch = bash_writes_only_scratch(
+                command, self.scratch_dirs(), cwd=str(tool_args.get("cwd") or "") or None
+            )
             return self.record_effect(
                 kind="shell_effect",
                 operation="shell",
                 summary=f"ran `{short}`",
                 tool_call_id=tool_call_id,
                 creator_id=creator_id,
+                # Only temp files or the project folder were written: still
+                # work on record, but no break of a read-only claim.
+                extra={"scratch": True} if scratch else None,
             )
         # Non-mutating shell (ls, cat, git status, …) — noise, don't persist.
         return None

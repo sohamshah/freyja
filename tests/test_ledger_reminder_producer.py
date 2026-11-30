@@ -34,6 +34,7 @@ def _fake(tmp_path):
     fake._session_memory_present = _BridgeSession._session_memory_present.__get__(fake)
     fake._ledger_ground_truth = _BridgeSession._ledger_ground_truth.__get__(fake)
     fake._last_assistant_text = _BridgeSession._last_assistant_text  # staticmethod
+    fake._claim_turn_started_ms = _BridgeSession._claim_turn_started_ms  # staticmethod
     fake._emit_forgetting_telemetry = lambda n, claim="": fake.forgetting_calls.append((n, claim))
     return fake, led
 
@@ -101,6 +102,36 @@ def test_forgetting_correction_fires_once_on_a_disowning_claim(tmp_path):
     assert fake.forgetting_calls == [(1, claim)]
     # Same tool-call index: flagged only once.
     assert fake._build_forgetting_correction() is None
+
+
+def test_a_read_only_report_is_checked_against_the_turn_it_ends(tmp_path):
+    fake, led = _fake(tmp_path)
+    _add_write(led, "/repo/widget_tools.py", 680)
+    written_at = led.effects()[0]["createdAt"] / 1000
+
+    def entry(role, content, at):
+        return SimpleNamespace(
+            message=SimpleNamespace(role=role, content=content), timestamp=at,
+        )
+
+    report = "Everything I did was read-only: I read the logs."
+    # The operator asked after the write: this turn wrote nothing.
+    fake.session.transcript.entries = [
+        entry("user", "keep everything read-only and check the logs", written_at + 60),
+        entry("assistant", report, written_at + 70),
+    ]
+    assert fake._build_forgetting_correction() is None
+    # The turn opened before the write; a follow-up injected mid-turn
+    # (after a tool result) doesn't open a new one.
+    fake.session.transcript.entries = [
+        entry("user", "keep everything read-only and check the logs", written_at - 60),
+        entry("assistant", "", written_at - 50),
+        entry("tool_result", "ok", written_at - 40),
+        entry("user", "also look at the config", written_at + 60),
+        entry("assistant", report, written_at + 70),
+    ]
+    out = fake._build_forgetting_correction()
+    assert out is not None and "in that turn" in out and "widget_tools.py" in out
 
 
 def test_ledger_ground_truth_render(tmp_path):

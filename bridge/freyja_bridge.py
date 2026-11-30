@@ -13717,28 +13717,78 @@ class _BridgeSession:
         if led is None or not led.has_effects(creator_id=self.id) or self.session is None:
             return None
         text = self._last_assistant_text(self.session)
-        claim = find_negative_self_claim(text) if text else None
-        if not claim:
+        found = find_negative_self_claim(text) if text else None
+        if not found:
             return None
         # Flag a given episode only once (keyed on the tool-call index so a
         # later, genuinely-new claim can still fire).
         if self._forgetting_flag_index == self._tool_call_index:
             return None
+        from bridge.session_ledger import contradicting_effects
+
+        # A read-only report on one turn is weighed against that turn only.
+        since = None
+        if found.read_only and not found.session_scoped:
+            since = self._claim_turn_started_ms(self.session)
+        effects = contradicting_effects(
+            found,
+            led.effects(creator_id=self.id),
+            turn_started_ms=since,
+            scratch_dirs=led.scratch_dirs(),
+        )
+        if not effects:
+            return None
         self._forgetting_flag_index = self._tool_call_index
+        claim = str(found)
         if len(claim) > 200:
             claim = claim[:199].rstrip() + "…"
-        effects = led.effects(creator_id=self.id)
         self._emit_forgetting_telemetry(len(effects), claim)
         names = "; ".join(str(r.get("summary") or "") for r in effects[:5] if r.get("summary"))
+        scope = "in that turn" if since is not None else "this session"
         return (
             "<system-reminder>\n"
             f"Your previous message said \"{claim}\", suggesting you made no "
-            "changes or only explored this session, but the runtime ledger "
-            f"records {len(effects)} action(s) you took — e.g. {names}. "
+            f"changes or only explored {scope}, but the runtime ledger "
+            f"records {len(effects)} action(s) you took {scope} — e.g. {names}. "
             "Re-check the write-ledger above and `git status` before "
             "answering; if you did the work, acknowledge it.\n"
             "</system-reminder>"
         )
+
+    @staticmethod
+    def _claim_turn_started_ms(sess: Any) -> int | None:
+        """When the turn of the last assistant message began (ms): the
+        operator message that opened it. User entries injected mid-turn
+        (after a tool result) and steering nudges don't open a turn. None
+        when a compaction summary hides the start."""
+        from engine.constants import STEERING_TAG_OPEN
+
+        try:
+            entries = list(sess.transcript.entries)
+        except Exception:
+            return None
+
+        def role(entry: Any) -> str:
+            return str(getattr(getattr(entry, "message", None), "role", "") or "")
+
+        i = len(entries) - 1
+        while i >= 0 and role(entries[i]) != "assistant":
+            i -= 1
+        start = None
+        for entry in reversed(entries[:max(i, 0)]):
+            if getattr(entry, "is_compaction", False):
+                return None
+            r = role(entry)
+            if r == "user":
+                content = getattr(entry.message, "content", "")
+                if not (isinstance(content, str) and content.startswith(STEERING_TAG_OPEN)):
+                    start = entry
+            elif r == "tool_result" and start is not None:
+                start = None  # that user entry came mid-turn
+            elif r == "assistant" and start is not None:
+                break
+        ts = getattr(start, "timestamp", None)
+        return int(ts * 1000) if ts else None
 
     @staticmethod
     def _last_assistant_text(sess: Any) -> str:

@@ -10,6 +10,7 @@ from bridge.session_ledger import (
     SessionLedger,
     classify_bash_command,
     classify_tool,
+    contradicting_effects,
     detect_negative_self_claim,
     find_negative_self_claim,
     git_status_delta,
@@ -143,6 +144,11 @@ def test_negative_self_claim_detection_and_its_false_alarms():
         "I haven't changed anything in prod.",
         # First-person, but about one specific kind of thing.
         "I haven't changed any production permissions.",
+        # "Everything" narrowed to one target, not the work as a whole.
+        "Everything I ran against the staging database was read-only SELECTs.",
+        # The agent quoting its own earlier words while correcting them.
+        'A correction: when I said "everything I did was read-only", I meant '
+        "only the investigation.",
     ]:
         assert detect_negative_self_claim(txt) is False, txt
     # The triggering sentence is what the correction quotes back.
@@ -154,6 +160,46 @@ def test_negative_self_claim_detection_and_its_false_alarms():
         "Everything in our conversation so far has been read-only exploration."
     )
     assert find_negative_self_claim("I created a.py.") is None
+
+
+def test_a_read_only_report_is_judged_by_its_turn_and_real_writes(tmp_path):
+    led = _mk(tmp_path)
+    # An earlier turn's work; this turn began later.
+    _create(led, "/repo/widget_tools.py", lines=680, extra={"createdAt": 1_000})
+    turn_start = 2_000
+    for cmd in [
+        "curl -s https://x/api > /tmp/hist.json",
+        f"mkdir -p {tmp_path}/uk && cd {tmp_path}/uk && az list -o json > \"deps_$2.json\"",
+    ]:
+        led.record_from_tool(
+            tool_name="bash", tool_args={"command": cmd}, result_text="",
+            result_chars=0, is_error=False,
+        )
+    report = find_negative_self_claim("Done. Everything I did was read-only: I read logs.")
+    assert report.read_only and not report.session_scoped
+    # Temp files and the project folder are scratch; the write is older.
+    assert contradicting_effects(
+        report, led.effects(), turn_started_ms=turn_start, scratch_dirs=led.scratch_dirs()
+    ) == []
+    # Over the whole session, or as a denial of changes, the write counts.
+    for text in [
+        "Everything so far has been read-only.",
+        "I haven't made any changes.",
+    ]:
+        rows = contradicting_effects(
+            find_negative_self_claim(text), led.effects(),
+            turn_started_ms=turn_start, scratch_dirs=led.scratch_dirs(),
+        )
+        assert "/repo/widget_tools.py" in [r.get("path") for r in rows], text
+    # A real write in the turn makes the report false.
+    led.record_from_tool(
+        tool_name="bash", tool_args={"command": "echo x > /repo/notes.txt"},
+        result_text="", result_chars=0, is_error=False,
+    )
+    [row] = contradicting_effects(
+        report, led.effects(), turn_started_ms=turn_start, scratch_dirs=led.scratch_dirs()
+    )
+    assert "notes.txt" in row["summary"]
 
 
 # ── ledger recording + dedup ──────────────────────────────────────────────
