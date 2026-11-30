@@ -191,10 +191,14 @@ class ScheduleTool:
             tags=list(args.get("tags") or []),
         )
         job = await self._service.create_job(spec)
-        return {
+        result: dict[str, Any] = {
             "action": "created",
             "job": _job_summary(job),
         }
+        note = _short_timeout_note(job)
+        if note:
+            result["note"] = note
+        return result
 
     async def _action_list(self, args: dict[str, Any]) -> dict[str, Any]:
         filt = JobFilter(
@@ -877,7 +881,12 @@ _PARAMETERS = {
             "type": "integer",
             "description": (
                 "Stop a run after this many seconds. With "
-                "action='update', null removes it."
+                "action='update', null removes it. A run in a session "
+                "that already holds a conversation (existing_session, or "
+                "a job's own session after its first run) gets at least "
+                "600 s, plus 2 s per 1k tokens of that conversation: its "
+                "first model call re-sends all of it, and can take "
+                "minutes. Give such a job the time its work needs on top."
             ),
         },
         "tags": {"type": "array", "items": {"type": "string"}},
@@ -891,6 +900,26 @@ _PARAMETERS = {
     },
     "required": ["action"],
 }
+
+
+def _short_timeout_note(job: Any) -> str | None:
+    """What to tell the agent that gave a job running in an existing session
+    a timeout below the floor its runs get (runtime.run_timeout)."""
+    from bridge.scheduler.models import ExistingSession
+    from bridge.scheduler.runtime import CONVERSATION_RUN_MIN_TIMEOUT_S
+
+    timeout = getattr(job, "timeout_seconds", None)
+    if (
+        not timeout
+        or timeout >= CONVERSATION_RUN_MIN_TIMEOUT_S
+        or not isinstance(getattr(job, "execution", None), ExistingSession)
+    ):
+        return None
+    return (
+        f"timeout_seconds={timeout} is below the {CONVERSATION_RUN_MIN_TIMEOUT_S} s "
+        "a run in an existing session gets: each run will have at least that, "
+        "more for a long conversation (2 s per 1k tokens)."
+    )
 
 
 # ─── Continue/complete loop tools (auto-registered for self-paced fires) ──

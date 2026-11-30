@@ -72,7 +72,7 @@ async def deliver_desktop(
         "type": "system_event",
         "sessionId": target_id,
         "subtype": "scheduler_run_delivered",
-        "message": f"Scheduled job '{job.name}' completed",
+        "message": f"Scheduled job '{job.name}' {_how_it_ended(run)}",
         "details": {
             "jobId": job.id,
             "jobName": job.name,
@@ -98,6 +98,25 @@ async def deliver_desktop(
         "createdAt": int(time.time() * 1000),
     })
     return target_id
+
+
+# How a run that is not delivering its output ended. A run delivering its
+# output is "delivering" (runtime._run_fire); the notice of a job stopped
+# after a failed run (service._tell_stopped) goes out with the run's own
+# status, and said "completed" for a run that had timed out.
+_ENDED_AS = {
+    "failed": "failed",
+    "timed_out": "timed out",
+    "budget_exceeded": "went over its budget",
+    "cancelled": "was cancelled",
+    "interrupted": "was interrupted",
+    "expired": "expired",
+    "not_started": "did not start",
+}
+
+
+def _how_it_ended(run: "RunRecord") -> str:
+    return _ENDED_AS.get(str(getattr(run, "status", "") or ""), "completed")
 
 
 def _format_with_meta(text: str, job: "JobRecord", run: "RunRecord") -> str:

@@ -361,9 +361,7 @@ async def _run_fire(
             # dashboard while the daemon is firing) can set this flag
             # via persistence.request_run_cancellation; the firing
             # process notices and cancels its local turn task.
-            timeout = job.timeout_seconds or (
-                job.budget.wall_clock_timeout_seconds if job.budget else None
-            )
+            timeout = run_timeout(job, sess, bool(entries_before))
             # Wait for the WHOLE job, not just the fire's own turn:
             # sub-agents run in the background, so the turn can end with
             # children still working and their memos then wake the session
@@ -1386,6 +1384,39 @@ def _run_abort(on_abort: Any) -> None:
 # With no job timeout, how long a fire waits on background work (sub-agents,
 # backgrounded commands) after its own turns are done before delivering.
 BACKGROUND_WORK_WAIT_CAP_S = 30 * 60
+
+# The least time a run gets whose session already holds a conversation (an
+# existing session, a job's own session after its first run), and what is
+# added per 1k tokens of it: its first model call sends all of it. A job
+# given 200 s ran in a 341k-token session; its first call hung 102 s and
+# was retried, and the run timed out before its work was done.
+CONVERSATION_RUN_MIN_TIMEOUT_S = 600
+CONVERSATION_RUN_S_PER_1K_TOKENS = 2
+
+
+def run_timeout(job: JobRecord, sess: Any, held_a_conversation: bool) -> float | None:
+    """The wall-clock timeout of a run of ``job`` in ``sess``: the job's,
+    raised to the floor above when the session held a conversation before
+    the run's prompt (``held_a_conversation``). None: no timeout."""
+    timeout = job.timeout_seconds or (
+        job.budget.wall_clock_timeout_seconds if job.budget else None
+    )
+    if not timeout or timeout <= 0 or not held_a_conversation:
+        return timeout
+    try:
+        tokens = int(sess.session.estimate_tokens())
+    except Exception:  # noqa: BLE001
+        tokens = 0
+    floor = max(
+        CONVERSATION_RUN_MIN_TIMEOUT_S,
+        tokens * CONVERSATION_RUN_S_PER_1K_TOKENS // 1000,
+    )
+    if timeout < floor:
+        logger.info(
+            "job %s: timeout %ss raised to %ss for a run in a %s-token conversation",
+            job.id, timeout, floor, tokens,
+        )
+    return max(timeout, floor)
 
 
 # How often to poll for the cancel flag while the agent turn runs.
