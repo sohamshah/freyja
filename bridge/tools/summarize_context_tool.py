@@ -24,6 +24,8 @@ import time
 from typing import Any, Callable
 
 from bridge.tools.base import ToolDefinition, ToolResult, ToolTier
+from engine.constants import CONTEXT_COMPACTION_THRESHOLD
+from engine.providers import price_step_pressure
 
 logger = logging.getLogger(__name__)
 
@@ -572,17 +574,33 @@ class SummarizeContextTool:
             return None
         tokens = _request_tokens(session, transcript)
         pressure = self._get_current_pressure_pct() if self._get_current_pressure_pct else None
+        window = self._effective_window()
         if pressure is None:
-            pressure = _pressure_pct(tokens, self._effective_window())
-        if pressure is None or pressure >= PRUNE_ANY_FROM_PRESSURE_PCT or tokens <= 0:
+            pressure = _pressure_pct(tokens, window)
+        if pressure is None or tokens <= 0:
+            return None
+        # A long-prompt price step nearer than the window's limit is the limit
+        # the pressure counts toward, as in the runtime's notes: near it, a
+        # prune that keeps the prompt under the step pays back on every call.
+        step = None
+        if window:
+            step = price_step_pressure(
+                str(getattr(self._get_provider(), "model_id", "") or ""),
+                max(tokens, int(pressure * window / 100)),
+                window,
+            )
+        if step is not None:
+            pressure = max(pressure, step.ratio * 100)
+        if pressure >= PRUNE_ANY_FROM_PRESSURE_PCT:
             return None
         freed = self._condensable_tokens(transcript, scope)
         if freed >= tokens * PRUNE_MIN_FREED_SHARE:
             return None
+        where = step.describe() if step is not None else f"context pressure is {pressure:.0f}%"
         why = (
             f"declined: scope={scope} would free about {freed:,} tokens "
             f"({freed / tokens:.0%} of the {tokens:,}-token prompt) while the prompt is "
-            f"cached and context pressure is {pressure:.0f}%"
+            f"cached and {where}"
         )
         try:
             if self._on_summarize_call is not None:
@@ -597,11 +615,16 @@ class SummarizeContextTool:
                 })
         except Exception:  # noqa: BLE001
             logger.exception("summarize_context telemetry failed")
+        if step is not None:
+            allowed_from = step.compact_at * PRUNE_ANY_FROM_PRESSURE_PCT / 100 / CONTEXT_COMPACTION_THRESHOLD
+            when = f"the prompt passes {int(allowed_from):,} tokens"
+        else:
+            when = f"pressure passes {PRUNE_ANY_FROM_PRESSURE_PCT:.0f}%"
         return (
             f"Nothing was changed: {why}. Any change to history makes the next "
             "request write the whole prompt to the cache again, which costs as much "
             "as 12-25 cached reads of it, so this prune would take many calls to pay "
-            f"back. Condense when pressure passes {PRUNE_ANY_FROM_PRESSURE_PCT:.0f}% "
+            f"back. Condense when {when} "
             "or after a pause long enough for the cache to expire, or use "
             "scope=since_last_compaction when a phase of work is done."
         )
