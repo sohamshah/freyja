@@ -112,3 +112,32 @@ async def test_a_compaction_that_leaves_the_prompt_past_the_step_is_not_repeated
     # measures 258k: compacting again would only rewrite the cache.
     steps = [_tools("c1", 258_000), _tools("c2", 259_000), _end(260_000)]
     assert await _second_turn_compactions("gpt-6.2-astra", steps) == 1
+
+
+async def test_after_a_compaction_that_left_the_prompt_past_the_step_the_tag_says_so():
+    # The tag said "the runtime compacts the history before its next
+    # request", which it does not do again this turn.
+    from bridge.freyja_bridge import _build_pressure_tag
+
+    tags: list[str] = []
+
+    class _TaggedRead(_ReadTool):
+        async def execute(self, call_id: str, arguments: dict) -> ToolResult:
+            tags.append(_build_pressure_tag(runner))
+            return await super().execute(call_id, arguments)
+
+    registry = ToolRegistry()
+    registry.register(_TaggedRead())
+    steps = [_end(260_000), _tools("c1", 258_000), _tools("c2", 259_000), _end(260_000)]
+    runner = AsyncAgentRunner(_Provider("gpt-6.2-astra", steps),
+                              config=AgentConfig(max_tokens_per_turn=RESERVED),
+                              tool_registry=registry, compaction_strategy=_Compactor())
+    session = Session.create(system_prompt="t")
+    await runner.run(session, "first task")
+
+    await runner.run(session, "second task")
+
+    assert len(tags) == 2
+    for tag in tags:
+        assert "compaction this turn could not bring the prompt under 244,800 tokens" in tag
+        assert "before its next request" not in tag

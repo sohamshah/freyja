@@ -2379,15 +2379,22 @@ def _build_pressure_tag(runner: Any) -> str:
         ratio = used / effective
         pct = int(ratio * 100)
         # A long-prompt price step nearer than the window's limit sets the
-        # bands, and the tag names it.
+        # bands, and the tag names it. The runner's reading also knows whether
+        # its compaction at the step fell short this run.
         from engine.providers import price_step_pressure
 
-        step = price_step_pressure(str(getattr(provider, "model_id", "") or ""), used, effective)
+        read_step = getattr(runner, "_price_step_pressure", None)
+        if callable(read_step):
+            step = read_step()
+        else:
+            step = price_step_pressure(str(getattr(provider, "model_id", "") or ""), used, effective)
         if step is not None:
             ratio = max(ratio, step.ratio)
         if ratio < _PRESSURE_TAG_AWARENESS:
             return ""
-        if ratio >= _PRESSURE_TAG_FALLBACK:
+        if ratio >= _PRESSURE_TAG_FALLBACK and step is not None and step.fell_short:
+            advisory = step.fell_short_advice()
+        elif ratio >= _PRESSURE_TAG_FALLBACK:
             advisory = "the runtime compacts the history before its next request"
         elif ratio >= _PRESSURE_TAG_STRONG:
             advisory = "summarize_context() recommended before continuing"

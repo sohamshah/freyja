@@ -951,6 +951,19 @@ class PriceStepPressure:
     compact_at: int
     factor: float | None
     ratio: float
+    fell_short: bool = False
+    """A compaction at the step this run left the prompt above ``compact_at``
+    (the runner's RunnerContext.price_step_off), and the window's limit is not
+    reached either: the runtime compacts for the step again only next turn."""
+
+    def fell_short_advice(self) -> str:
+        """What to do while ``fell_short``: the runtime will not compact first."""
+        return (
+            "finish this turn, or condense its tool results with "
+            "summarize_context(scope='tool_results_only'): compaction this turn could "
+            f"not bring the prompt under {self.compact_at:,} tokens, so the runtime "
+            "compacts for the price step again only at the next turn"
+        )
 
     def describe(self) -> str:
         """How far the prompt is from the step and what crossing it costs."""

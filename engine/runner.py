@@ -18,7 +18,7 @@ import asyncio
 import logging
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclass_replace
 from enum import Enum, auto
 from typing import Any, AsyncIterator, Awaitable, Callable
 
@@ -1584,6 +1584,8 @@ class AsyncAgentRunner:
         stream: bool,
     ) -> AgentResult:
         ctx = RunnerContext(state=RunnerState.RUNNING)
+        # The pressure notes read its price_step_off (_price_step_pressure).
+        self._run_ctx = ctx
         stop = stop_condition or StopCondition()
 
         num_profiles = len(self.auth_manager.profiles) if self.auth_manager else 1
@@ -2473,18 +2475,31 @@ class AsyncAgentRunner:
     def _price_step_pressure(self) -> PriceStepPressure | None:
         """The prompt against the model's long-prompt price step, or None when
         the window's compaction point comes first (providers.PriceStepPressure).
-        The pressure notes then name the step instead of the window."""
+        The pressure notes then name the step instead of the window, and say
+        when this run's compaction at the step fell short (price_step_off)."""
         try:
             provider = self.fallback_chain.current if self.fallback_chain else self.provider
             window = int(getattr(provider, "context_window", 0) or 0)
             if window <= 0:
                 return None
             reserved = int(getattr(self.config, "max_tokens_per_turn", 0) or 0)
-            return price_step_pressure(
-                str(getattr(provider, "model_id", "") or ""),
-                int(self.usage.effective_context_tokens()),
-                max(1, window - reserved),
+            effective = max(1, window - reserved)
+            used = int(self.usage.effective_context_tokens())
+            step = price_step_pressure(str(getattr(provider, "model_id", "") or ""), used, effective)
+            # Compacted at the step and still past it: the next check turns
+            # the step off for this run (_ensure_context_room), or did.
+            run_ctx = getattr(self, "_run_ctx", None)
+            fell_short = getattr(run_ctx, "price_step_off", False) or (
+                getattr(run_ctx, "price_step_compacted", False)
+                and step is not None and used > step.compact_at
             )
+            if (
+                step is not None
+                and fell_short
+                and used / effective <= CONTEXT_COMPACTION_THRESHOLD
+            ):
+                step = dataclass_replace(step, fell_short=True)
+            return step
         except Exception:  # noqa: BLE001
             return None
 
@@ -2526,7 +2541,9 @@ class AsyncAgentRunner:
             state = f"The prompt is {step.used:,} tokens, {step.describe()}."
         else:
             state = f"Context window is at {band_label} of capacity."
-        if ratio >= 0.70:
+        if ratio >= 0.70 and step is not None and step.fell_short:
+            recommendation = step.fell_short_advice()
+        elif ratio >= 0.70:
             forced_at = f"{step.compact_at:,} tokens" if step is not None else "70%"
             recommendation = (
                 "call summarize_context() NOW — runtime fallback is imminent "
@@ -2701,13 +2718,18 @@ class AsyncAgentRunner:
                 else:
                     crossed = f"window crossed {decile_low}-{decile_high}% during this turn"
                     forced_at = "Past 70%"
+                if step is not None and step.fell_short:
+                    advice = f"Recommendation: {step.fell_short_advice()}."
+                else:
+                    advice = (
+                        "Finish your current immediate goal, then call "
+                        "summarize_context() before issuing more tool calls. "
+                        f"{forced_at} the runtime compacts the history before its "
+                        "next request."
+                    )
                 self._channel3_advisory_pending = (
                     f"[!CTX PRESSURE: {crossed} "
-                    f"(was band {band_then} at turn start). "
-                    "Finish your current immediate goal, then call "
-                    "summarize_context() before issuing more tool calls. "
-                    f"{forced_at} the runtime compacts the history before its "
-                    "next request.]"
+                    f"(was band {band_then} at turn start). {advice}]"
                 )
         except Exception:  # noqa: BLE001
             pass
