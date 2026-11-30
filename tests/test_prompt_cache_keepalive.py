@@ -75,15 +75,15 @@ def test_openai_older_models_and_other_servers_keep_instructions():
 # ─── Anthropic: the keep-alive request ───────────────────────────────
 
 
-def _anthropic():
+def _anthropic(model: str = "claude-sonnet-5-5"):
     from engine.anthropic_provider import AnthropicConfig, AnthropicProvider
 
-    return AnthropicProvider(AnthropicConfig(api_key="test", model="claude-sonnet-5-5"))
-
-
-async def test_the_keepalive_moves_the_conversation_breakpoint_onto_the_reply(monkeypatch):
-    provider = _anthropic()
+    provider = AnthropicProvider(AnthropicConfig(api_key="test", model=model))
     provider._image_files = None
+    return provider
+
+
+async def _keepalive_request(provider, monkeypatch, thinking: ThinkingConfig) -> dict:
     seen: dict = {}
 
     async def create(**kwargs):
@@ -99,20 +99,33 @@ async def test_the_keepalive_moves_the_conversation_breakpoint_onto_the_reply(mo
     with pytest.raises(RuntimeError):
         await provider.keep_prompt_cached(
             [Message(role="user", content="do it"), reply],
-            tools=[tool], system_prompt="be terse",
-            thinking=ThinkingConfig(enabled=True, effort="high"),
+            tools=[tool], system_prompt="be terse", thinking=thinking,
         )
+    return seen
+
+
+async def test_the_keepalive_repeats_the_cached_call_with_the_breakpoint_on_the_reply(monkeypatch):
+    seen = await _keepalive_request(_anthropic(), monkeypatch, ThinkingConfig(enabled=True, effort="high"))
 
     messages = seen["messages"]
     assert messages[-1]["role"] == "user" and "cache_control" not in str(messages[-1])
     reply_blocks = messages[-2]["content"]
     assert reply_blocks[0]["type"] == "thinking" and "cache_control" not in reply_blocks[0]
     assert reply_blocks[-1]["cache_control"] == {"type": "ephemeral"}
-    assert seen["max_tokens"] == 1
-    assert seen["tool_choice"] == {"type": "none"}
-    assert seen["output_config"] == {"effort": "low"}
     # system + last tool + the reply: inside Anthropic's 4-breakpoint limit
     assert str(seen).count("cache_control") == 3
+    # The cached call's effort and tool_choice: another of either reads only
+    # up to the first assistant turn. No output asked for.
+    assert seen["output_config"] == {"effort": "high"}
+    assert seen["thinking"]["type"] == "adaptive"
+    assert "tool_choice" not in seen
+    assert seen["max_tokens"] == 0
+
+    # The budget thinking shape refuses max_tokens 0 and needs more than its budget.
+    budget = ThinkingConfig(enabled=True, effort="high")
+    seen = await _keepalive_request(_anthropic("claude-haiku-4-5"), monkeypatch, budget)
+    assert seen["thinking"] == {"type": "enabled", "budget_tokens": budget.budget_tokens}
+    assert seen["max_tokens"] > budget.budget_tokens
 
 
 # ─── the runner's keep-alive schedule ────────────────────────────────

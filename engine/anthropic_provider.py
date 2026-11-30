@@ -598,11 +598,24 @@ class AnthropicProvider:
         """Re-read the cached prompt so it stays cached another 5 minutes.
 
         ``messages`` is the prompt the last call sent, and the reply that
-        ended the turn. The request repeats them with the conversation
-        breakpoint on the reply, plus a placeholder message the model answers
-        with one token. Billed: a cache read of the prompt and a 5-minute write
-        of the reply. The entry it leaves ends at the reply, where the next
-        turn's request finds it.
+        ended the turn. ``tools``, ``system_prompt`` and ``thinking`` are what
+        that call sent. The request repeats them with the conversation
+        breakpoint on the reply, plus a placeholder message, and asks for no
+        output. Billed: a cache read of the prompt and a 5-minute write of the
+        reply. The entry it leaves ends at the reply, where the next turn's
+        request finds it.
+
+        Every setting must be the cached call's. A different effort reads
+        only the tools, the system prompt and the messages before the first
+        assistant turn: the ping then wrote the whole conversation again, under
+        settings the next real call does not use (measured 2026-11-30 on Opus
+        5.5; in one live session 87 low-effort pings cost $68 and made no real
+        call cheaper). Anthropic documents the same for tool_choice, so the
+        ping sends none, as the runner's calls do. max_tokens 0 runs the prompt
+        and returns no output. The budget
+        thinking shape (Haiku 4.5, Opus 4.5) refuses 0 and needs max_tokens
+        above its budget, so there the ping thinks briefly (~130 tokens on
+        Haiku 4.5).
 
         A 1-hour breakpoint can't do this cheaply: it does not reuse 5-minute
         entries, so it writes the whole prompt again at 2x the input rate
@@ -611,23 +624,15 @@ class AnthropicProvider:
         """
         if self._image_files is not None:
             await self._image_files.prepare(messages)
-        if thinking is not None and thinking.enabled:
-            # The effort can change without losing the cache; one token is
-            # all the reply gets anyway. A budget-shape model (Haiku 4.5,
-            # Opus 4.5) keeps its budget: a smaller one loses the message
-            # cache (probed 2026-11-18), and max_tokens must exceed the
-            # budget, so its ping thinks briefly (~130 tokens on Haiku 4.5).
-            thinking = ThinkingConfig(
-                enabled=True, effort="low", budget_tokens=thinking.budget_tokens,
-            )
         request_kwargs = self._build_request(
             [*messages, Message(role="user", content=".")],
             tools=tools,
             system_prompt=system_prompt,
             max_tokens=1,
             thinking=thinking,
-            tool_choice="none" if tools else None,
         )
+        if (request_kwargs.get("thinking") or {}).get("type") != "enabled":
+            request_kwargs["max_tokens"] = 0
         api_messages = request_kwargs["messages"]
         for block in api_messages[-1].get("content") or []:
             if isinstance(block, dict):
