@@ -158,6 +158,18 @@ compacting. 0.70 narrows the cooperation window enough that the runtime
 takes over before the model has time to drift into another long tool
 chain in a near-full context. See docs/COMPACTION-DECISION-DRAFT.md."""
 
+PRICE_STEP_COMPACTION_FRACTION = 0.90
+"""Fraction of a model's long-prompt price step past which the runtime
+compacts before its next request, when that comes before
+CONTEXT_COMPACTION_THRESHOLD of the window. Some models bill a whole call at
+a second, higher card once its prompt passes a size
+(``providers.MODEL_LONG_PROMPT_PRICING_PER_M``): GPT-6.x at 272k (2x input,
+1.5x output) on a 1.05M window, Haiku 5.5 at 100k (5x). Read against the
+window alone, compaction waited until about 735k on GPT-6.x, so a long
+session ran most of its calls on the higher card. The 10% margin covers what
+the next request adds before it is measured, so the summary call and the
+call after stay under the step."""
+
 CONTEXT_AWARENESS_THRESHOLD = 0.25
 """Fraction at which we start appending per-observation token-usage
 tags so the agent has continuous pressure visibility. It was the same as

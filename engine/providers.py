@@ -921,6 +921,17 @@ MODEL_LONG_PROMPT_PRICING_PER_M: dict[str, tuple[int, _Rates]] = {
 }
 
 
+def long_prompt_threshold(model_id: str) -> int | None:
+    """The prompt size past which ``model_id`` bills a call at its long-prompt
+    card (MODEL_LONG_PROMPT_PRICING_PER_M), or None when it has none. A speed
+    tier has its base model's step: compute_cost prices it as the base model
+    times a factor."""
+    entry = MODEL_LONG_PROMPT_PRICING_PER_M.get(model_id)
+    if entry is None and model_id:
+        entry = MODEL_LONG_PROMPT_PRICING_PER_M.get(standard_tier_model_id(model_id))
+    return entry[0] if entry is not None else None
+
+
 def standard_tier_model_id(model_id: str) -> str:
     """The same model at its standard speed and price.
 

@@ -44,6 +44,7 @@ from engine.constants import (
     PROMPT_CACHE_TTL_MARGIN_S,
     SCREENSHOT_PRUNE_BATCH,
     SUMMARY_REQUEST_HEADROOM_TOKENS,
+    PRICE_STEP_COMPACTION_FRACTION,
     PRIMARY_PROBE_MAX_TOKENS,
     STEERING_TAG_CLOSE,
     STEERING_TAG_OPEN,
@@ -67,6 +68,7 @@ from engine.providers import (
     ModelProvider,
     ProviderError,
     ProviderResponse,
+    long_prompt_threshold,
 )
 from engine.session import ImageFitResult, Session
 from engine.tools import ToolRegistry, ToolResultTruncator
@@ -181,6 +183,13 @@ class RunnerContext:
     """Count of consecutive compactions that saved < 10% — when this
     reaches 2, further compactions are skipped until the agent does
     something that resets the count (e.g. user sends a fresh message)."""
+
+    price_step_compacted: bool = False
+    """The last pre-request check compacted at the model's price step."""
+
+    price_step_off: bool = False
+    """A compaction at the price step left the context past it: this run
+    compacts at the window threshold only (see _ensure_context_room)."""
 
 
 @dataclass
@@ -3374,7 +3383,11 @@ class AsyncAgentRunner:
             max(1, context_window - self.config.max_tokens_per_turn)
             if context_window > 0 else 0
         )
-        will_compact = effective > 0 and used / effective > CONTEXT_COMPACTION_THRESHOLD
+        step = self._price_step()
+        will_compact = effective > 0 and (
+            used / effective > CONTEXT_COMPACTION_THRESHOLD
+            or (step is not None and used > step * PRICE_STEP_COMPACTION_FRACTION)
+        )
         try:
             cached = self._cached_prompt(session) is not None
         except Exception:  # noqa: BLE001
@@ -3385,6 +3398,16 @@ class AsyncAgentRunner:
             will_compact=will_compact,
             prompt_cached=cached,
         )
+
+    def _price_step(self) -> int | None:
+        """The prompt size past which the model bills a call at its
+        long-prompt card, or None when it has none. The runtime compacts at
+        PRICE_STEP_COMPACTION_FRACTION of it (see _ensure_context_room)."""
+        provider = self.fallback_chain.current if self.fallback_chain else self.provider
+        try:
+            return long_prompt_threshold(str(getattr(provider, "model_id", "") or ""))
+        except Exception:  # noqa: BLE001
+            return None
 
     def mark_context_compacted(self, session: Session, context_tokens_after: int) -> None:
         """A compaction between turns (a manual one) or a restore rewrote
@@ -3642,8 +3665,35 @@ class AsyncAgentRunner:
                 used_tokens = tokens_after
                 usage_fraction = used_tokens / effective_window
 
-        if usage_fraction > CONTEXT_COMPACTION_THRESHOLD:
+        # Past a model's long-prompt price step every call bills at the
+        # higher card, so the step is the compaction point when it comes
+        # before the window's. A compaction at the step that leaves the
+        # context still past it (a long turn keeps its latest user message
+        # and all after it) is not repeated this run: each one is a summary
+        # call and a cache rewrite, and the window's threshold still holds.
+        step = None if ctx.price_step_off else self._price_step()
+        step_point = int(step * PRICE_STEP_COMPACTION_FRACTION) if step else None
+        if step_point is not None and ctx.price_step_compacted:
+            ctx.price_step_compacted = False
+            if used_tokens > step_point:
+                ctx.price_step_off = True
+                step_point = None
+                logger.info(
+                    "Compaction at the price step left %d tokens; compacting at "
+                    "the window threshold only for the rest of this run | session=%s",
+                    used_tokens, session.id,
+                )
+        at_price_step = (
+            step_point is not None
+            and used_tokens > step_point
+            and usage_fraction <= CONTEXT_COMPACTION_THRESHOLD
+        )
+
+        if usage_fraction > CONTEXT_COMPACTION_THRESHOLD or at_price_step:
             ctx.state = RunnerState.COMPACTING
+            ctx.price_step_compacted = at_price_step
+            # The step the compaction keeps the prompt under, for the events.
+            price_step = step if at_price_step else None
             # The size after can only be the tokenizer's count (no call has
             # measured the compacted transcript), so the size before is too:
             # the reading that crossed the threshold set against it showed
@@ -3654,11 +3704,15 @@ class AsyncAgentRunner:
                 tokens_before = used_tokens
             await self._emit_system_event(SystemEvent(
                 type="compaction_start",
-                message="Pre-request compaction...",
+                message=(
+                    f"Pre-request compaction before the {price_step:,}-token price step..."
+                    if price_step else "Pre-request compaction..."
+                ),
                 details={
                     "tokens_before": tokens_before,
                     "trigger_tokens": used_tokens,
                     "trigger": "pre_request",
+                    "price_step_tokens": price_step,
                 },
             ))
             compaction_result = await self._attempt_compaction(session, ctx)
@@ -3668,19 +3722,21 @@ class AsyncAgentRunner:
                 except Exception:  # noqa: BLE001
                     tokens_after = compaction_result.tokens_after
                 self._mark_context_compacted(tokens_after)
+                details = self._compaction_event_details(
+                    compaction_result,
+                    trigger="pre_request",
+                    tokens_before=tokens_before,
+                    tokens_after=tokens_after,
+                    trigger_tokens=used_tokens,
+                )
+                details["price_step_tokens"] = price_step
                 await self._emit_system_event(SystemEvent(
                     type="compaction_complete",
                     message=(
                         f"Pre-request compaction complete: "
                         f"{tokens_before} -> {tokens_after} tokens"
                     ),
-                    details=self._compaction_event_details(
-                        compaction_result,
-                        trigger="pre_request",
-                        tokens_before=tokens_before,
-                        tokens_after=tokens_after,
-                        trigger_tokens=used_tokens,
-                    ),
+                    details=details,
                 ))
             else:
                 logger.warning(
