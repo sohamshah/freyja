@@ -9437,6 +9437,7 @@ class _BridgeSession:
             )
             messages = self.session.get_messages()
             messages.append(Message(role="user", content=maintenance_msg))
+            started = time.monotonic()
             result = await provider.complete_structured(
                 messages=messages,
                 schema=schema,
@@ -9446,6 +9447,10 @@ class _BridgeSession:
                 max_tokens=SKILL_MAINTENANCE_MAX_TOKENS,
                 strict=True,
                 thinking=ThinkingConfig(enabled=False),
+            )
+            self._meter_side_call(
+                getattr(provider, "model", None) or self.model_id, result,
+                "skill_maintenance", started,
             )
             decisions = result.data.get("decisions", []) if result.success else []
         except Exception as exc:  # noqa: BLE001
@@ -9887,6 +9892,7 @@ class _BridgeSession:
             provider = build_provider(
                 "claude-haiku-5-5", thinking_level="none",
             )
+            started = time.monotonic()
             response = await provider.complete_async(
                 # role is `Literal["user", ...]`; pass the literal string
                 # rather than chasing an attribute on the type alias.
@@ -9899,6 +9905,7 @@ class _BridgeSession:
                 max_tokens=32,
                 thinking=None,
             )
+            self._meter_side_call("claude-haiku-5-5", response, "auto_title", started)
             raw = (getattr(response, "content", "") or "").strip()
             title = _sanitize_auto_title(raw)
             if not title:
@@ -10972,6 +10979,7 @@ class _BridgeSession:
             judge_model, thinking_level=judge_thinking_level
         )
         messages = [Message(role="user", content=prompt)]
+        started = time.monotonic()
         try:
             structured = await judge_provider.complete_structured(
                 messages,
@@ -11001,6 +11009,7 @@ class _BridgeSession:
                 judge_failed=True,
             )
 
+        self._meter_side_call(judge_model, structured, "goal_judge", started)
         rigor = (
             self.judge_rules.rigor_score if self.judge_rules is not None else 2
         )
@@ -11176,6 +11185,7 @@ class _BridgeSession:
         ]
         synth_provider = build_provider(synth_model, thinking_level="none")
 
+        started = time.monotonic()
         try:
             structured = await synth_provider.complete_structured(
                 synthesis_messages,
@@ -11222,6 +11232,7 @@ class _BridgeSession:
                 judge_failed=True,
             )
 
+        self._meter_side_call(synth_model, structured, "goal_judge", started)
         rigor = (
             self.judge_rules.rigor_score if self.judge_rules is not None else 2
         )
@@ -11304,6 +11315,7 @@ class _BridgeSession:
         synthesis_messages = investigator_messages + [
             Message(role="user", content=synth_prompt),
         ]
+        started = time.monotonic()
         try:
             structured = await synth_provider.complete_structured(
                 synthesis_messages,
@@ -11320,6 +11332,7 @@ class _BridgeSession:
         except Exception as exc:  # noqa: BLE001
             log("warning", f"calibrator synthesis call failed: {exc}")
             return None, None
+        self._meter_side_call(synth_model, structured, "judge_calibrator", started)
 
         if structured.success and isinstance(structured.data, dict):
             payload_text = json.dumps(structured.data)
@@ -12971,6 +12984,42 @@ class _BridgeSession:
             log("info", " · ".join(parts))
         except Exception as exc:  # noqa: BLE001
             log("error", f"on_llm_call error: {exc}")
+
+    def _meter_side_call(
+        self, model: str, response: Any, call_kind: str, started: float,
+    ) -> None:
+        """Report a model call the bridge made beside the runner (a skill
+        review, a goal judge, a title) as one of the session's calls, tagged
+        ``call_kind``, so its cost reaches the session's total, the metrics
+        and a scheduled run's cost. ``response`` is the provider's reply
+        (its ``usage``); ``started`` is time.monotonic() before the call.
+        These calls were never reported: a skill review sends the whole
+        conversation, and one session ran six that reached no total."""
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return
+        try:
+            from engine.providers import get_provider_name
+
+            provider = get_provider_name(model)
+        except Exception:  # noqa: BLE001
+            provider = "unknown"
+        self._on_llm_call({
+            "provider": provider,
+            "model": model,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "streaming": False,
+            "input_tokens": int(getattr(usage, "input_tokens", 0) or 0),
+            "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
+            "cache_read_tokens": int(getattr(usage, "cache_read_tokens", 0) or 0),
+            "cache_write_tokens": int(getattr(usage, "cache_write_tokens", 0) or 0),
+            "reasoning_tokens": int(getattr(usage, "reasoning_tokens", 0) or 0),
+            "stop_reason": "end_turn",
+            "tool_calls": 0,
+            "thinking_blocks": 0,
+            "error": None,
+            "call_kind": call_kind,
+        })
 
     def _on_summarizer_llm_call(self, payload: dict[str, Any]) -> None:
         """A compaction's summary or working-memory call (the compactor's
