@@ -13700,6 +13700,21 @@ class _BridgeSession:
         except Exception:  # noqa: BLE001
             log("debug", "forgetting system_event emit failed")
 
+    def _tasks_of_running_subagents(self) -> tuple[set[str], set[str]]:
+        """The task ids this session's running sub-agents were given
+        (sub_agent task_id) and their labels, which a task they claimed
+        names as its assignee."""
+        registry = getattr(self, "subagent_registry", None)
+        if registry is None:
+            return set(), set()
+        try:
+            running = list(registry.running())
+        except Exception:  # noqa: BLE001
+            return set(), set()
+        ids = {str(getattr(r, "task_id", "") or "") for r in running} - {""}
+        labels = {str(getattr(r, "label", "") or "") for r in running} - {""}
+        return ids, labels
+
     def _build_stale_task_reminders(self) -> list[str]:
         """Producer for the runner's `get_extra_system_reminders`.
         Returns zero or one `<system-reminder>` blocks per call: zero
@@ -13726,6 +13741,7 @@ class _BridgeSession:
         now_ms = int(time.time() * 1000)
         current_tool_index = self._tool_call_index
         stale: list[tuple[str, str, str, int]] = []
+        owned_ids, owner_labels = self._tasks_of_running_subagents()
         # Read the board's in-memory dict directly — read-only, no lock
         # needed (Python attr reads are atomic; worst case we miss a
         # just-mutated value, which only delays a reminder by one turn).
@@ -13735,6 +13751,11 @@ class _BridgeSession:
             # Skip tasks legitimately waiting on a non-terminal blocker
             # — the agent isn't "ignoring" those, they're gated.
             if self.task_board.is_blocked(task):
+                continue
+            # A sub-agent still working on it owns it: it is not the
+            # agent's to close. One such task was named three times while
+            # its sub-agent was still at work.
+            if tid in owned_ids or (task.assignee and task.assignee in owner_labels):
                 continue
             updated_ms = int(task.updated_at * 1000)
             if now_ms - updated_ms < self._STALE_WALL_CLOCK_MS:
