@@ -8799,11 +8799,24 @@ class _BridgeSession:
         except Exception:  # noqa: BLE001
             negative_excerpt = ""
 
+        try:
+            from bridge.knowledge.learning import candidates as _candidates
+            from bridge.knowledge.learning.paths import candidates_dir
+
+            pending_drafts = [
+                (c.name, str(candidates_dir() / f"{c.candidate_id}.yaml"))
+                for c in _candidates.list_pending()
+                if c.source_session_id == self.id
+            ]
+        except Exception:  # noqa: BLE001
+            pending_drafts = []
+
         injected = build_forked_drafter_injection(
             loaded_skill_names=loaded_skill_names,
             all_skill_names=all_skill_names,
             negative_library_excerpt=negative_excerpt,
             operator_guidance=operator_guidance,
+            pending_drafts=pending_drafts,
         )
 
         # Snapshot under no lock: the drafter fires from the post-turn hook, so

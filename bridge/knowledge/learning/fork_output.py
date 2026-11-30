@@ -34,8 +34,16 @@ FENCE_LABEL = "skill-candidate"
 # ``\n`` but AFTER the ``\r`` of a CRLF line ending, so a model that emits
 # Windows line endings would produce no match at all and its decision block
 # would be silently discarded as "no block emitted".
+#
+# The fence may open mid-line. A sub-agent's reply is the text of all its
+# model calls, and a model that says "I'll check the skill." before a tool
+# call and opens the block in the next call reads as
+# "I'll check the skill.````skill-candidate". Requiring the fence at the
+# start of a line dropped 16 saves that way (Oct 5 - Nov 24, 2026), 14 of
+# them from one GPT-6.2 session. The label must still end the line, so prose
+# that merely names the fence does not open a block.
 _FENCE_OPEN = re.compile(
-    r"^[ \t]*(`{3,})[ \t]*" + FENCE_LABEL + r"[ \t]*\r?$", re.MULTILINE
+    r"(?<!`)(`{3,})[ \t]*" + FENCE_LABEL + r"[ \t]*\r?$", re.MULTILINE
 )
 
 VALID_SKILL_TYPES = ("build", "guard", "reference", "workflow")

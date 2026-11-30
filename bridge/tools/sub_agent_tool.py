@@ -1614,6 +1614,13 @@ Parameters:
                     },
                 )
             elif etype == "stream_start":
+                # Each model call starts a new paragraph. Joined bare, a
+                # sentence said before a tool call ran into the next call's
+                # text ("I'll check the skill.````skill-candidate"), which
+                # also hid the skill drafter's decision block.
+                tail = next((t for t in reversed(collected_text) if t), "")
+                if tail and not tail.endswith("\n"):
+                    collected_text.append("\n\n")
                 text_mark["at"] = len(collected_text)
                 await _fire(self._spec.emit_event, {"type": "stream_start", "sessionId": record.id})
             elif etype == "stream_reset":

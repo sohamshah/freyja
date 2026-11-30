@@ -104,7 +104,13 @@ def publish_candidate(
     scan_content = f"{name}\n{description}\n{body}"
     scan = skills_guard.scan_text(scan_content)
 
-    new_candidate_id = uuid.uuid4().hex
+    # One pending draft per skill per session. The drafter re-reads the whole
+    # session on every review, so it proposes the same amendment again and
+    # again: one session queued 11 drafts of release-ops in five days. A
+    # new draft takes the older one's id, which overwrites its file and
+    # replaces its entry in the renderer's queue (keyed by id).
+    prior = "" if scan.is_dangerous() else _pending_draft_from(source_session_id, name)
+    new_candidate_id = prior or uuid.uuid4().hex
     now_ms = int(time.time() * 1000)
     candidate = candidates.Candidate(
         candidate_id=new_candidate_id,
@@ -172,6 +178,7 @@ def publish_candidate(
         "candidate_id": new_candidate_id,
         "skill_type": skill_type,
         "guard_verdict": scan.verdict,
+        **({"replaced": True} if prior else {}),
     })
     _safe_event_append({
         "event": events.EVENT_GUARD_VERDICT,
@@ -224,6 +231,20 @@ def publish_candidate(
         name, new_candidate_id, scan.verdict,
     )
     return new_candidate_id, scan.verdict, None
+
+
+def _pending_draft_from(session_id: str, name: str) -> str:
+    """The id of a draft of ``name`` from ``session_id`` still awaiting the
+    operator, or ""."""
+    if not session_id:
+        return ""
+    try:
+        for c in candidates.list_pending():
+            if c.source_session_id == session_id and c.name == name:
+                return c.candidate_id
+    except Exception:  # noqa: BLE001
+        logger.debug("publish_candidate: pending lookup failed", exc_info=True)
+    return ""
 
 
 def _safe_event_append(payload: dict[str, Any]) -> None:

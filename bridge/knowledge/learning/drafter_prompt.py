@@ -714,8 +714,12 @@ def build_forked_drafter_injection(
     all_skill_names: list[str],
     negative_library_excerpt: str = "",
     operator_guidance: str = "",
+    pending_drafts: list[tuple[str, str]] | None = None,
 ) -> str:
     """The single user message injected at the end of a forked session.
+
+    ``pending_drafts`` is ``(name, path)`` for each draft from this session
+    that still awaits the operator.
 
     Carries everything the old sub-agent got from its system prompt plus
     the data sections the old user message carried — minus
@@ -744,6 +748,16 @@ def build_forked_drafter_injection(
     )
 
     neg_block = (negative_library_excerpt or "").strip() or "(no recent rejections)"
+
+    pending_block = ""
+    if pending_drafts:
+        pending_block = (
+            "\n[DRAFTED EARLIER FROM THIS SESSION — awaiting the operator]\n"
+            + "\n".join(f"  - {name}: {path}" for name, path in pending_drafts)
+            + "\nA save with one of these names replaces that draft. Read it "
+            "first and keep what still holds. If this session has taught "
+            "nothing since, skip.\n"
+        )
 
     guidance = (operator_guidance or "").strip()
     guidance_block = (
@@ -777,6 +791,7 @@ def build_forked_drafter_injection(
         f"{loaded_block}\n\n"
         "[RECENTLY REJECTED — do not re-propose these shapes]\n"
         f"{neg_block}\n"
+        f"{pending_block}"
         f"{guidance_block}"
         + FORK_OUTPUT_CONTRACT
         + "\n[TASK]\nReview the conversation above against the rules in "

@@ -179,6 +179,51 @@ def test_crlf_output_and_indented_fences_still_parse() -> None:
     assert decision.rationale == "indented"
 
 
+def test_a_block_opened_right_after_an_earlier_calls_text_still_parses() -> None:
+    # The fork's reply joins the text of every model call. A GPT drafter said
+    # one sentence, read a skill, then opened the block, and the two ran
+    # together on one line; its "save" was logged as a skip.
+    glued = (
+        "I'll check the existing release skill.````skill-candidate\n"
+        '{"decision": "save", "rationale": "r", "name": "release-ops",'
+        ' "description": "When cutting a release", "body": "# Steps"}\n'
+        "````\n"
+    )
+    decision = parse_fork_decision(glued)
+    assert decision is not None and decision.is_save
+    assert decision.name == "release-ops"
+    # Naming the fence in prose does not open a block.
+    assert parse_fork_decision("I will end with a ````skill-candidate block.") is None
+
+
+def test_a_redraft_from_the_same_session_replaces_its_pending_draft() -> None:
+    # The fork re-reads the whole session on every review, so it re-proposes
+    # the same amendment. One session would have queued 11 copies.
+    from bridge.knowledge.learning import candidates
+    from bridge.knowledge.learning.drafter_prompt import build_forked_drafter_injection
+    from bridge.knowledge.learning.publish import publish_candidate
+
+    def publish(session: str, body: str) -> str:
+        cid, verdict, err = publish_candidate(
+            name="release-ops", description="When cutting a release",
+            body=body, source_session_id=session,
+        )
+        assert err is None and verdict == "safe"
+        return cid
+
+    first = publish("s1", "# Steps v1")
+    assert publish("s1", "# Steps v2") == first
+    assert publish("s2", "# Steps v3") != first
+    pending = {c.candidate_id: c.body for c in candidates.list_pending()}
+    assert len(pending) == 2 and pending[first] == "# Steps v2"
+
+    injected = build_forked_drafter_injection(
+        loaded_skill_names=[], all_skill_names=[],
+        pending_drafts=[("release-ops", f"/x/{first}.yaml")],
+    )
+    assert f"release-ops: /x/{first}.yaml" in injected
+
+
 # ─── the injected message ─────────────────────────────────────────────
 
 
