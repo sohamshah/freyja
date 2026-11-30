@@ -77,3 +77,31 @@ async def test_a_direct_call_names_its_own_tool(events):
     (event,) = _input_ends(events, "c2")
     assert event["toolName"] == "echo_tool"
     assert event["arguments"] == {"reason": "x"}
+
+
+@pytest.mark.asyncio
+async def test_a_call_through_call_tool_carries_one_pressure_tag(events):
+    # The inner run and the call_tool run both appended the [ctx: ...] tag
+    # to the one result they share.
+    from types import SimpleNamespace
+
+    from engine.types import AgentConfig
+    from engine.usage import UsageAccumulator
+
+    runner = SimpleNamespace(
+        provider=SimpleNamespace(model_id="claude-opus-5-5", context_window=100_000),
+        config=AgentConfig(max_tokens_per_turn=0),
+        usage=UsageAccumulator(last_input=30_000),
+        consume_channel3_advisory=lambda: "",
+    )
+    registry = ToolRegistry()
+    registry.register(_EchoTool())
+    registry.register(CallToolTool(registry))
+    traced = freyja_bridge._new_tracing_registry(registry, "s1", get_runner=lambda: runner)
+
+    result = await traced.execute(
+        ToolCall(id="c3", name=CALL_TOOL_NAME, arguments={"tool_name": "echo_tool", "arguments": {"reason": "x"}})
+    )
+
+    assert result.content.startswith("echo: x")
+    assert result.content.count("[ctx: 30%") == 1

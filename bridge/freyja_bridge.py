@@ -4616,6 +4616,10 @@ def _new_tracing_registry(
     waiting for the entire agent turn to finish.
     """
     original_execute = base_registry.execute
+    # Ids of the calls running in this wrapper. call_tool runs the tool it
+    # names through this wrapper again, under its own id, and returns that
+    # run's result as its own: the inner run is the one nested in an open id.
+    open_ids: set[str] = set()
 
     async def traced_execute(call, **kwargs):
         start = time.monotonic()
@@ -4692,6 +4696,9 @@ def _new_tracing_registry(
         # leaving it would let the child's bash yield to the PARENT's
         # operator and memo the parent's inbox.
         ctx_token = CURRENT_TOOL_CONTEXT.set(tool_context)
+        nested = bool(tool_id) and tool_id in open_ids
+        if tool_id and not nested:
+            open_ids.add(tool_id)
         try:
             result = await original_execute(call, **kwargs)
         except asyncio.CancelledError:
@@ -4733,6 +4740,8 @@ def _new_tracing_registry(
             raise
         finally:
             CURRENT_TOOL_CONTEXT.reset(ctx_token)
+            if not nested:
+                open_ids.discard(tool_id)
 
         # Channel 1 of the cooperative compaction protocol: append a
         # token-usage tag to every tool result so the agent has continuous
@@ -4745,7 +4754,10 @@ def _new_tracing_registry(
         # advisory in front of the actual tool output where the model is
         # most likely to read it before issuing more tool calls. One-shot:
         # consume_channel3_advisory() clears the slot.
-        if get_runner is not None:
+        #
+        # Once per result: a run nested in call_tool leaves them to the
+        # call_tool run, which returns the same result. Both added them.
+        if get_runner is not None and not nested:
             try:
                 runner_ref = get_runner()
                 if runner_ref is not None and result is not None:
