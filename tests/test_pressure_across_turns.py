@@ -175,6 +175,54 @@ async def test_the_outlook_after_a_cut_reads_what_the_next_turn_will():
     assert outlook.used_tokens == session.estimate_tokens()
 
 
+async def test_a_compaction_in_a_tool_call_sets_the_measure_to_the_size_it_left():
+    # The agent's summarize_context compacts mid-turn. The next pre-request
+    # check read the last call's 76%, before the compaction, and compacted the
+    # transcript a second time (or halved its results at a lower reading).
+    compactor = _Compactor()
+    session = Session.create(system_prompt="t")
+
+    class _SummarizeTool:
+        @property
+        def definition(self) -> ToolDefinition:
+            return ToolDefinition(name="summarize_context", description="compact", summary="compact")
+
+        async def execute(self, call_id: str, arguments: dict) -> ToolResult:
+            transcript = session.transcript
+            transcript.append_compaction("We read the files.", first_kept_id=transcript.entries[-1].id,
+                                         tokens_before=38_000)
+            return ToolResult(call_id=call_id, content="compacted", is_error=False)
+
+    call = ProviderResponse(content="", stop_reason="tool_use", usage=APIUsage(input_tokens=38_000),
+                            tool_calls=[ToolCallResponse(id="c1", name="summarize_context", arguments={})])
+    runner, _ = _runner([call, _end(2_000)], compaction_strategy=compactor)
+    runner.tool_registry.register(_SummarizeTool())
+
+    await runner.run(session, "a task")
+
+    assert compactor.calls == 0
+
+
+def test_the_estimate_counts_tool_call_arguments_and_thinking():
+    # A shell command or a file written through a tool call is in every later
+    # request; the estimate read only the message text.
+    from engine.session import TranscriptManager
+    from engine.tokenizer import count_tokens
+    from engine.types import Message, ThinkingBlock, ToolCall
+
+    command = "cat <<'EOF' > notes.txt\n" + "one line of the notes\n" * 200 + "EOF"
+    thinking = "The notes go in one file, written in one call. " * 20
+    plain, full = TranscriptManager(), TranscriptManager()
+    plain.append_message(Message(role="assistant", content="Writing the notes."))
+    full.append_message(Message(
+        role="assistant", content="Writing the notes.",
+        tool_calls=[ToolCall(id="c1", name="bash", arguments={"command": command})],
+        thinking_blocks=[ThinkingBlock(thinking=thinking)],
+    ))
+
+    assert full.estimate_tokens() - plain.estimate_tokens() >= count_tokens(command) + count_tokens(thinking)
+
+
 async def test_the_turn_after_a_manual_compaction_starts_from_the_size_it_left(monkeypatch, tmp_path):
     # A manual compaction runs between turns and sets the measure to the
     # size it left. The next turn saw a rewritten transcript and zeroed it,

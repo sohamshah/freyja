@@ -198,6 +198,19 @@ class _SentPrompt:
     message_signature: int
     sent_at: float
     """time.monotonic() when the request went out."""
+    compaction_id: str | None = None
+    """The transcript's newest compaction entry when the request went out."""
+
+
+def _latest_compaction_id(session: Session) -> str | None:
+    """The id of the session transcript's newest compaction entry, or None."""
+    try:
+        for entry in reversed(session.transcript.entries):
+            if entry.is_compaction:
+                return entry.id
+    except Exception:  # noqa: BLE001
+        return None
+    return None
 
 
 def _describe_refusal(response: ProviderResponse) -> tuple[str, dict[str, Any]]:
@@ -1311,6 +1324,9 @@ class AsyncAgentRunner:
         # The transcript a compaction between turns or a restore left, as
         # (session, message count, signature): see mark_context_compacted.
         self._compacted_prompt: tuple[Session, int, int] | None = None
+        # (last sent prompt, newest compaction id) when the measure was last
+        # set from a compaction: see _remeasure_after_compaction.
+        self._remeasured: tuple[_SentPrompt | None, str | None] | None = None
 
     def _compute_truncation_budget(self, session: Session) -> int:
         """Compute a context-aware token budget for truncating a tool result."""
@@ -2179,6 +2195,7 @@ class AsyncAgentRunner:
             message_count=len(request_messages),
             message_signature=message_signature(request_messages),
             sent_at=time.monotonic() if sent_at is None else sent_at,
+            compaction_id=_latest_compaction_id(session),
         )
 
     def _continues_sent_prompt(self, session: Session) -> bool:
@@ -3376,6 +3393,36 @@ class AsyncAgentRunner:
         self._mark_context_compacted(context_tokens_after)
         messages = session.get_messages()
         self._compacted_prompt = (session, len(messages), message_signature(messages))
+        self._remeasured = (self._sent_prompt, _latest_compaction_id(session))
+
+    def _remeasure_after_compaction(self, session: Session) -> None:
+        """Measure the context by the compacted transcript when a compaction
+        the runner did not run replaced what the last call measured.
+
+        The agent's summarize_context compacts in a tool call, mid-turn, and
+        left the last call's measure in place. In one session it cut the
+        context from about 415k measured tokens to about 111k, and the next
+        pre-request check still read 415k (44% of the window): it halved six
+        old tool results on a context at 12%, a second cache rewrite. The
+        runner's own compactions set the measure to the size they left; this
+        does the same for the others. Only a new compaction entry counts: an
+        in-place rewrite (halved results, pruned images) keeps most of what
+        the call measured, and the tokenizer would miss its images.
+        """
+        sent = self._sent_prompt
+        if sent is None or sent.session is not session:
+            return
+        latest = _latest_compaction_id(session)
+        if latest == sent.compaction_id:
+            return
+        done = self._remeasured
+        if done is not None and done[0] is sent and done[1] == latest:
+            return
+        try:
+            tokens = int(session.estimate_tokens())
+        except Exception:  # noqa: BLE001
+            return
+        self.mark_context_compacted(session, tokens)
 
     def _mark_context_compacted(self, context_tokens_after: int) -> None:
         """Drop stale last-call context counters after compaction."""
@@ -3540,6 +3587,7 @@ class AsyncAgentRunner:
         """Pre-request safety check: compact BEFORE sending a request
         that would overflow the provider's context window."""
         await self._ensure_media_room(session)
+        self._remeasure_after_compaction(session)
 
         context_window = self.provider.context_window
         # Effective window subtracts the reserved output budget — the

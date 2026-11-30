@@ -9,6 +9,7 @@ Provides:
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -69,6 +70,36 @@ MIN_APPSHOT_PRUNE_CHARS = 1500
 _HALVED_MARKER_RE = re.compile(r"\[Content truncated - [\d,]+ total chars, middle removed\.")
 # About what that marker adds, with the file's path.
 _HALVED_MARKER_ROOM = 300
+
+
+def estimate_message_tokens(message: Message) -> int:
+    """The tokenizer's count of what ``message`` puts into a request: its text,
+    the name and arguments of each tool it calls, and its thinking. Images and
+    other media are not counted.
+
+    Counting the text alone read about 60% of the size the API measured on a
+    long Claude session and about 70% on a GPT session: tool calls (shell
+    commands, file writes) made a third of the second one. A measure taken from
+    this count after a compaction read the context far smaller than it was.
+    """
+    tokens = MESSAGE_TOKEN_OVERHEAD
+    content = message.content
+    if isinstance(content, str):
+        tokens += count_tokens(content)
+    elif isinstance(content, list):
+        for block in content:
+            if hasattr(block, "text"):
+                tokens += count_tokens(block.text)
+    for call in message.tool_calls or ():
+        try:
+            arguments = json.dumps(call.arguments, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            arguments = str(call.arguments)
+        tokens += count_tokens(call.name) + count_tokens(arguments)
+    for block in message.thinking_blocks or ():
+        # A redacted block is encrypted; its size says nothing about its tokens.
+        tokens += count_tokens(getattr(block, "thinking", "") or "")
+    return tokens
 
 
 @dataclass
@@ -418,18 +449,9 @@ class TranscriptManager:
     def estimate_tokens(self) -> int:
         """Estimate token count for current transcript using tiktoken."""
         total_tokens = 0
-        message_overhead = MESSAGE_TOKEN_OVERHEAD
-
         for entry in self._entries:
             if entry.message is not None:
-                total_tokens += message_overhead
-                content = entry.message.content
-                if isinstance(content, str):
-                    total_tokens += count_tokens(content)
-                elif isinstance(content, list):
-                    for block in content:
-                        if hasattr(block, "text"):
-                            total_tokens += count_tokens(block.text)
+                total_tokens += estimate_message_tokens(entry.message)
             elif entry.compaction_summary:
                 total_tokens += count_tokens(entry.compaction_summary)
 
