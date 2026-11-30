@@ -537,6 +537,27 @@ def _yaml_scalar(value: str) -> str:
 
 
 _FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][\w.\-]*)\s*:")
+_PROVENANCE_KEYS = frozenset({"source", "confidence", "created_by", "created_from", "created_at"})
+_STAMP_KEYS = frozenset({"updated_at", "modified_at", "updated", "modified", "last_updated",
+                         "last_modified"})
+
+
+def _restamp(key: str, line: str) -> str:
+    """``line`` (``key: <time>``) moved to now, in the format it was in:
+    epoch ms or seconds, a date, or else an ISO time."""
+    value = line.split(":", 1)[1].strip()
+    quote = value[0] if len(value) > 1 and value[0] in "'\"" and value[-1] == value[0] else ""
+    raw = value[1:-1] if quote else value
+    now = time.time()
+    if re.fullmatch(r"\d{13}", raw):
+        new = str(int(now * 1000))
+    elif re.fullmatch(r"\d{10}", raw):
+        new = str(int(now))
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        new = time.strftime("%Y-%m-%d", time.localtime(now))
+    else:
+        new = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    return f"{key}: {quote}{new}{quote}"
 
 
 def _frontmatter_blocks(text: str) -> list[tuple[str | None, list[str]]]:
@@ -595,7 +616,8 @@ def render_skill_md(c: candidates.Candidate, existing: str = "") -> str:
     ``existing`` is the SKILL.md the draft replaces, if any: the
     frontmatter keys the draft does not set are carried over from it
     (``_merge_frontmatter``), so promoting an amendment keeps keys this
-    module doesn't know about.
+    module doesn't know about. An amendment also keeps the skill's
+    provenance and confidence (below), which describe a new skill only.
 
     Frontmatter keys mirror what ``skill_store._parse_skill_md`` reads:
     ``name``, ``description``, ``type``, ``triggers``, ``tags``,
@@ -648,6 +670,17 @@ def render_skill_md(c: candidates.Candidate, existing: str = "") -> str:
     drafted.append(("created_by", "created_by: agent"))
     drafted.append(("created_from", "created_from: freyja-drafter"))
     drafted.append(("created_at", f"created_at: {int(time.time() * 1000)}"))
+
+    if (existing or "").strip():
+        # An amendment changes what the skill says, not where it came from
+        # or how far the operator trusts it: those keys stay as they are,
+        # and a modified stamp the skill keeps is moved to now.
+        drafted = [(k, v) for k, v in drafted if k not in _PROVENANCE_KEYS]
+        drafted += [
+            (key, _restamp(key, block[0]))
+            for key, block in _frontmatter_blocks(existing)
+            if key in _STAMP_KEYS
+        ]
 
     lines = ["---", *_merge_frontmatter(drafted, existing), "---"]
 

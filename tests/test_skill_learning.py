@@ -494,8 +494,7 @@ def test_promote_keeps_frontmatter_keys_the_draft_does_not_set(tmp_freyja_home):
     md = res.skill_path.read_text()
     head = md.split("\n---\n")[0].splitlines()[1:]
     assert [line.split(":")[0] for line in head if not line.startswith(" ")] == [
-        "name", "license", "description", "allowed-tools", "tags",
-        "type", "triggers", "source", "confidence", "created_by", "created_from", "created_at",
+        "name", "license", "description", "allowed-tools", "tags", "type", "triggers",
     ]
     # The draft left the description empty, so the folded one stays.
     assert "license: MIT" in head and "  over two lines." in head and "  - Bash" in head
@@ -506,6 +505,33 @@ def test_promote_keeps_frontmatter_keys_the_draft_does_not_set(tmp_freyja_home):
         return [line for line in text.splitlines() if not line.startswith("created_at:")]
 
     assert stamped(preview) == stamped(md)
+
+
+def test_promoting_an_amendment_keeps_the_skills_provenance(tmp_freyja_home):
+    """The operator's validation and the skill's origin survive an amendment;
+    only its modified stamp moves."""
+    from bridge.knowledge.learning import confirmation
+    from bridge.knowledge.learning.paths import skills_root
+
+    skill = skills_root() / "trusted-skill"
+    skill.mkdir(parents=True)
+    kept = [
+        "confidence: validated", "source: hand-written", "created_by: operator",
+        "created_at: 1700000000000",
+    ]
+    (skill / "SKILL.md").write_text(
+        "---\nname: trusted-skill\n" + "\n".join(kept) + "\nupdated_at: 1700000000000\n---\nold\n"
+    )
+    c = _candidate_with(name="trusted-skill", body="new step")
+    res = confirmation.promote(c.candidate_id, overwrite=True)
+    assert res.ok, res.reason
+    head = res.skill_path.read_text().split("\n---\n")[0].splitlines()
+    assert all(line in head for line in kept)
+    assert "confidence: experimental" not in head and not any(
+        line.startswith(("created_from", "source: freyja-drafter")) for line in head
+    )
+    [stamp] = [line for line in head if line.startswith("updated_at:")]
+    assert int(stamp.split(":")[1]) > 1700000000000
 
 
 def test_promote_refuses_names_that_escape_or_misformat(tmp_freyja_home):
