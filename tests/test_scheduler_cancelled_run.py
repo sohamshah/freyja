@@ -179,6 +179,9 @@ async def _a_run_queued_behind_the_operators_turn(monkeypatch, tmp_path, *, time
         return []
 
     monkeypatch.setattr(runtime, "deliver_all", deliver_all)
+    # The run's session holds a conversation: its timeout stands as given.
+    monkeypatch.setattr(runtime, "CONVERSATION_RUN_MIN_TIMEOUT_S", 0)
+    monkeypatch.setattr(runtime, "CONVERSATION_RUN_S_PER_1K_TOKENS", 0)
     fb._schedule_or_queue_turn(sess, "the operator's question")
     job = _report_job()
     job.timeout_seconds = timeout
@@ -259,6 +262,8 @@ async def test_a_run_that_times_out_after_its_turn_leaves_the_operators_next_tur
 
     sess.run_turn = run_turn
     monkeypatch.setattr(runtime, "deliver_all", lambda *a: asyncio.sleep(0, []))
+    monkeypatch.setattr(runtime, "CONVERSATION_RUN_MIN_TIMEOUT_S", 0)
+    monkeypatch.setattr(runtime, "CONVERSATION_RUN_S_PER_1K_TOKENS", 0)
     job = _report_job()
     job.timeout_seconds = 0.5
     save_job(job)
