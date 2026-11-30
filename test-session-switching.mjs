@@ -151,6 +151,22 @@ await check('a pasted screenshot stays with its caption across switches', async 
   assert.deepEqual(H().pendingAttachments, [shot])
 })
 
+await check('a switch tells the bridge what the session has spent', async () => {
+  // A bridge restarted since restores the transcript and started its total
+  // at $0: one session showed $23 of the $549 it had spent.
+  seed({ active: 'a', archived: ['b'] })
+  const sent = []
+  window.harness.sendCommand = async (cmd) => {
+    if (cmd.type === 'switch_session') sent.push(cmd)
+    return { ok: true }
+  }
+  useHarness.setState({
+    sessionArchive: { b: { ...slice('b'), usage: { ...slice('b').usage, totalCost: 549.13 } } },
+  })
+  await H().switchSession('b')
+  assert.equal(sent[0].totalCost, 549.13)
+})
+
 await check('a Codex session saved as native goes back to Codex and its newest thread', async () => {
   // How a Codex session was saved (2026-11-24): runtime "native" and the id of
   // a thread Codex had replaced, with the truth only in its own events.

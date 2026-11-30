@@ -689,6 +689,13 @@ Parameters:
         task_id_sidecar = str(sidecar_data.get("taskId") or "").strip()
         if task_id_sidecar:
             record.task_id = task_id_sidecar  # type: ignore[attr-defined]
+        # Its spend goes on from its earlier runs: the usage this run
+        # reports is the session's total, which the app shows as it is.
+        # From $0, each re-wake showed only its own run's cost.
+        try:
+            record.cost_usd = float(sidecar_data.get("costUsd") or 0.0)
+        except (TypeError, ValueError):
+            record.cost_usd = 0.0
         # Resume markers — _run_child checks these to switch into the
         # restored-transcript path instead of the fresh-spawn path.
         record.restored_transcript = transcript  # type: ignore[attr-defined]
@@ -2440,6 +2447,8 @@ Parameters:
                     # to review for the next judge pass.
                     "kanbanTaskId": getattr(record, "kanban_task_id", "") or "",
                     "taskId": getattr(record, "task_id", "") or "",
+                    # Its spend so far, which a re-wake goes on from.
+                    "costUsd": float(record.cost_usd or 0.0),
                     "transcript": data,
                     "savedAt": int(time.time() * 1000),
                 })

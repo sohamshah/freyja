@@ -658,6 +658,9 @@ export type BridgeCommand =
       /** A sub-agent pane's parent. A gateway sub-agent's first run has
        *  saved nothing the bridge could read it from. */
       parentSessionId?: string
+      /** What the session has spent (its slice's totalCost), for a bridge
+       *  that restores a transcript saved before it kept its own total. */
+      totalCost?: number
     }
   | {
       type: 'followup_control'
@@ -775,6 +778,8 @@ export type BridgeCommand =
       autoDispatchEnabled?: boolean
       /** A sub-agent pane's parent (see send_message). */
       parentSessionId?: string
+      /** What the session has spent (see send_message). */
+      totalCost?: number
     }
   | { type: 'usage'; sessionId?: string }
   | { type: 'list_files'; sessionId?: string; query: string; limit?: number }

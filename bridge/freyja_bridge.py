@@ -6237,6 +6237,7 @@ class _BridgeSession:
         metadata = data.get("metadata", {})
         if not isinstance(metadata, dict):
             metadata = {}
+        self.seed_usage_totals(metadata.get("usage_totals"))
         project_session_id = metadata.get("project_session_id") or metadata.get(
             "parent_session_id"
         )
@@ -7502,6 +7503,8 @@ class _BridgeSession:
             data.setdefault("metadata", {})["coordination_strategy"] = self.coordination_strategy
             # And kanban autopilot, which a load turns back on with the board.
             data.setdefault("metadata", {})["auto_dispatch_enabled"] = self.auto_dispatch_enabled
+            # And the spend, which a restore starts from (seed_usage_totals).
+            data.setdefault("metadata", {})["usage_totals"] = self._usage_totals()
             save_transcript(self.id, data)
         except Exception as exc:
             log("warn", f"failed to save transcript for {self.id}: {exc}")
@@ -7693,6 +7696,29 @@ class _BridgeSession:
             return (in_tok, out_tok, cr_tok, cw_tok, float(self.cumulative_cost))
         except Exception:  # noqa: BLE001
             return (0, 0, 0, 0, 0.0)
+
+    def _usage_totals(self) -> dict[str, float]:
+        """The session's spend so far, saved with its transcript
+        (metadata.usage_totals) so a later runtime starts from it."""
+        return {"cost_usd": float(self.cumulative_cost)}
+
+    def seed_usage_totals(self, totals: Any) -> None:
+        """Start from the spend an earlier runtime of this session recorded:
+        the transcript's usage_totals, or the app's total for a transcript
+        saved before they were kept. Each runtime started at $0, so a
+        restore showed only what was spent since: one session went from
+        $549 to $23 when its bridge restarted, and later showed $404 of
+        the $954 its calls cost. The larger total wins, so a seed that
+        arrives twice, or after calls this runtime made, counts nothing
+        twice."""
+        if not isinstance(totals, dict):
+            return
+        try:
+            cost = float(totals.get("cost_usd") or 0.0)
+        except (TypeError, ValueError):
+            return
+        if cost > self.cumulative_cost:
+            self.cumulative_cost = cost
 
     def _mark_usage_compacted(self, context_tokens_after: int) -> None:
         """Measure the context by its size after a compaction or a restore
@@ -17173,6 +17199,8 @@ async def _handle_command(state: _BridgeState, cmd: dict[str, Any]) -> None:
             runtime=cmd.get("runtime"),
             harness_session_id=cmd.get("harnessSessionId"),
         )
+        # The app's total, for a transcript saved before it kept its own.
+        sess.seed_usage_totals({"cost_usd": cmd.get("totalCost")})
         # Restore the kanban autopilot flag from the renderer's
         # persisted slice. Without this, a bridge restart leaves
         # ``auto_dispatch_enabled=False`` for every session even if the
@@ -17285,6 +17313,8 @@ async def _handle_command(state: _BridgeState, cmd: dict[str, Any]) -> None:
             reasoning_level=cmd.get("reasoningLevel"),
             coordination_strategy=cmd.get("coordinationStrategy"),
         )
+        # As switch_session: a restart's first message restores it too.
+        sess.seed_usage_totals({"cost_usd": cmd.get("totalCost")})
         context_summary = cmd.get("contextSummary")
         if isinstance(context_summary, str) and context_summary:
             await _inject_legacy_context_summary(sess, context_summary)

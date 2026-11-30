@@ -5093,6 +5093,9 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
       cmd.force = force
       cmd.afterTurn = afterTurn
     }
+    // What it has spent, as with switch_session: a bridge restarted since
+    // restores the session on this message.
+    if (state.usage?.totalCost) cmd.totalCost = state.usage.totalCost
     const activeSnapshot = state.sessions.find((s) => s.id === sessionId)
     // A sub-agent's pane names its parent: a gateway sub-agent's first run
     // has saved nothing the bridge could read it from.
@@ -5704,6 +5707,11 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
         harnessSessionId: harnessSessionIdForBridge,
         ...(autoDispatchForBridge !== undefined
           ? { autoDispatchEnabled: autoDispatchForBridge }
+          : {}),
+        // What it has spent, for a bridge that restores a transcript saved
+        // before it kept its own total (seed_usage_totals).
+        ...(archivedSlice?.usage?.totalCost
+          ? { totalCost: archivedSlice.usage.totalCost }
           : {}),
         ...(sessionSnapshot?.parentSessionId
           ? { parentSessionId: sessionSnapshot.parentSessionId }

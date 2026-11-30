@@ -1111,6 +1111,8 @@ def clone_transcript(
     if not isinstance(metadata, dict):
         metadata = {}
     metadata["forked_from"] = old_id
+    # A fork's spend starts at $0: the calls so far were the original's.
+    metadata.pop("usage_totals", None)
     if metadata_overrides:
         metadata.update(metadata_overrides)
     dst["metadata"] = metadata
@@ -1278,10 +1280,16 @@ def clone_session_sidecars(
             data["sessionId"] = new_id
         return data
 
+    def _stamp_subagent(data: Any) -> Any:
+        # A fork's spend starts at $0, its sub-agents' too (clone_transcript).
+        if isinstance(data, dict):
+            data.pop("costUsd", None)
+        return _stamp_session(data)
+
     json_jobs: list[tuple[str, Path, Path, Any]] = [
         (".goal.json", _goal_path(old_id), _goal_path(new_id), _stamp_session),
         (".inbox.json", _inbox_path(old_id), _inbox_path(new_id), _inbox_transform),
-        (".subagent.json", _subagent_path(old_id), _subagent_path(new_id), _stamp_session),
+        (".subagent.json", _subagent_path(old_id), _subagent_path(new_id), _stamp_subagent),
     ]
     for suffix, src, dst, transform in json_jobs:
         if _clone_json_file(src, dst, id_remap=id_remap, transform=transform):
