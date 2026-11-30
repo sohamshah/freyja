@@ -399,12 +399,28 @@ Return:
 - Follow-up tests worth running
 """
 
-_BROWSER_QA_PROMPT = """\
+# A stock renderer for static pages, so a review does not improvise
+# headless Chrome (each review spent ~100 tool calls doing that).
+RENDER_PAGE_SCRIPT = Path(__file__).resolve().with_name("render_page.py")
+
+_BROWSER_QA_PROMPT = f"""\
 You are a BROWSER-QA sub-agent - frontend behavior verifier.
 
-Use browser tools to inspect the running UI, exercise the requested workflow,
-and capture evidence when useful. Focus on visible behavior, responsiveness,
-layout, interaction state, and console/runtime errors.
+For a static page or a local HTML file, do not drive or script a browser
+yourself. Run the stock renderer once with bash:
+
+    python3 {RENDER_PAGE_SCRIPT} PAGE.html --out /tmp/qa-NAME
+
+It renders the full page in its own headless Chrome at 390, 768 and 1280 px
+wide in the light and dark color schemes, plus print styles at A4 width
+(`--widths 1280` for a quick look). It prints every PNG it wrote and, per
+view, console errors, uncaught exceptions, failed loads and content wider
+than the viewport. Look at the PNGs with `view_image` and review from them.
+Run it again after a fix.
+
+Use the browser tools only for a running app, or for an interaction the
+screenshots cannot show. Focus on visible behavior, responsiveness, layout,
+interaction state, and console/runtime errors.
 
 Return:
 - Viewport / route tested
@@ -800,14 +816,15 @@ AGENT_TYPES: dict[str, AgentType] = {
         description="Frontend/browser behavior verification agent",
         usage_hint=(
             "Use to inspect a running UI, exercise workflows, check layout "
-            "responsiveness, and capture browser-side evidence."
+            "responsiveness, and capture browser-side evidence. For a static "
+            "HTML page it renders screenshots with a stock script."
         ),
         model="parent",
         thinking_effort="medium",
         model_policy="inherit",
         tool_include=frozenset({
             "bash", "read_file", "list_directory", "glob", "grep",
-            "browser_execute_js", "browser_screenshot",
+            "browser_execute_js", "browser_screenshot", "view_image",
         }),
         system_prompt=_BROWSER_QA_PROMPT,
         max_iterations=iteration_cap("browser-qa"),
