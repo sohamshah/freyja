@@ -580,6 +580,10 @@ async def _run_fire(
 
     # ── Job-level bookkeeping ─────────────────────────────────────────
     # On the record as it is now: an edit made while the job ran stays.
+    from bridge.scheduler.service import runs_again_after_success
+
+    resumed: list[JobRecord] = []
+
     def _record_fire(fresh: JobRecord) -> None:
         if loop_decision is not None:
             _apply_run_loop_decision(service, fresh, loop_decision)
@@ -590,8 +594,22 @@ async def _run_fire(
             fresh.status = "disabled_budget_exhausted"
             fresh.next_fire_at = None
         count_fire(fresh, run)
+        if run.status == "succeeded" and runs_again_after_success(fresh):
+            # Stopped for failing, it was run by hand and worked.
+            fresh.enabled = True
+            fresh.status = "active"
+            fresh.resumed_at = time.time()
+            service._resume_next_fire(fresh)
+            resumed.append(fresh)
 
     await update_job_record(job.id, _record_fire)
+    for fresh in resumed:
+        append_event({"type": "scheduler_job_resumed", "job_id": job.id, "reason": "run_succeeded"})
+        service.emit_event(
+            subtype="scheduler_job_resumed",
+            message=f"Scheduled job '{fresh.name}' runs again: a run of it succeeded",
+            details={"jobId": job.id, "nextFireAt": fresh.next_fire_at},
+        )
 
     append_event({
         "type": f"scheduler_run_{run.status}",

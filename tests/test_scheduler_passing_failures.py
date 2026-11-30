@@ -207,12 +207,18 @@ def _stopped(job: JobRecord) -> None:
     save_job(job)
 
 
-async def test_a_job_stopped_only_by_passing_failures_runs_again_after_a_boot():
+@pytest.mark.parametrize("since", ["nothing", "a run that worked", "a run it could not follow"])
+async def test_a_job_stopped_only_by_passing_failures_runs_again_after_a_boot(since):
     job = _briefer()
     _run(job, 0, status="succeeded", error=None)
     for n in (1, 2, 3):
-        _run(job, n)
+        _run(job, n, error=CONNECTION_ERROR if since == "nothing" else REAL_ERROR)
     _stopped(job)
+    if since != "nothing":
+        _run(job, 4, status="succeeded", error=None)
+    if since == "a run it could not follow":
+        _run(job, 5, error="the run's turn never started: its prompt did not run in its "
+                           "session. Nothing was produced.")
 
     owner = SchedulerService(SimpleNamespace())
     await owner.start()

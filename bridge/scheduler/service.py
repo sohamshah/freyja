@@ -230,7 +230,11 @@ _UNFINISHED_RUN_STATUSES = frozenset({"claimed", "running", "queued", "deliverin
 _PASSING_ERROR = re.compile(
     r"error code:? 5\d\d\b|bad gateway|gateway time-?out|cannot connect to host"
     r"|nodename nor servname|name or service not known|name resolution"
-    r"|network is unreachable|no route to host",
+    r"|network is unreachable|no route to host"
+    # Its prompt never ran (runtime's zero-work guard): nothing the job's
+    # own prompt did. Counted as the job's, one run the app's bridge could
+    # not follow kept the Morning briefing stopped for good.
+    r"|the run's turn never started",
     re.IGNORECASE,
 )
 
@@ -500,7 +504,7 @@ class SchedulerService:
         boot_count = 0
         now = time.time()
         aimed_at_sub_agents: list[tuple[JobRecord, str]] = []
-        resumed: list[JobRecord] = []
+        resumed: list[tuple[JobRecord, str]] = []
         for job in load_all_jobs():
             with FileLock(job_lock_path(job.id)) as got:
                 if not got:
@@ -509,20 +513,22 @@ class SchedulerService:
                     # via the normal scan path.
                     continue
                 fresh = load_job(job.id) or job
-                if _stopped_only_by_passing_failures(fresh):
-                    resumed.append(fresh)
-                    # Stopped before such runs stopped counting: the
-                    # Morning briefing and the Routing radar after three
-                    # runs in DarkWake. A job the user paused stays paused.
+                runs_again = _why_stopped_job_runs_again(fresh)
+                if runs_again is not None:
+                    resumed.append((fresh, runs_again))
+                    # Stopped before such runs stopped counting (the Morning
+                    # briefing and the Routing radar after three runs in
+                    # DarkWake), or run by hand since, and it worked. A job
+                    # the user paused stays paused.
                     fresh.enabled = True
                     fresh.status = "active"
                     logger.info(
-                        "job %s (%s) runs again: only passing failures stopped it",
-                        fresh.id, fresh.name,
+                        "job %s (%s) runs again: %s", fresh.id, fresh.name, runs_again,
                     )
                     append_event({
                         "type": "scheduler_job_resumed_after_passing_failures",
                         "job_id": fresh.id,
+                        "reason": runs_again,
                     })
                 why = _execution_refused(fresh) if fresh.enabled else None
                 if why is not None:
@@ -546,10 +552,10 @@ class SchedulerService:
             "job_count": boot_count,
         })
         # Saved: the dashboard and the sidebar read a job back on its event.
-        for job in resumed:
+        for job, runs_again in resumed:
             self.emit_event(
                 subtype="scheduler_job_resumed_after_passing_failures",
-                message=f"Scheduled job '{job.name}' runs again: only passing failures stopped it",
+                message=f"Scheduled job '{job.name}' runs again: {runs_again}",
                 details={"jobId": job.id, "nextFireAt": job.next_fire_at},
             )
         for job, why in aimed_at_sub_agents:
@@ -2406,13 +2412,38 @@ def _first_fire_tomorrow(job: JobRecord) -> float | None:
     return compute_next_fire(job.schedule, now=tomorrow - 1, last_fire=job.next_fire_at)
 
 
-def _stopped_only_by_passing_failures(job: JobRecord) -> bool:
-    """True when ``job`` was stopped for failing, but its runs do not
-    stop it now that passing failures do not count."""
-    if job.enabled or job.status != "disabled_error":
-        return False
+def _why_stopped_job_runs_again(job: JobRecord) -> str | None:
+    """Why ``job``, stopped for failing, runs again now, or None: its runs
+    would not stop it now, and the last of them with an outcome failed for
+    a passing reason (passing failures stopped jobs before they stopped
+    counting) or succeeded (it was run by hand since, and worked). A job
+    whose execution is refused stays stopped: resumed, it was stopped
+    again at once, and said so, at every start."""
+    if job.enabled or job.status != "disabled_error" or _execution_refused(job) is not None:
+        return None
     runs = _runs_since_resumed(job)
-    return bool(runs) and _failed_for_a_passing_reason(runs[0]) and not _should_stop(runs)
+    latest = next((r for r in runs if r.status not in _RUNS_WITHOUT_AN_OUTCOME), None)
+    if latest is None or _should_stop(runs):
+        return None
+    if latest.status == "succeeded":
+        return "a run of it succeeded since it was stopped"
+    if _failed_for_a_passing_reason(latest):
+        return "only passing failures stopped it"
+    return None
+
+
+def runs_again_after_success(job: JobRecord) -> bool:
+    """Whether ``job``, whose run just succeeded, runs on its schedule
+    again: it is a recurring job the scheduler stopped for failing (not one
+    the user paused, nor one whose execution is refused). Run by hand from
+    the Morning Room, the briefing worked and stayed stopped, so the next
+    morning had none again."""
+    return (
+        not job.enabled
+        and job.status == "disabled_error"
+        and not isinstance(job.schedule, OnceSchedule)
+        and _execution_refused(job) is None
+    )
 
 
 def _one_shot_used_up(job: JobRecord) -> bool:

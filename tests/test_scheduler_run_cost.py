@@ -200,6 +200,27 @@ async def test_a_turn_start_says_whether_a_message_started_it(operator_session, 
     assert [ev.get("automatic") for ev in starts] == [False, True, True]
 
 
+async def test_a_job_stopped_for_failing_runs_again_once_a_run_of_it_works(operator_session):
+    from bridge.scheduler.persistence import load_job
+    from bridge.scheduler.runtime import fire_job
+    from bridge.scheduler.service import SchedulerService
+
+    sess = operator_session
+    sess.costs = {"write the digest": 1}
+    job = _job()
+    job.enabled, job.status, job.next_fire_at = False, "disabled_error", None
+    save_job(job)
+
+    # Run by hand, as the Morning Room's "generate today's" does.
+    service = SchedulerService(SimpleNamespace(permission_tier="low", sessions={"s1": sess}))
+    run = await fire_job(service, job)
+
+    saved = load_job(job.id)
+    assert run.status == "succeeded", run.error
+    assert (saved.enabled, saved.status) == (True, "active")
+    assert saved.next_fire_at is not None
+
+
 async def test_a_run_stops_at_the_call_that_takes_it_over_its_budget(operator_session):
     from bridge.scheduler.runtime import fire_job
 
