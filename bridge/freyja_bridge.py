@@ -704,11 +704,10 @@ def _format_user_facing_runner_failure(
     """Build a short, operator-facing message for a runner give-up.
 
     Maps the engine's ``FailoverReason`` enum to plain text the user
-    will see in Slack / desktop. Returns the empty string when the
-    runner already streamed prose earlier in the turn — in that case
-    the user has output to read and a tail "(provider error)" line is
-    noise. The caller passes ``already_streamed`` so we centralize
-    that policy in one place.
+    will see in Slack / desktop. When the runner already streamed prose
+    earlier in the turn, the message follows a rule and says the work
+    that prose announced did not happen. The caller passes
+    ``already_streamed`` so that policy lives in one place.
 
     Keep wording tight: this lands in Slack as a chat bubble and on
     desktop as inline text. The operator wants the cause and an
@@ -759,7 +758,18 @@ def _format_user_facing_runner_failure(
             "are still in context."
         )
     if already_streamed:
-        return ""
+        # What streamed was the turn's opening, not its answer: the runner
+        # gives up only when a model call fails, so the work the text
+        # announced never ran. A Gemini turn on 2026-12-01 said "I'm
+        # writing the standalone HTML review package now", then timed out
+        # three times, and the operator saw that sentence and nothing else.
+        body = _format_user_facing_runner_failure(
+            reason=reason, message=message, already_streamed=False, code=code,
+        )
+        return (
+            "\n\n---\n⚠️ I stopped before finishing, so anything I said I was "
+            f"about to do did NOT happen. {body}"
+        )
     # `reason` comes from engine.runner classify_failover_reason —
     # values include: rate_limit, auth, billing, timeout, context,
     # tool_use, retry, unknown. We surface the ones the operator can
@@ -804,8 +814,8 @@ def _format_user_facing_runner_failure(
     if reason == "timeout":
         return (
             "The provider call timed out repeatedly. "
-            f"Detail: {short}. Retrying may help; "
-            "switching to a smaller/faster model usually does."
+            f"Detail: {short}. Retrying may help. If the reply was a long "
+            "piece of writing, ask for it in parts; a faster model also helps."
         )
     if reason == "context":
         return (
@@ -12047,12 +12057,11 @@ class _BridgeSession:
             # text on turn_complete; the desktop renderer paints it
             # inline like any other assistant message.
             #
-            # We only emit a message when nothing was streamed earlier
-            # in the turn — if the agent had already produced text and
-            # then the provider errored late, the user has prose to
-            # read and a tail "(provider error: retrying failed)" would
-            # be redundant noise. The pre-existing turn-text capture
-            # in `_turn_text_parts` is the source of truth.
+            # Text streamed earlier in the turn does not silence it: that
+            # text is the turn's opening ("I'm writing the doc now"), and
+            # without the notice the operator reads it as the agent
+            # finishing without doing the work. `_turn_text_parts` says
+            # whether any streamed, which decides the notice's wording.
             agent_succeeded = bool(getattr(result, "success", True))
             if not agent_succeeded:
                 err = getattr(result, "error", None)
@@ -12082,7 +12091,7 @@ class _BridgeSession:
                     "warn",
                     f"turn failed (silent-bypass fix): session={self.id} "
                     f"reason={reason} message={logged_msg} "
-                    f"user_notified={'yes' if user_facing else 'suppressed-already-streamed'}",
+                    f"user_notified={'yes' if user_facing else 'no'}",
                 )
             emit(
                 {

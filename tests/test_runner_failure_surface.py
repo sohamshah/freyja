@@ -10,10 +10,10 @@ logs.
 
 ``_format_user_facing_runner_failure`` encodes these product decisions:
 
-* After streamed prose a provider error stays quiet (the operator has an
-  answer; a "(provider error)" tail is noise), but a refusal and the step
-  ceiling still show — they are what explains a reply cut off mid-word or
-  an announced action that never happened.
+* Every give-up shows, even after streamed prose: that prose is the turn's
+  opening ("I'm writing the doc now"), so the message says the announced
+  work did not happen. A refusal and the step ceiling also explain a reply
+  cut off mid-word.
 * Each cause names itself, carries the engine's detail (so operators can
   grep the logs) and ends with the next step the operator can take.
 * An org with no fast-mode quota is told so, not "overloaded".
@@ -35,16 +35,19 @@ _REFUSAL_DETAIL = (
     "content; 1625 chars of partial output were cut off mid-stream and "
     "discarded from the model's context"
 )
-EMPTY = object()
 
 
 @pytest.mark.parametrize(
     "kwargs,prefix,contains,excludes",
     [
         pytest.param(
-            dict(reason="rate_limit", message="overloaded_error", already_streamed=True),
-            None, EMPTY, (),
-            id="provider-error-after-prose-stays-quiet",
+            dict(
+                reason="timeout",
+                message="504 DEADLINE_EXCEEDED",
+                already_streamed=True,
+            ),
+            "\n\n---\n", ("did NOT", "timed out", "504 DEADLINE_EXCEEDED"), (),
+            id="provider-error-after-prose-says-the-announced-work-did-not-happen",
         ),
         pytest.param(
             dict(reason="rate_limit", message="overloaded_error", already_streamed=False),
@@ -130,9 +133,6 @@ EMPTY = object()
 def test_failure_text_policy(kwargs, prefix, contains, excludes):
     out = _format_user_facing_runner_failure(**kwargs)
 
-    if contains is EMPTY:
-        assert out == ""
-        return
     assert out
     if prefix is not None:
         assert out.startswith(prefix), out[:20]
