@@ -139,6 +139,19 @@ def _floor_thinking_level(model: str) -> str:
     return "MINIMAL"
 
 
+# google-genai's timeout is a deadline for the whole call, not a wait
+# between chunks: it is sent as X-Server-Timeout, and Google ends the call
+# with 504 DEADLINE_EXCEEDED once it passes. Gemini also sends a function
+# call in one piece, so a call that writes a long file streams nothing
+# while it writes. A flat 180 s ended every Gemini 4 Neon turn that wrote
+# a long HTML document (2026-12-01: three attempts of exactly 180 s, then
+# the turn gave up). Each call's deadline now covers writing its whole
+# output budget, thinking included, at a slow rate, plus time to read a
+# long prompt before the first token.
+_SLOWEST_OUTPUT_TOKENS_PER_S = 40.0
+_FIRST_TOKEN_ALLOWANCE_S = 120.0
+
+
 @dataclass
 class GoogleConfig:
     """Configuration for the Google Gemini provider."""
@@ -158,7 +171,8 @@ class GoogleConfig:
     answers off after a few thousand tokens of thought."""
 
     timeout: float = 180.0
-    """Request timeout in seconds."""
+    """Shortest deadline for one call, in seconds. A call that may write
+    more output gets longer (see ``_call_deadline_s``)."""
 
     context_window: int = 1_048_576
     """Context window size in tokens (1M for 3.x Pro/Flash)."""
@@ -315,6 +329,7 @@ class GoogleProvider:
             "response_json_schema": schema,
             "max_output_tokens": max_tokens or self._config.max_tokens,
         }
+        kwargs["http_options"] = self._call_http_options(kwargs["max_output_tokens"])
         if effective_system_prompt:
             kwargs["system_instruction"] = effective_system_prompt
         # Structured output: always force include_thoughts=False so thought
@@ -536,6 +551,16 @@ class GoogleProvider:
 
     # ── Internal helpers ───────────────────────────────────────────
 
+    def _call_deadline_s(self, max_output_tokens: int) -> float:
+        """Seconds one call may take: long enough to write
+        ``max_output_tokens`` at a slow rate, never under the configured
+        timeout. See _SLOWEST_OUTPUT_TOKENS_PER_S."""
+        writing = _FIRST_TOKEN_ALLOWANCE_S + max_output_tokens / _SLOWEST_OUTPUT_TOKENS_PER_S
+        return max(float(self._config.timeout), writing)
+
+    def _call_http_options(self, max_output_tokens: int) -> gtypes.HttpOptions:
+        return gtypes.HttpOptions(timeout=int(self._call_deadline_s(max_output_tokens) * 1000))
+
     def _build_config(
         self,
         *,
@@ -548,6 +573,7 @@ class GoogleProvider:
         kwargs: dict[str, Any] = {
             "max_output_tokens": max_tokens or self._config.max_tokens,
         }
+        kwargs["http_options"] = self._call_http_options(kwargs["max_output_tokens"])
         if system_prompt:
             kwargs["system_instruction"] = system_prompt
 

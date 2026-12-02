@@ -102,3 +102,16 @@ def test_every_level_the_picker_offers_reaches_the_wire_as_that_level():
         for level in entry["reasoning_levels"]:
             tc = _provider(model)._build_thinking_config(ThinkingConfig(enabled=True, effort=level))
             assert tc is not None and tc.thinking_level.value == level.upper(), (model, level)
+
+
+def test_a_call_may_take_as_long_as_writing_its_output_budget():
+    """google-genai's timeout is a deadline for the whole call (sent as
+    X-Server-Timeout). A flat 180 s ended every Gemini 4 Neon turn that wrote
+    a long HTML document with 504 DEADLINE_EXCEEDED (2026-12-01), because
+    writing the file took longer than that and Gemini streams a function
+    call in one piece. A short call keeps the configured floor."""
+    p = _provider("gemini-4-neon")
+    long_turn = p._build_config(tools=None, system_prompt=None, max_tokens=50_000)
+    assert long_turn.http_options.timeout >= 50_000 / 40 * 1000
+    title = p._build_config(tools=None, system_prompt=None, max_tokens=200)
+    assert title.http_options.timeout == 180_000
