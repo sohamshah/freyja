@@ -174,6 +174,10 @@ class RunnerContext:
     loop_break_injected: bool = False
     """Whether a loop-break correction has been injected this run."""
 
+    lost_output_noted: bool = False
+    """Whether the model was told this run that a reply hit the output
+    limit with nothing arriving (see AsyncAgentRunner._note_lost_output)."""
+
     # Anti-thrash tracking: when consecutive compactions each save very
     # little (the compactor is going in circles), skip further compaction
     # attempts and surface the condition. Same pattern as hermes-agent
@@ -1894,6 +1898,9 @@ class AsyncAgentRunner:
                         response.stop_reason, session.id,
                     )
 
+                if await self._note_lost_output(session, response, ctx):
+                    continue
+
                 if stop.should_stop(response, ctx.iteration, max_iterations):
                     if response.stop_reason == "max_tokens" and not response.tool_calls:
                         await self._emit_system_event(SystemEvent(
@@ -2359,6 +2366,44 @@ class AsyncAgentRunner:
                 await result
         except Exception:  # noqa: BLE001
             logger.debug("stream marker %s failed", kind, exc_info=True)
+
+    async def _note_lost_output(self, session: Session, response: ProviderResponse, ctx) -> bool:
+        """Tell the model, once per run, that its reply hit the output limit
+        and nothing of it arrived, and keep the run going. True when it did.
+
+        Gemini drops an unfinished function call whole, so a write_file that
+        runs past the limit comes back as no text and no tool call. The
+        runner used to end the turn there ("Response truncated") with the
+        file unwritten and the model unaware of why. Other providers return
+        the cut call itself, which the tool_truncation path answers."""
+        if (
+            response.stop_reason != "max_tokens"
+            or response.tool_calls
+            or (response.content or "").strip()
+            or ctx.lost_output_noted
+        ):
+            return False
+        ctx.lost_output_noted = True
+        limit = int(getattr(self.config, "max_tokens_per_turn", 0) or 0)
+        limit_text = f"the {limit:,}-token output limit" if limit else "the output limit"
+        note = (
+            f"Your last reply reached {limit_text} before it finished, and none of "
+            "it arrived: an unfinished tool call is dropped whole, so nothing was "
+            "written or run. Do the work in smaller pieces. For a large file, "
+            "create it with the first part, then add the rest with edit_file, "
+            "keeping each call well under the limit."
+        )
+        session.add_user_message(f"{STEERING_TAG_OPEN}{note}{STEERING_TAG_CLOSE}")
+        logger.warning(
+            "Reply hit max_tokens with nothing returned; asked the model to work in "
+            "parts | session=%s", session.id,
+        )
+        await self._emit_system_event(SystemEvent(
+            type="output_truncation",
+            message="Reply hit the output limit before anything arrived; asked the model to work in parts",
+            details={"limit": limit, "output_tokens": getattr(response.usage, "output_tokens", 0)},
+        ))
+        return True
 
     async def _call_provider_stream(self, session: Session) -> ProviderResponse:
         """Make a streaming completion call."""
