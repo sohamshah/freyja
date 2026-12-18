@@ -37,9 +37,13 @@ import { isStreamableType, mimeTypeForPath } from '../shared/mime.js'
  * ─────
  * A token names one document root — the directory the artifact lives in.
  * Requests are resolved against that root and refused if they escape it, so
- * a preview can reach its own sibling assets and nothing else. Tokens are
- * random and per-session; the port is ephemeral and bound to 127.0.0.1 only,
- * so nothing here is reachable from off-machine.
+ * a preview can reach its own sibling assets and nothing else. Containment
+ * is checked on the real path, so a symlink inside the root cannot point out
+ * of it. An artifact that sits directly in the home directory gets a token
+ * for that one file: home itself is never a root. Tokens are random and
+ * expire after a day unused; the port is ephemeral and bound to 127.0.0.1
+ * only, and a request must name that host, so a web page that rebinds its
+ * own domain to 127.0.0.1 cannot read from it.
  */
 
 export interface ArtifactServer {
@@ -49,11 +53,22 @@ export interface ArtifactServer {
   close(): void
 }
 
-/** Roots are kept for the life of the process — a preview reopened later must
- *  still resolve. One entry per directory previewed; bounded by how many
- *  distinct artifacts the operator opens in a session. */
-const roots = new Map<string, string>()
-const tokensByRoot = new Map<string, string>()
+/** One entry per directory previewed (or per file, for a file directly in
+ *  home). A preview reopened later calls serve() again, which renews it. */
+interface Grant {
+  root: string
+  /** Set when the grant covers one file only. */
+  only: string | null
+  lastUsed: number
+}
+const grants = new Map<string, Grant>()
+const tokensByKey = new Map<string, string>()
+/** A grant nobody used for this long is dropped. */
+const GRANT_IDLE_MS = 24 * 60 * 60 * 1000
+
+function isInside(child: string, root: string): boolean {
+  return child === root || child.startsWith(root + path.sep)
+}
 
 
 export async function startArtifactServer(homeDir: string): Promise<ArtifactServer> {
@@ -65,6 +80,7 @@ export async function startArtifactServer(homeDir: string): Promise<ArtifactServ
     }
   })()
 
+  let expectedHost = ''
   const server = http.createServer(async (req, res) => {
     const fail = (code: number, msg: string) => {
       res.writeHead(code, { 'Content-Type': 'text/plain; charset=utf-8' })
@@ -78,22 +94,38 @@ export async function startArtifactServer(homeDir: string): Promise<ArtifactServ
       const parts = parsed.pathname.split('/').filter(Boolean)
       if (parts[0] !== 'a' || parts.length < 2) return fail(404, 'not found')
 
+      // A page on another domain that rebinds its name to 127.0.0.1 sends
+      // its own name here. Only requests addressed to this server pass.
+      if (req.headers.host !== expectedHost) return fail(403, 'wrong host')
+
       const token = parts[1]
-      const root = roots.get(token)
-      if (!root) return fail(404, 'unknown artifact')
+      const grant = grants.get(token)
+      if (!grant) return fail(404, 'unknown artifact')
+      if (Date.now() - grant.lastUsed > GRANT_IDLE_MS) {
+        grants.delete(token)
+        tokensByKey.delete(`${grant.root}\0${grant.only ?? ''}`)
+        return fail(404, 'unknown artifact')
+      }
+      grant.lastUsed = Date.now()
+      const root = grant.root
 
       const rel = parts.slice(2).map(decodeURIComponent).join('/')
-      const target = path.resolve(root, rel || '')
+      const lexical = path.resolve(root, rel || '')
 
       // Containment: the request must land inside the token's own root. This
-      // is what stops `../../.ssh/id_rsa` — and, because `root` is itself
-      // under the home directory, stops the whole class.
-      if (target !== root && !target.startsWith(root + path.sep)) {
+      // is what stops `../../.ssh/id_rsa`. It is checked again on the real
+      // path, so a symlink in the root cannot lead out of it.
+      if (!isInside(lexical, root)) return fail(403, 'outside artifact root')
+      let target: string
+      try {
+        target = await fsp.realpath(lexical)
+      } catch {
+        return fail(404, 'not found')
+      }
+      if (!isInside(target, root) || !target.startsWith(realHome + path.sep)) {
         return fail(403, 'outside artifact root')
       }
-      if (!target.startsWith(realHome + path.sep)) {
-        return fail(403, 'outside home directory')
-      }
+      if (grant.only && target !== grant.only) return fail(403, 'outside artifact root')
 
       let stat: fs.Stats
       try {
@@ -162,6 +194,7 @@ export async function startArtifactServer(homeDir: string): Promise<ArtifactServ
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const port = (server.address() as AddressInfo).port
   const base = `http://127.0.0.1:${port}`
+  expectedHost = `127.0.0.1:${port}`
 
   return {
     url: base,
@@ -175,11 +208,17 @@ export async function startArtifactServer(homeDir: string): Promise<ArtifactServ
       if (!real.startsWith(realHome + path.sep)) return null
 
       const root = path.dirname(real)
-      let token = tokensByRoot.get(root)
-      if (!token) {
-        token = crypto.randomBytes(12).toString('hex')
-        tokensByRoot.set(root, token)
-        roots.set(token, root)
+      // Home itself is never a root: a file there is served alone.
+      const only = root === realHome ? real : null
+      const key = `${root}\0${only ?? ''}`
+      let token = tokensByKey.get(key)
+      const existing = token ? grants.get(token) : undefined
+      if (!token || !existing) {
+        token = crypto.randomBytes(16).toString('hex')
+        tokensByKey.set(key, token)
+        grants.set(token, { root, only, lastUsed: Date.now() })
+      } else {
+        existing.lastUsed = Date.now()
       }
       const rel = path.relative(root, real).split(path.sep).map(encodeURIComponent).join('/')
       return { url: `${base}/a/${token}/${rel}`, token }

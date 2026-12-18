@@ -7,6 +7,7 @@
 // what lets the sandbox be `allow-scripts` alone: the frame gets a real HTTP
 // document it can run scripts in, and an opaque origin it cannot escape.
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -100,6 +101,32 @@ console.log('\nthe home boundary')
   // never minted for it in the first place.
   check('a path outside home gets no token', server.serve('/etc/passwd'), null)
   check('a nonexistent path gets no token', server.serve(path.join(artDir, 'ghost.html')), null)
+}
+
+console.log('\nsymlinks, home itself, and the Host header')
+{
+  // A symlink inside the root that points out of it must not lead there.
+  fs.symlinkSync(path.join(HOME, 'secret.txt'), path.join(artDir, 'link.txt'))
+  const viaLink = await get(`${root}/link.txt`)
+  check('a symlink out of the root is refused', viaLink.status, 403)
+  check('and leaks nothing', viaLink.body.toString().includes('do not serve me'), false)
+
+  // A file directly in home gets a grant for that file alone.
+  fs.writeFileSync(path.join(HOME, 'report.html'), '<p>report</p>')
+  const homeEntry = server.serve(path.join(HOME, 'report.html'))
+  check('a file in home is served', (await get(homeEntry.url)).status, 200)
+  const sibling = await get(homeEntry.url.replace(/report\.html$/, 'secret.txt'))
+  check('but home is not a root: its siblings are refused', sibling.status, 403)
+
+  // DNS rebinding: a request that names another host is refused.
+  const rebound = await new Promise((resolve) => {
+    const u = new URL(entry.url)
+    http.get({ host: '127.0.0.1', port: u.port, path: u.pathname, headers: { host: `attacker.example:${u.port}` } }, (res) => {
+      res.resume()
+      resolve(res.statusCode)
+    })
+  })
+  check('a request for another host name is refused', rebound, 403)
 }
 
 console.log('\nrange requests — what makes a video scrubbable')
