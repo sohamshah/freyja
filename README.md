@@ -142,7 +142,7 @@ See [Slack gateway setup](#slack-gateway) below for the guided wizard.
 |---|---|---|
 | `FREYJA_MODEL` | `glm-5.3-fireworks` | Default model for new sessions |
 | `FREYJA_WORKSPACE` | `~` | Root workspace directory |
-| `FREYJA_PERMISSION_AUTO` | `low` | Auto-approval tier for desktop sessions: `low` (read-only auto), `medium`, `high`, `yolo` |
+| `FREYJA_PERMISSION_AUTO` | `low` | Auto-approval tier for desktop sessions: `low` (read-only auto), `medium`, `high`, `yolo` (never asks). Sub-agents use their session's tier. At every tier, `yolo` included, a desktop session asks before it writes a protected path: shell startup files, LaunchAgents, cron, `~/.ssh`, git hooks and config, and Freyja's own `.env`, settings, `mcp.json` and control files. File writes outside the workspace ask at `high`. |
 | `FREYJA_GATEWAY_PERMISSION_AUTO` | `yolo` | Auto-approval tier for chat-gateway (Slack/Telegram) sessions. Defaults to `yolo` because a prompt there stalls the turn until you tap a Block Kit button — and hard-denies after `FREYJA_PERMISSION_TIMEOUT_SEC`. Set to `high` to prompt for `rm -rf`/`sudo`-class commands. Skill promotion is unaffected: it never runs through the permission tier. |
 | `FREYJA_DEBUG_LOG` | `0` | Set to `1` for verbose bridge logging |
 | `FREYJA_COMPUTER_ENABLED` | `0` | Set to `1` to enable computer-use tools |
