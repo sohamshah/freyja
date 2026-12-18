@@ -1,119 +1,297 @@
-"""Block Kit approval gate for destructive tool calls over gateway sessions.
+"""Owner-bound approval cards for gateway sessions.
 
-Default mode is "all tools available" (operator is presumed to be the
-only user of their own install — see ``bridge/gateway/capabilities.py``).
-This module adds back a narrow safety net: any tool call whose
-arguments match a known destructive pattern (rm -rf, git clean, dd to a
-device, etc.) blocks until the operator approves it via an interactive
-Block Kit button in Slack.
+A gateway session asks for approval through the same path as a desktop
+session: ``DesktopPermissionHandler`` emits ``permission_request`` and
+waits on a future. ``SlackPermissionListener`` turns that event into a
+Block Kit card with Approve and Deny buttons and registers the request
+here. The card goes to the owner: in the thread when the thread is the
+owner's own DM with Freyja, and as a DM to the owner when other people
+can read the thread.
 
-Flow:
-  1. Tool wrapper in ``freyja_bridge.py`` calls ``is_destructive(tool, args)``.
-  2. If destructive AND the session has a ``gateway_source`` attribute,
-     it awaits ``request_approval(...)`` instead of calling the tool.
-  3. ``request_approval`` posts a Block Kit message to the originating
-     platform via the registered adapter, stashes a Future keyed by a
-     fresh request_id, and ``await``s with a timeout.
-  4. The platform adapter (slack.py) wires ``@app.action`` listeners
-     for ``freyja_approve`` / ``freyja_deny`` that call
-     ``resolve_approval(request_id, approved)`` to set the Future.
-  5. On approve: tool runs normally. On deny / timeout: a synthetic
-     ToolResult with ``is_error=True`` and a clear message is returned,
-     and the agent sees a normal-looking failure.
+Each request is bound to one workspace, one owner id and, once posted,
+one card (channel and message ts). ``answer_from_slack`` settles it only
+for a click by that owner on that card, before its deadline. A click by
+anyone else changes nothing. A request past its deadline is denied. The
+handler's own timeout (``FREYJA_PERMISSION_TIMEOUT_SEC``, default 600 s)
+denies it as well and emits ``permission_resolved``; the listener then
+marks the card expired.
 
-No "approve session" or "approve always" mode in v1 — every destructive
-call gets its own prompt. We can layer those on if it gets noisy.
+The desktop app can answer the same request through the control channel
+(``answer_from_desktop``). The gateway checks that the command came from
+the desktop app before it calls that (see ``control_auth``).
+
+The adapter registry at the bottom lets the gateway tools (send_attachment,
+slack_widget, code_channel) find the live Slack adapter.
 """
 
 from __future__ import annotations
 
-import asyncio
+import json
 import logging
-import re
 import time
-import uuid
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
-
-# ─── destructive-command detection ───────────────────────────────────
-
-
-# Patterns that match shell commands which delete / overwrite local
-# state and aren't trivially reversible (no Trash, no VCS undo). The
-# tuple is (regex, human-readable reason).
-#
-# Conservative: we err on the side of prompting too often rather than
-# missing a real delete. Operator can dismiss with one click.
-_DESTRUCTIVE_BASH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    # `rm` with any of the recursive / force flags
-    (re.compile(r"\brm\s+(?:-[a-zA-Z]*[rRf][a-zA-Z]*\b)"), "rm with -r/-R/-f"),
-    # `rm` followed by a path (catches bare `rm file.txt`); skip if
-    # the user added the interactive flag (-i / -I) — those already
-    # prompt at the shell level.
-    (re.compile(r"\brm\s+(?!-[iI]\b)(?:-\w+\s+)?[^\s|&;]"), "rm with paths"),
-    (re.compile(r"\brmdir\b"), "rmdir"),
-    (re.compile(r"\bunlink\s+\S"), "unlink"),
-    (re.compile(r"\bfind\b[^|;&]*-delete\b"), "find -delete"),
-    (re.compile(r"\bfind\b[^|;&]*-exec\s+rm\b"), "find -exec rm"),
-    # git destructive ops
-    (re.compile(r"\bgit\s+clean\s+-\w*[fxd]"), "git clean -f/-x/-d"),
-    (re.compile(r"\bgit\s+reset\s+--hard\b"), "git reset --hard"),
-    (re.compile(r"\bgit\s+checkout\s+--\s"), "git checkout -- (file overwrite)"),
-    (re.compile(r"\bgit\s+branch\s+-[dD]\b"), "git branch -d/-D"),
-    (re.compile(r"\bgit\s+push\s+--force\b|\bgit\s+push\s+-f\b"), "git push --force"),
-    # File system / device level
-    (re.compile(r"\bmkfs(\.\w+)?\b"), "mkfs"),
-    (re.compile(r"\bdd\b[^|;&]*\bof=/dev/"), "dd writing to a device"),
-    (re.compile(r">\s*/dev/sd[a-z]"), "redirect to /dev/sd*"),
-    (re.compile(r"\btruncate\s+-s\s*0\b"), "truncate to zero"),
-    (re.compile(r"\bshred\b"), "shred (secure delete)"),
-    (re.compile(r"\bwipefs\b"), "wipefs (filesystem signature wipe)"),
-    # Python / Node one-liners that delete via stdlib
-    (re.compile(r"\bos\.(?:remove|unlink|rmdir|removedirs)\("), "python os.remove/unlink"),
-    (re.compile(r"\bshutil\.rmtree\("), "python shutil.rmtree"),
-    (re.compile(r"\bPath\([^)]*\)\.unlink\("), "python Path.unlink"),
-    (re.compile(r"\bfs\.rm\w*Sync\("), "node fs.rmSync / rmdirSync"),
-    (re.compile(r"\bfs\.unlinkSync\("), "node fs.unlinkSync"),
-]
+# answer_from_slack outcomes.
+ANSWERED = "answered"
+UNKNOWN = "unknown"          # no open request with that id
+NOT_OWNER = "not_owner"      # the clicker is not the request's owner
+WRONG_CARD = "wrong_card"    # the click came from another message
+EXPIRED = "expired"          # past its deadline: denied
 
 
-def is_destructive(tool_name: str, args: Any) -> tuple[bool, str, str]:
-    """Decide whether a tool call should require operator approval.
+@dataclass
+class PendingApproval:
+    request_id: str
+    team_id: str
+    owner_id: str
+    # resolve(approved, how) -> whether the waiting handler took it.
+    resolve: Callable[[bool, str], bool]
+    deadline: float                  # time.monotonic()
+    channel: str = ""                # where the card was posted
+    message_ts: str = ""
 
-    Returns ``(is_destructive, reason, command_preview)``. The preview
-    is what the operator sees in the approval block — the actual
-    command string we'd execute, capped for readability.
-    """
-    if not isinstance(args, dict):
-        return False, "", ""
-    name = (tool_name or "").lower()
-    if name in {"bash", "shell"}:
-        cmd = str(args.get("command") or args.get("cmd") or args.get("input") or "")
-        if not cmd:
-            return False, "", ""
-        for pat, reason in _DESTRUCTIVE_BASH_PATTERNS:
-            if pat.search(cmd):
-                return True, reason, cmd
-        return False, "", ""
-    return False, "", ""
+
+_PENDING: dict[str, PendingApproval] = {}
+
+
+def open_request(
+    request_id: str,
+    *,
+    team_id: str,
+    owner_id: str,
+    resolve: Callable[[bool, str], bool],
+    timeout_sec: float,
+) -> PendingApproval:
+    """Register a request that only ``owner_id`` in ``team_id`` can answer,
+    until ``timeout_sec`` from now."""
+    sweep_expired()
+    req = PendingApproval(
+        request_id=request_id,
+        team_id=team_id,
+        owner_id=owner_id,
+        resolve=resolve,
+        deadline=time.monotonic() + max(1.0, float(timeout_sec)),
+    )
+    _PENDING[request_id] = req
+    return req
+
+
+def attach_card(request_id: str, channel: str, message_ts: str) -> None:
+    """Bind the request to the card that shows it. A click on any other
+    message cannot answer it."""
+    req = _PENDING.get(request_id)
+    if req is not None:
+        req.channel = channel
+        req.message_ts = message_ts
+
+
+def get_request(request_id: str) -> PendingApproval | None:
+    return _PENDING.get(request_id)
+
+
+def close_request(request_id: str) -> PendingApproval | None:
+    """Forget a request, for one settled elsewhere. Idempotent."""
+    return _PENDING.pop(request_id, None)
+
+
+def _settle(req: PendingApproval, approved: bool, how: str) -> bool:
+    try:
+        return bool(req.resolve(approved, how))
+    except Exception:  # noqa: BLE001
+        logger.exception("approval resolver raised for %s", req.request_id)
+        return False
+
+
+def answer_from_slack(
+    request_id: str,
+    *,
+    user_id: str,
+    team_id: str,
+    channel: str,
+    message_ts: str,
+    approved: bool,
+) -> str:
+    """Settle a request from a click on its card. Only the request's owner,
+    in the request's workspace, on the card it was posted as, before the
+    deadline. Returns one of the outcome constants."""
+    req = _PENDING.get(request_id)
+    if req is None:
+        return UNKNOWN
+    if not user_id or user_id != req.owner_id or team_id != req.team_id:
+        return NOT_OWNER
+    if req.channel and (channel != req.channel or message_ts != req.message_ts):
+        return WRONG_CARD
+    _PENDING.pop(request_id, None)
+    if time.monotonic() > req.deadline:
+        _settle(req, False, "expired")
+        return EXPIRED
+    if not _settle(req, approved, "slack-approve" if approved else "slack-deny"):
+        return UNKNOWN
+    return ANSWERED
+
+
+def answer_from_desktop(request_id: str, approved: bool) -> bool:
+    """Settle a request from the desktop app. The caller has checked that
+    the command came from the app (control_auth). The request stays
+    registered: the listener closes it, and its card, on the handler's
+    ``permission_resolved``."""
+    req = _PENDING.get(request_id)
+    if req is None:
+        return False
+    if approved and time.monotonic() > req.deadline:
+        approved = False
+    return _settle(req, approved, "desktop-approve" if approved else "desktop-deny")
+
+
+def sweep_expired() -> list[PendingApproval]:
+    """Deny and drop every request past its deadline. The handler's own
+    timeout normally gets there first; this covers a request whose
+    waiter was cancelled (a stopped turn) and never resolved."""
+    now = time.monotonic()
+    expired = [r for r in _PENDING.values() if now > r.deadline]
+    for req in expired:
+        _PENDING.pop(req.request_id, None)
+        _settle(req, False, "expired")
+    return expired
+
+
+# ─── the card ────────────────────────────────────────────────────────
+
+# Slack caps a section's text at 3000 characters and a message at 50
+# blocks. The exact request is shown in full in up to this many pieces;
+# a longer one is shown only in part and cannot be approved from Slack.
+_PIECE_CHARS = 2800
+_MAX_PIECES = 10
+
+
+def request_text(event: dict[str, Any]) -> str:
+    """The exact thing the owner approves: the tool and its arguments as
+    the tool receives them. Falls back to the prompt and details when the
+    event names no tool (an older bridge)."""
+    tool = str(event.get("toolName") or "")
+    args = event.get("arguments")
+    if tool and isinstance(args, dict):
+        if tool == "bash" and isinstance(args.get("command"), str):
+            rest = {k: v for k, v in args.items() if k not in {"command", "summary"}}
+            text = args["command"]
+            if rest:
+                text += "\n\n" + json.dumps(rest, indent=2, ensure_ascii=False, default=str)
+        else:
+            text = json.dumps(args, indent=2, ensure_ascii=False, default=str)
+    else:
+        text = str(event.get("prompt") or "")
+        details = str(event.get("details") or "")
+        if details:
+            text = f"{text}\n\n{details}" if text else details
+    try:
+        from engine.redact import redact_sensitive_text
+
+        text = redact_sensitive_text(text)
+    except Exception:  # noqa: BLE001
+        pass
+    return text or "(no details)"
+
+
+def _context(text: str) -> dict[str, Any]:
+    return {"type": "context", "elements": [{"type": "mrkdwn", "text": text}]}
+
+
+def _verbatim(text: str) -> dict[str, Any]:
+    """Text shown exactly as written: no mrkdwn, no links, no mentions."""
+    return {
+        "type": "rich_text",
+        "elements": [{
+            "type": "rich_text_preformatted",
+            "elements": [{"type": "text", "text": text}],
+        }],
+    }
+
+
+def card_blocks(
+    event: dict[str, Any],
+    *,
+    request_id: str,
+    origin: str,
+    untrusted: bool,
+    expires_at: float,
+) -> tuple[list[dict[str, Any]], str, bool]:
+    """Build the approval card. Returns ``(blocks, fallback_text,
+    approvable)``; ``approvable`` is False when the request is too long
+    to show in full, and the card then offers Deny only."""
+    tool = str(event.get("toolName") or "") or "a step"
+    level = str(event.get("level") or "medium")
+    prompt = str(event.get("prompt") or "")
+    text = request_text(event)
+    pieces = [text[i:i + _PIECE_CHARS] for i in range(0, len(text), _PIECE_CHARS)] or [""]
+    approvable = len(pieces) <= _MAX_PIECES
+    header = f":warning: *Freyja asks to run `{tool}`* ({level} risk) {origin}"
+    blocks: list[dict[str, Any]] = [{
+        "type": "section",
+        "text": {"type": "mrkdwn", "text": header[:2900]},
+    }]
+    if untrusted:
+        blocks.append(_context(
+            ":rotating_light: This conversation holds messages or files from "
+            "people other than you. Check that you asked for this."
+        ))
+    if prompt and str(event.get("toolName") or ""):
+        blocks.append(_context(f"Freyja's description (not checked): {prompt[:300]}"))
+    if approvable:
+        blocks.extend(_verbatim(p) for p in pieces)
+    else:
+        blocks.extend(_verbatim(p) for p in pieces[:2])
+        blocks.append(_context(
+            f"This request is {len(text):,} characters long, too long to show "
+            "here in full, so it cannot be approved from Slack. Open the "
+            "desktop app to read all of it."
+        ))
+    stamp = int(time.time() + max(0.0, expires_at - time.monotonic()))
+    blocks.append(_context(
+        f"Expires <!date^{stamp}^{{time}}|in a few minutes>. "
+        "No answer by then counts as Deny."
+    ))
+    buttons: list[dict[str, Any]] = []
+    if approvable:
+        buttons.append({
+            "type": "button",
+            "action_id": "freyja_approve",
+            "text": {"type": "plain_text", "text": "Approve"},
+            "style": "primary",
+            "value": request_id,
+        })
+    buttons.append({
+        "type": "button",
+        "action_id": "freyja_deny",
+        "text": {"type": "plain_text", "text": "Deny"},
+        "style": "danger",
+        "value": request_id,
+    })
+    blocks.append({
+        "type": "actions",
+        "block_id": f"freyja_approval_{request_id[:16]}",
+        "elements": buttons,
+    })
+    return blocks, f"Approval needed: {tool} ({level} risk)", approvable
+
+
+def closed_card_blocks(text: str) -> list[dict[str, Any]]:
+    return [_context(text)]
 
 
 # ─── adapter registry ────────────────────────────────────────────────
 
 
-# Filled in by the gateway runner when each platform adapter connects.
-# Lets the tool wrapper (which doesn't know about platforms) find the
-# right adapter to post an approval message to.
+# Filled in by the gateway runner when each platform adapter connects,
+# so the gateway tools can reach the live adapter.
 _ADAPTERS: dict[str, Any] = {}
 
 
 def register_approval_adapter(platform_name: str, adapter: Any) -> None:
-    """Register the live adapter for a platform so destructive tool
-    approvals can be posted to it. Call from the adapter's ``connect``."""
     _ADAPTERS[platform_name] = adapter
-    logger.info("approval adapter registered for %s", platform_name)
+    logger.info("adapter registered for %s", platform_name)
 
 
 def unregister_approval_adapter(platform_name: str) -> None:
@@ -122,160 +300,3 @@ def unregister_approval_adapter(platform_name: str) -> None:
 
 def get_approval_adapter(platform_name: str) -> Any | None:
     return _ADAPTERS.get(platform_name)
-
-
-# ─── pending Future registry ─────────────────────────────────────────
-
-
-_PENDING: dict[str, asyncio.Future] = {}
-
-
-# External resolvers: when a request_id was minted somewhere other than
-# ``request_approval`` (e.g. by ``DesktopPermissionHandler.awaiter``
-# inside the freyja bridge), register a resolver here so the Slack
-# click handler can still drive the resolution. The resolver takes
-# ``(approved: bool) -> bool`` and returns whether the resolution
-# succeeded (False = unknown/already-resolved request).
-#
-# Each resolver is paired with the monotonic time it was registered so
-# ``sweep_stale`` can evict orphans. The expected lifecycle is that
-# the listener which registered the resolver also unregisters it on
-# ``permission_resolved`` — but a cancelled awaiter (CancelledError
-# path in ``DesktopPermissionHandler.awaiter``) doesn't emit
-# ``permission_resolved``, so the resolver would leak indefinitely
-# without this safety net.
-_EXTERNAL_RESOLVERS: dict[str, Any] = {}
-_EXTERNAL_RESOLVER_REGISTERED_AT: dict[str, float] = {}
-_EXTERNAL_RESOLVER_TTL_SEC = 1800.0  # 30 min
-
-
-def register_external_resolver(request_id: str, resolver: Any) -> None:
-    """Register a resolver callback for an externally-minted approval id.
-
-    Pair with ``unregister_external_resolver`` in the same code path
-    that owns the request lifetime — the TTL sweep is a safety net for
-    listener crashes / cancelled awaiters, not the primary cleanup.
-    """
-    _EXTERNAL_RESOLVERS[request_id] = resolver
-    _EXTERNAL_RESOLVER_REGISTERED_AT[request_id] = time.monotonic()
-    # Piggy-back the GC: every new registration is a chance to clear
-    # stale entries. ``sweep_stale`` self-throttles via _LAST_SWEEP_AT
-    # so the actual work runs at most once per _SWEEP_INTERVAL_SEC.
-    sweep_stale()
-
-
-def unregister_external_resolver(request_id: str) -> None:
-    """Drop the resolver. Idempotent."""
-    _EXTERNAL_RESOLVERS.pop(request_id, None)
-    _EXTERNAL_RESOLVER_REGISTERED_AT.pop(request_id, None)
-
-
-def resolve_approval(request_id: str, approved: bool) -> bool:
-    """Set the Future for a pending approval request. Returns True if
-    the request was found + resolved, False if it was already
-    resolved or expired (idempotent — safe to call twice from a
-    double-clicked button)."""
-    fut = _PENDING.get(request_id)
-    if fut is not None and not fut.done():
-        try:
-            fut.set_result(approved)
-            return True
-        except asyncio.InvalidStateError:
-            pass
-    # Fall through to externally-registered resolvers (e.g.
-    # DesktopPermissionHandler-minted requests dispatched to Slack via
-    # the stream consumer).
-    resolver = _EXTERNAL_RESOLVERS.get(request_id)
-    if resolver is not None:
-        try:
-            return bool(resolver(approved))
-        except Exception:  # noqa: BLE001
-            logger.exception("external approval resolver raised")
-            return False
-    return False
-
-
-async def request_approval(
-    *,
-    platform_name: str,
-    chat_id: str,
-    thread_id: str | None,
-    tool_name: str,
-    command_preview: str,
-    reason: str,
-    timeout_sec: float = 600.0,
-) -> bool:
-    """Post an approval request and block until the operator decides.
-
-    Returns True on approve, False on deny / timeout / post failure.
-    """
-    adapter = get_approval_adapter(platform_name)
-    if adapter is None:
-        # No adapter registered (gateway not connected, or unsupported
-        # platform). Fail open — let the tool run. The alternative
-        # (fail closed) would silently break the agent the first time
-        # the gateway is misconfigured.
-        logger.warning(
-            "no approval adapter for platform %s — allowing %s without prompt",
-            platform_name, tool_name,
-        )
-        return True
-    request_id = uuid.uuid4().hex
-    loop = asyncio.get_running_loop()
-    fut: asyncio.Future = loop.create_future()
-    _PENDING[request_id] = fut
-    try:
-        res = await adapter.send_approval_request(
-            chat_id=chat_id,
-            request_id=request_id,
-            tool_name=tool_name,
-            command_preview=command_preview,
-            reason=reason,
-            thread_id=thread_id,
-        )
-        if not res.ok:
-            logger.warning(
-                "approval post failed (%s) — defaulting to deny",
-                getattr(res, "error", ""),
-            )
-            return False
-        try:
-            return bool(await asyncio.wait_for(fut, timeout=timeout_sec))
-        except asyncio.TimeoutError:
-            logger.info(
-                "approval request %s timed out after %ds — treating as deny",
-                request_id, int(timeout_sec),
-            )
-            return False
-    finally:
-        _PENDING.pop(request_id, None)
-
-
-# ─── eviction sweep (defensive) ──────────────────────────────────────
-
-
-_LAST_SWEEP_AT: float = 0.0
-_SWEEP_INTERVAL_SEC = 300.0  # every 5 min
-
-
-def sweep_stale() -> int:
-    """Drop any completed Future and any external resolver older than
-    its TTL. Safety net for ``finally`` blocks that didn't run (loop
-    cancellation, listener crashes, cancelled-awaiter paths that
-    bypass ``permission_resolved``). Returns total entries swept."""
-    global _LAST_SWEEP_AT
-    now = time.monotonic()
-    if now - _LAST_SWEEP_AT < _SWEEP_INTERVAL_SEC:
-        return 0
-    _LAST_SWEEP_AT = now
-    cleared = 0
-    for rid, fut in list(_PENDING.items()):
-        if fut.done():
-            _PENDING.pop(rid, None)
-            cleared += 1
-    for rid, registered_at in list(_EXTERNAL_RESOLVER_REGISTERED_AT.items()):
-        if now - registered_at > _EXTERNAL_RESOLVER_TTL_SEC:
-            _EXTERNAL_RESOLVERS.pop(rid, None)
-            _EXTERNAL_RESOLVER_REGISTERED_AT.pop(rid, None)
-            cleared += 1
-    return cleared

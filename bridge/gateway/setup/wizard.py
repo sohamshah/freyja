@@ -340,11 +340,30 @@ def _run_slack_setup() -> int:
     cfg = GatewayConfig.load()
     cfg.slack.enforce_workspace_allowlist = True
     cfg.slack.allowed_user_ids[info["team_id"]] = ids
+    if cfg.slack.owner_for(info["team_id"]) is None:
+        # "*" or several ids name no owner. Without one, no step can be
+        # approved from Slack and no message is trusted. Asked once: a
+        # blank answer leaves it unset, with a warning.
+        owner = _prompt(
+            "Your own user_id (the owner: the one person whose messages are "
+            "trusted and who approves steps)",
+            default="",
+        ).strip()
+        if _SLACK_USER_ID.match(owner):
+            cfg.slack.owner_user_ids[info["team_id"]] = owner
+            if ids != ["*"] and owner not in ids:
+                ids.append(owner)
+        else:
+            _warn(
+                "No owner set: every step above the low tier will be denied in "
+                "Slack until slack.owner_user_ids is set in ~/.freyja/gateway.yaml."
+            )
     if ids == ["*"]:
         _warn(
-            f"Every member of {info['team_name']} can now talk to the bot, "
-            "with full tools (shell, files, computer use) unless "
-            "slack.enable_tool_filter is on. Other workspaces stay denied."
+            f"Every full member of {info['team_name']} can now talk to the bot "
+            "(not guests, Slack Connect users or bots). What they write is "
+            "untrusted: steps it leads to wait for the owner's approval. "
+            "Other workspaces stay denied."
         )
     else:
         _ok(
@@ -374,8 +393,9 @@ def _run_slack_setup() -> int:
         _info(_dim("Flip slack.enable_tool_filter to false in ~/.freyja/gateway.yaml"))
         _info(_dim("to give the agent the full toolset over Slack."))
     else:
-        _info("Tool surface for Slack-routed sessions (filter OFF — full access):")
+        _info("Tool surface for Slack-routed sessions (filter OFF):")
         _info(_green("  ✓ All tools available  ") + _dim("(same as desktop: bash, computer-use, browser, write, memory, sub-agents)"))
+        _info(_dim("  Each step above the low tier waits for the owner's Approve on a Slack card."))
         print()
         _info(_dim("Flip slack.enable_tool_filter to true in ~/.freyja/gateway.yaml"))
         _info(_dim("to keep Slack sessions to a short list: no shell, computer use or browser."))

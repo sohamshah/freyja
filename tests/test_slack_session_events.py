@@ -152,7 +152,7 @@ def test_approval_post_suspends_the_session(tmp_path):
 
     client.chat_postMessage = post
     res = asyncio.run(a.send_approval_request(
-        "D1", "req1", tool_name="bash", command_preview="rm -rf x", reason="destructive", thread_id="1.1",
+        "D1", "req1", blocks=[], text="Approval needed: bash", thread_id="1.1",
     ))
     assert res.ok
     assert [c for c in client.calls if c[0] == "setStatus"][-1][1]["status"] == "suspended"

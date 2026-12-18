@@ -4166,6 +4166,17 @@ def build_provider(model_id: str, thinking_level: str = "auto") -> Any:
 # ─── Desktop permission handler ────────────────────────────────────────────
 
 
+#: The tool call a permission prompt is about: ``(tool name, arguments)`` as
+#: the tool receives them. Set by the tracing registry around each call, so
+#: a ``permission_request`` event names exactly what would run, not only the
+#: model's description of it. The Slack approval card shows these.
+import contextvars as _contextvars
+
+CURRENT_TOOL_CALL: "_contextvars.ContextVar[tuple[str, dict[str, Any]] | None]" = (
+    _contextvars.ContextVar("freyja_current_tool_call", default=None)
+)
+
+
 class DesktopPermissionHandler:
     """Async-native permission handler that round-trips requests to the UI.
 
@@ -4193,6 +4204,11 @@ class DesktopPermissionHandler:
         tier = initial_tier or os.environ.get("FREYJA_PERMISSION_AUTO", "low")
         self._auto_approve = _parse_auto_approve(tier)
         self._timeout_sec: float = self.DEFAULT_TIMEOUT_SEC
+        # True while the session's context holds content from someone other
+        # than its owner (a Slack thread with other people in it). Then only
+        # LOW auto-approves, whatever the tier: yolo included. The gateway
+        # sets it through the session (see _BridgeSession.untrusted_content).
+        self.is_untrusted: "Callable[[], bool]" = lambda: False
 
     def set_policy(self, tier: str) -> None:
         self._auto_approve = _parse_auto_approve(tier)
@@ -4215,8 +4231,16 @@ class DesktopPermissionHandler:
         except Exception:
             resolved_level = PermissionLevel.MEDIUM
 
-        if resolved_level in self._auto_approve:
+        auto_approve = self._auto_approve
+        try:
+            untrusted = bool(self.is_untrusted())
+        except Exception:  # noqa: BLE001
+            untrusted = True
+        if untrusted:
+            auto_approve = auto_approve & {PermissionLevel.LOW}
+        if resolved_level in auto_approve:
             return HumanResponse(approved=True, response="auto-approved")
+        current_call = CURRENT_TOOL_CALL.get()
 
         async def awaiter() -> HumanResponse:
             request_id = uuid.uuid4().hex
@@ -4236,6 +4260,12 @@ class DesktopPermissionHandler:
                     "reason": reason or "",
                     "details": details or "",
                     "timeoutSec": timeout_sec,
+                    "untrusted": untrusted,
+                    **(
+                        {"toolName": current_call[0], "arguments": current_call[1]}
+                        if current_call is not None
+                        else {}
+                    ),
                 }
             )
             # Hard timeout: a permission_request that no consumer answers must
@@ -4324,6 +4354,13 @@ def _is_gateway_session_id(session_id: str) -> bool:
     # avoid matching ids like ``freyja:foo`` that aren't gateway-shaped.
     rest = session_id[len("freyja:") :]
     return ":" in rest and len(rest.split(":", 1)[0]) > 0
+
+
+def gateway_permission_tier() -> str:
+    """The permission tier of a chat-gateway session: ``low`` unless the
+    owner set FREYJA_GATEWAY_PERMISSION_AUTO for the gateway process."""
+    tier = (os.environ.get("FREYJA_GATEWAY_PERMISSION_AUTO") or "").strip().lower()
+    return tier if tier in {"none", "low", "medium", "high", "yolo"} else "low"
 
 
 def _parse_auto_approve(value: str) -> set:
@@ -4730,6 +4767,7 @@ def _new_tracing_registry(
         # leaving it would let the child's bash yield to the PARENT's
         # operator and memo the parent's inbox.
         ctx_token = CURRENT_TOOL_CONTEXT.set(tool_context)
+        call_token = CURRENT_TOOL_CALL.set((tool_name, tool_args))
         nested = bool(tool_id) and tool_id in open_ids
         if tool_id and not nested:
             open_ids.add(tool_id)
@@ -4774,6 +4812,7 @@ def _new_tracing_registry(
             raise
         finally:
             CURRENT_TOOL_CONTEXT.reset(ctx_token)
+            CURRENT_TOOL_CALL.reset(call_token)
             if not nested:
                 open_ids.discard(tool_id)
 
@@ -5148,30 +5187,28 @@ class _BridgeSession:
         from bridge.tools.image_store import SessionImageStore
         self.image_store = SessionImageStore()
         self.permission_handler: DesktopPermissionHandler | None = None
+        # Set once content from someone other than the owner enters this
+        # session (see untrusted_content); kept until the session resets.
+        self._untrusted_content = False
         # Track the effective permission tier for this session independently
         # of the handler, so a `set_permission_policy` that arrives before
         # initialize() still takes effect when the handler is finally built.
         #
         # Gateway-routed sessions (id starts with ``freyja:<platform>:``)
-        # run yolo: every permission level auto-approves, DANGEROUS
-        # included. Rationale is operator intent — when you message Freyja
-        # from Slack you are usually away from the desk, and a prompt that
-        # waits on a Block Kit click is a turn that stalls for as long as
-        # it takes you to look at your phone (10 min, then it hard-denies).
+        # run at the ``low`` tier: a step above LOW waits for the owner's
+        # Approve on a Slack card (bridge/gateway/permission_listener.py),
+        # and no answer within the timeout is a deny. The owner can opt
+        # out per launch with FREYJA_GATEWAY_PERMISSION_AUTO
+        # (none|low|medium|high|yolo); the gateway logs a warning at start
+        # when it is above low. A turn whose context holds anyone else's
+        # content auto-approves LOW only, whatever the tier
+        # (untrusted_content below).
         #
-        # Note what this does NOT cover: skill promotion is not a
-        # permission-tier decision at all. Candidates travel a separate
-        # ``skill_candidate`` → operator promote/discard flow (see
-        # bridge/knowledge/learning/confirmation.py and the gateway's
-        # permission_listener), so nothing here can auto-publish a skill.
-        # tests/test_gateway_permissions.py pins both halves of that.
-        #
-        # Override per-launch with FREYJA_GATEWAY_PERMISSION_AUTO
-        # (none|low|medium|high|yolo) to get prompts back.
+        # Skill promotion is not a permission-tier decision at all.
+        # Candidates travel a separate ``skill_candidate`` → owner
+        # promote/discard flow, so nothing here can auto-publish a skill.
         if _is_gateway_session_id(session_id):
-            self.permission_tier: str = os.environ.get(
-                "FREYJA_GATEWAY_PERMISSION_AUTO", "yolo"
-            )
+            self.permission_tier: str = gateway_permission_tier()
         else:
             self.permission_tier = state.permission_tier
         self.current_tool_id: str | None = None
@@ -5449,6 +5486,32 @@ class _BridgeSession:
 
         return frozenset(tools_allowed_for_gateway(self.tool_filter))
 
+    @property
+    def untrusted_content(self) -> bool:
+        """True once content from someone other than the owner (another
+        Slack member, a guest, a Slack Connect user, a bot or an app) has
+        entered this session's context. It stays in the transcript, so the
+        flag stays too, in the session metadata, until the session resets.
+        While it is set, only LOW auto-approves (DesktopPermissionHandler)
+        and the gateway gate asks for any tool off the untrusted-safe list
+        (bridge/gateway/capabilities.py)."""
+        if self._untrusted_content:
+            return True
+        meta = getattr(self.session, "metadata", None)
+        return isinstance(meta, dict) and bool(meta.get("untrusted_content"))
+
+    def mark_untrusted_content(self) -> None:
+        self._untrusted_content = True
+        meta = getattr(self.session, "metadata", None)
+        if isinstance(meta, dict):
+            meta["untrusted_content"] = True
+
+    def clear_untrusted_content(self) -> None:
+        self._untrusted_content = False
+        meta = getattr(self.session, "metadata", None)
+        if isinstance(meta, dict):
+            meta.pop("untrusted_content", None)
+
     async def initialize(self) -> None:
         """Lazily build the runner + tool registry for this session."""
         if self.runner is not None or (
@@ -5530,6 +5593,7 @@ class _BridgeSession:
             session_id=self.id,
             initial_tier=self.permission_tier,
         )
+        self.permission_handler.is_untrusted = lambda: self.untrusted_content
         self.artifact_store.ensure()
         self.memory_store = MemoryStore(Path(self.workspace))
         self.skill_store = SkillStore(Path(self.workspace))

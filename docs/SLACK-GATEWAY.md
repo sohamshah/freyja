@@ -181,7 +181,7 @@ What Freyja has that the Slack gateway can plug into:
 - **Streaming infrastructure** — `AsyncAgentRunner` emits `text_delta`, `thinking_delta`, `tool_use_start` stream events. The gateway adapter just needs to consume these and translate to Slack `chat.update` calls.
 - **Sub-agents, judge, calibrator, memory, skills** — all reusable from any session, regardless of the input source.
 - **Coordination strategies** (`bus`, `goal`, `kanban`, `isolated`) — also session-scoped; each Slack session gets to pick one.
-- **Permission tiers** (`_parse_auto_approve` in `bridge/freyja_bridge.py`) — coarse but functional. A Slack session runs at `yolo`, so nothing prompts; `FREYJA_GATEWAY_PERMISSION_AUTO` in the gateway's environment sets another tier (see Step 6 in section 5).
+- **Permission tiers** (`_parse_auto_approve` in `bridge/freyja_bridge.py`) — coarse but functional. A Slack session runs at `low`, so a step above LOW waits for the owner's approval card; `FREYJA_GATEWAY_PERMISSION_AUTO` in the gateway's environment sets another tier (see section 15).
 - **Tool registry** — `bridge/tools/registry.py`; supports tool include/exclude per session.
 
 What Freyja DOESN'T have:
@@ -481,9 +481,9 @@ The wizard asks for the Slack user ids this workspace lets in, or `"*"` for ever
 > Flip slack.enable_tool_filter to true in ~/.freyja/gateway.yaml
 > to keep Slack sessions to a short list: no shell, computer use or browser.
 
-Two settings decide this. `slack.enable_tool_filter` is `false` by default (`bridge/gateway/config.py`), so a Slack session gets the same tools as the desktop. A gateway session also runs at the `yolo` permission tier (`_BridgeSession.__init__` in `bridge/freyja_bridge.py`), so every permission level, `DANGEROUS` included, is approved without a prompt. Set `FREYJA_GATEWAY_PERMISSION_AUTO` (`none`, `low`, `medium`, `high` or `yolo`) in the gateway's environment to get prompts back. So everyone on the allowlist can run shell commands, write files, and use computer use and the browser on the operator's Mac. `/perms` in Slack shows the current tool surface.
+Two settings decide this. `slack.enable_tool_filter` is `false` by default (`bridge/gateway/config.py`), so a Slack session has the same tools as the desktop. A gateway session runs at the `low` permission tier, so every step above LOW waits for the owner's Approve on a Slack card, and no answer within ten minutes is a deny. Section 15 describes the owner, the cards and the `FREYJA_GATEWAY_PERMISSION_AUTO` opt-out. `/perms` in Slack shows the current tool surface.
 
-With `slack.enable_tool_filter: true`, a Slack session gets only the tools in `SLACK_TOOL_ALLOWLIST` (`bridge/gateway/capabilities.py`): file reads, writes, web search, sub-agents, skills, memory and schedules, but no shell, computer use or browser. `write_file`, `edit_file` and `edit_json` write only inside the session's project output directory (`~/.freyja/projects/<session>`), so `gateway.yaml`, job files, shell rc files and the source tree stay out of reach. `memory` lists and shows memories but does not record, change or delete them, because every later session reads them, desktop sessions with every tool included. No MCP tool is on the list, and `tool_search` and `call_tool` reach only the listed tools. The session's sub-agents get only these tools too, so they have no `talk` to reach other sessions. A job made with `schedule` keeps the filter: its runs get the same tools, and it runs only in a new session, its own job session or the thread it was made in. `schedule` changes, pauses, removes and runs only jobs made under the filter, so a desktop job stays out of reach, and it can lower a job's permission tier but not raise it. A job made from Slack that records no filter, such as one made before jobs recorded it, cannot say whether the filter was on when it was made, so it runs under the filter while the filter is on. The setting applies to Slack sessions created after the change. If `gateway.yaml` cannot be read or parsed, the filter is on, and the gateway log says so. The permission tier stays `yolo` either way.
+With `slack.enable_tool_filter: true`, a Slack session gets only the tools in `SLACK_TOOL_ALLOWLIST` (`bridge/gateway/capabilities.py`): file reads, writes, web search, sub-agents, skills, memory and schedules, but no shell, computer use or browser. `write_file`, `edit_file` and `edit_json` write only inside the session's project output directory (`~/.freyja/projects/<session>`), so `gateway.yaml`, job files, shell rc files and the source tree stay out of reach. `memory` lists and shows memories but does not record, change or delete them, because every later session reads them, desktop sessions with every tool included. No MCP tool is on the list, and `tool_search` and `call_tool` reach only the listed tools. The session's sub-agents get only these tools too, so they have no `talk` to reach other sessions. A job made with `schedule` keeps the filter: its runs get the same tools, and it runs only in a new session, its own job session or the thread it was made in. `schedule` changes, pauses, removes and runs only jobs made under the filter, so a desktop job stays out of reach, and it can lower a job's permission tier but not raise it. A job made from Slack that records no filter, such as one made before jobs recorded it, cannot say whether the filter was on when it was made, so it runs under the filter while the filter is on. The setting applies to Slack sessions created after the change. If `gateway.yaml` cannot be read or parsed, the filter is on, and the gateway log says so. The permission tier is `low` either way.
 
 ### Step 7 — Install gateway daemon
 
@@ -644,7 +644,11 @@ slack:
   # Workspace (team) id → the Slack user ids Freyja answers there.
   allowed_user_ids:
     T012345: [U012ABCDEF]          # explicit ids, usually just your own
-    # T067890: ["*"]               # every member of that workspace, with full tools
+    # T067890: ["*"]               # every full member of that workspace
+  # The one person whose messages are trusted and whose click approves a
+  # step. Unset: the only explicit id in that workspace's allowlist.
+  owner_user_ids:
+    T012345: U012ABCDEF
   enforce_workspace_allowlist: true  # kept so old files load; false no longer opens anything
   mention_required_in_channels: true
   reply_in_thread: true
@@ -841,6 +845,7 @@ That last criterion is the real one. If the demo doesn't make people lean in, we
 - 2026-10-27: Section 14: the notice before a slow reply reads the runner's context outlook and says "Compacting" only when the runner will compact. A restore compaction reports failure and gets a deadline that grows with the transcript.
 - 2026-11-06: Section 7.2 shows the `gateway.yaml` the gateway reads today. The allowlist takes explicit user ids per workspace, or `"*"` to open one; the old sketch's `allowed_user_ids: []` lets nobody in.
 - 2026-11-06: Section 5 Step 6 describes what the wizard does today. The tool filter is off by default and gateway sessions run at the `yolo` tier, so everyone on the allowlist gets the full toolset with no approval prompts; the old step described a restricted default that the code never had.
+- 2026-12-18: Section 15 added. Gateway sessions run at the `low` tier and ask the owner through Slack approval cards that show the exact tool call; only the owner's click on that card counts. The unused regex gate in `approval.py` is gone.
 
 ## 14. The agent session surface (October 2026)
 
@@ -867,3 +872,19 @@ Restart-proof bindings. The mention gating sets (threads the bot joined, message
 Widgets. The `slack_widget` tool (`bridge/tools/slack_widget_tool.py`) builds data tables, charts (pie, bar, area, line), cards and carousels, collapsible containers, markdown blocks and video embeds through `bridge/gateway/slack_blocks.py`, which validates against Slack's limits, and puts them into the live message where the agent called it.
 
 Code channels. The `code_channel` tool (`bridge/tools/code_channel_tool.py`) opens a Slack Code channel for a multi-step job, sets diff, HTML, Block Kit, canvas and pull request views, the context bar, the channel's slash commands and the session status, and archives it with a summary posted back to the origin thread. Messages in a code channel route to the session `freyja:slack:<team>:code:<channel>` with no mention. The workspace must have Slack Code turned on; the probe on 2026-10-20 answered `feature_disabled`, so the tool is unit tested and the live path waits on that switch.
+
+## 15. Trust and approvals (December 2026)
+
+Until December 2026 a Slack turn ran at the `yolo` tier with every tool, so anyone on the allowlist could make Freyja run shell commands on the owner's Mac without a prompt. This section describes what replaced that.
+
+The owner. Each workspace has one owner, the person whose messages are trusted and whose click approves a step. `slack.owner_user_ids` in `gateway.yaml` names the owner per workspace. When it is not set, the only explicit user id in that workspace's allowlist is the owner, which covers the usual setup of "just your own id". With `"*"` alone, or several ids and no `owner_user_ids`, there is no owner: no message is trusted and no step can be approved from Slack, so every step above LOW is denied. The gateway logs a warning at start for each workspace without an owner.
+
+The permission tier. A gateway session runs at the `low` tier (`gateway_permission_tier` in `bridge/freyja_bridge.py`). LOW steps run without asking. Every other step waits for the owner. `FREYJA_GATEWAY_PERMISSION_AUTO` (`none`, `low`, `medium`, `high` or `yolo`) in the gateway's environment is the opt-out. The gateway honours it and logs a warning at start when it is above `low`.
+
+Approval cards. A step that needs approval goes through the same `DesktopPermissionHandler` as on the desktop. Its `permission_request` event names the tool and the exact arguments it would run with (`CURRENT_TOOL_CALL`, set by the tracing registry around each call), not only the model's description. `SlackPermissionListener` (`bridge/gateway/permission_listener.py`) turns the event into a Block Kit card (`approval.card_blocks`) that shows the arguments verbatim in preformatted blocks, with the model's description marked as unchecked, and Approve and Deny buttons. A request too long to show in full (over about 28,000 characters) shows its start, says so, and offers Deny only. The card goes to the owner:
+
+- In the thread, when the session is the owner's own 1:1 DM with Freyja.
+- As a DM to the owner (`conversations.open`) in every other case: a channel, a group DM, a code channel, or another member's DM. The thread gets a short note that approval is pending, without the command.
+
+`bridge/gateway/approval.py` binds each request to the workspace, the owner's user id and, once posted, the card's channel and message ts. A click settles it only when it comes from that owner, on that card, before the deadline (`answer_from_slack`). Anyone else's click changes nothing, and they are told privately that only the owner can answer. The deadline is the handler's timeout, `FREYJA_PERMISSION_TIMEOUT_SEC`, 600 s by default. No answer by then is a deny, and the card is replaced with a note that it expired. The desktop app can answer the same request; the card then says so. Skill candidate cards (Promote, Discard) also count only the owner's click, because a promoted skill loads in every later session.
+

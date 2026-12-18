@@ -640,10 +640,9 @@ class SlackAdapter:
             )
             await self._handle_slash_command(command)
 
-        # Interactive Block Kit button handlers for the destructive-
-        # command approval prompt. Both handlers atomically resolve
-        # the pending Future via ``approval.resolve_approval`` (first
-        # call wins — subsequent double-clicks are no-ops).
+        # Approve / Deny on an approval card. Both settle the request
+        # through ``approval.answer_from_slack``, which counts only the
+        # owner's click on that card (first click wins).
         @self._app.action("freyja_approve")
         async def _on_approve(ack, body, respond):
             await ack()
@@ -709,17 +708,23 @@ class SlackAdapter:
         async def _on_card_link(ack):
             await ack()
 
-    async def _click_allowed(self, body: dict[str, Any], respond: Any) -> bool:
+    async def _click_allowed(
+        self, body: dict[str, Any], respond: Any, *, owner_only: bool = False,
+    ) -> bool:
         """A card's button is as privileged as a message or a slash
-        command, so the clicker passes the same allowlist. The cards post
-        in the session's chat, where everyone in the channel sees them:
-        anyone else is told so privately, and the card keeps its buttons."""
+        command, so the clicker passes the same allowlist, or must be the
+        owner with ``owner_only``. The cards post in the session's chat,
+        where everyone in the channel sees them: anyone else is told so
+        privately, and the card keeps its buttons."""
         user = body.get("user") or {}
         user_id = str(user.get("id") or "")
         team_id = str((body.get("team") or {}).get("id") or user.get("team_id") or "")
         # The clicker's own workspace, so "*" never admits a Slack Connect user.
         user_team = str(user.get("team_id") or "") or None
-        if self.slack_config.user_allowed(team_id, user_id, user_team):
+        if owner_only:
+            if (user_team in (None, team_id)) and self.slack_config.is_owner(team_id, user_id):
+                return True
+        elif self.slack_config.user_allowed(team_id, user_id, user_team):
             return True
         logger.info(
             "[slack] ignoring a card click from team=%s user=%s — not in allowlist",
@@ -745,8 +750,9 @@ class SlackAdapter:
         """Operator clicked Promote/Discard on a drafter candidate. We
         invoke the confirmation module directly here (we're inside the
         daemon process — confirmation.promote/discard write to disk and
-        emit the resolution event)."""
-        if not await self._click_allowed(body, respond):
+        emit the resolution event). A promoted skill loads in every later
+        session, so only the owner's click counts."""
+        if not await self._click_allowed(body, respond, owner_only=True):
             return
         actions = body.get("actions") or []
         candidate_id = ""
@@ -839,52 +845,57 @@ class SlackAdapter:
         *,
         approved: bool,
     ) -> None:
-        # Approving runs what the agent asked to (bash, an MCP tool).
-        if not await self._click_allowed(body, respond):
-            return
+        """Approve or Deny on an approval card. Approving runs what the
+        agent asked to (bash, a file write, an MCP tool), so only the owner
+        named on the request counts, and only on the card it was posted
+        as. Anyone else is told privately and the card keeps its buttons."""
+        from bridge.gateway import approval
+
+        user = body.get("user") or {}
+        user_id = str(user.get("id") or "")
+        team_id = str(user.get("team_id") or (body.get("team") or {}).get("id") or "")
+        channel = str((body.get("channel") or {}).get("id") or "")
+        message_ts = str((body.get("message") or {}).get("ts") or "")
         actions = body.get("actions") or []
-        request_id = ""
-        if actions:
-            request_id = str(actions[0].get("value") or "")
-        user_id = str((body.get("user") or {}).get("id") or "")
-        from bridge.gateway.approval import resolve_approval
-        # Resolve the pending Future. If the request is unknown or
-        # already resolved (operator double-clicked), bail without
-        # touching the message.
-        if not request_id or not resolve_approval(request_id, approved):
-            logger.debug(
-                "approval click for unknown/resolved request %s — ignoring",
-                request_id,
+        request_id = str(actions[0].get("value") or "") if actions else ""
+        outcome = approval.answer_from_slack(
+            request_id,
+            user_id=user_id,
+            team_id=team_id,
+            channel=channel,
+            message_ts=message_ts,
+            approved=approved,
+        )
+        if outcome in (approval.NOT_OWNER, approval.WRONG_CARD) or (
+            outcome == approval.UNKNOWN and not self.slack_config.is_owner(team_id, user_id)
+        ):
+            logger.info(
+                "[slack] approval click from team=%s user=%s refused (%s)",
+                team_id, user_id, outcome,
             )
+            try:
+                await respond(
+                    response_type="ephemeral",
+                    replace_original=False,
+                    text="Only Freyja's owner can answer this.",
+                )
+            except Exception:  # noqa: BLE001
+                logger.debug("[slack] refused click notice failed", exc_info=True)
             return
-        # The operator answered; the turn is working again.
-        try:
-            channel = str((body.get("channel") or {}).get("id") or "")
-            msg = body.get("message") or {}
-            thread_ts = str(msg.get("thread_ts") or msg.get("ts") or "")
-            if channel:
-                await self.set_session_status(channel, thread_id=thread_ts or None, status="processing")
-        except Exception:  # noqa: BLE001
-            logger.debug("[slack] status after approval click failed", exc_info=True)
-        # Replace the buttons with a static confirmation block so the
-        # operator can't click again and we leave an audit trail.
-        verb = "approved" if approved else "denied"
-        icon = "✅" if approved else "❌"
+        if outcome == approval.ANSWERED:
+            verb = "approved" if approved else "denied"
+            icon = ":white_check_mark:" if approved else ":x:"
+            text = f"{icon} *{verb}* by <@{user_id}>"
+        elif outcome == approval.EXPIRED:
+            text = ":hourglass: This request expired, so it was denied."
+        else:
+            text = "This request is no longer open."
+        # Replace the buttons so nobody can click again, and leave a trail.
         try:
             await respond(
                 replace_original=True,
-                text=f"{verb} by <@{user_id}>",
-                blocks=[
-                    {
-                        "type": "context",
-                        "elements": [
-                            {
-                                "type": "mrkdwn",
-                                "text": f"{icon} *{verb}* by <@{user_id}>",
-                            }
-                        ],
-                    }
-                ],
+                text=text,
+                blocks=approval.closed_card_blocks(text),
             )
         except Exception:  # noqa: BLE001
             logger.exception("approval respond failed")
@@ -3071,84 +3082,61 @@ class SlackAdapter:
                 out.append(normalized)
         return out
 
+    async def open_dm(self, user_id: str, team_id: str | None = None) -> str | None:
+        """The id of the bot's DM with ``user_id`` (conversations.open), or
+        None when Slack refuses. Approval cards for a shared thread go here."""
+        client = self._get_client("", team_id)
+        if client is None or not user_id:
+            return None
+        try:
+            res = await client.conversations_open(users=user_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[slack] conversations.open failed: %s", _slack_error(exc))
+            return None
+        channel = (res.get("channel") or {}).get("id") if res else None
+        return str(channel) if channel else None
+
     async def send_approval_request(
         self,
         chat_id: str,
         request_id: str,
         *,
-        tool_name: str,
-        command_preview: str,
-        reason: str,
+        blocks: list[dict[str, Any]],
+        text: str,
         thread_id: str | None = None,
+        status_chat_id: str | None = None,
+        status_thread_id: str | None = None,
     ) -> SendResult:
-        """Post a Block Kit message with Approve / Deny buttons for a
-        destructive tool call. ``request_id`` is the key that the
-        action handler uses to resolve the pending Future."""
+        """Post an approval card (built by ``approval.card_blocks``) and mark
+        the session it is for as waiting. ``status_chat_id`` and
+        ``status_thread_id`` name that session's thread when the card goes
+        to the owner's DM instead."""
         if not self._app:
             return SendResult(ok=False, error="not connected")
         client = self._get_client(chat_id)
         if client is None:
             return SendResult(ok=False, error=f"no client for chat {chat_id}")
-        # Slack section text max ~3000 chars. Trim the preview if huge
-        # — the operator is mainly looking at the leading verb and
-        # path, not the entire piped chain.
-        preview = command_preview if len(command_preview) <= 2500 else command_preview[:2500] + "…"
-        blocks: list[dict[str, Any]] = [
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": (
-                        f"⚠️ *Approve `{tool_name}`?*  "
-                        f"_{reason}_"
-                    ),
-                },
-            },
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": f"```\n{preview}\n```",
-                },
-            },
-            {
-                "type": "actions",
-                "block_id": f"freyja_approval_{request_id[:16]}",
-                "elements": [
-                    {
-                        "type": "button",
-                        "action_id": "freyja_approve",
-                        "text": {"type": "plain_text", "text": "Approve"},
-                        "style": "primary",
-                        "value": request_id,
-                    },
-                    {
-                        "type": "button",
-                        "action_id": "freyja_deny",
-                        "text": {"type": "plain_text", "text": "Deny"},
-                        "style": "danger",
-                        "value": request_id,
-                    },
-                ],
-            },
-        ]
         kwargs: dict[str, Any] = {
             "channel": chat_id,
-            # Fallback text for notification surfaces that don't render
-            # blocks (mobile lock-screen previews, etc.).
-            "text": f"Approval needed for {tool_name}: {reason}",
+            "text": text,
             "blocks": blocks,
+            "unfurl_links": False,
+            "unfurl_media": False,
         }
         if thread_id:
             kwargs["thread_ts"] = thread_id
         try:
             result = await client.chat_postMessage(**kwargs)
         except Exception as exc:  # noqa: BLE001
-            logger.exception("[slack] send_approval_request failed: %s", exc)
-            return SendResult(ok=False, error=str(exc))
-        # The session is waiting on the operator; Slack renders
-        # `suspended` as exactly that. The click handler sets it back.
-        await self.set_session_status(chat_id, thread_id=thread_id, status="suspended")
+            logger.warning("[slack] send_approval_request failed: %s", _slack_error(exc))
+            return SendResult(ok=False, error=_slack_error(exc))
+        # The session is waiting on the owner; Slack renders `suspended` as
+        # exactly that. The listener sets it back once the request settles.
+        await self.set_session_status(
+            status_chat_id or chat_id,
+            thread_id=status_thread_id if status_chat_id else thread_id,
+            status="suspended",
+        )
         return SendResult(
             ok=True,
             message_id=result.get("ts"),

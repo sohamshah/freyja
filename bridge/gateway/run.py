@@ -533,6 +533,33 @@ def _render_non_media_attachments(
     return "\n".join(lines)
 
 
+def _warn_about_trust_settings(cfg: Any) -> None:
+    """Log what makes Slack less safe than the default, once at start: a
+    permission tier above ``low``, and a workspace with no owner (no one
+    can approve a step there, and no one's messages are trusted)."""
+    from bridge.freyja_bridge import gateway_permission_tier
+
+    slack = getattr(cfg, "slack", None)
+    tier = gateway_permission_tier()
+    if tier not in {"low", "none"}:
+        logger.warning(
+            "FREYJA_GATEWAY_PERMISSION_AUTO=%s: Slack sessions auto-approve "
+            "steps up to %s without asking the owner. Turns that hold anyone "
+            "else's content still ask for everything above low. Unset it to "
+            "get approval cards back.", tier, tier,
+        )
+    if slack is None:
+        return
+    for team in slack.allowed_user_ids:
+        if not slack.owner_for(team):
+            logger.warning(
+                "slack: workspace %s has no owner, so every message there is "
+                "untrusted and no step can be approved from Slack. Set "
+                "slack.owner_user_ids.%s to your user id in gateway.yaml.",
+                team, team,
+            )
+
+
 class GatewayDaemon:
     """Top-level daemon coordinator. One instance per process."""
 
@@ -1956,6 +1983,7 @@ class GatewayDaemon:
         return True
 
     async def _render_perms(self, message: IncomingMessage) -> str:
+        from bridge.freyja_bridge import gateway_permission_tier
         from bridge.gateway.capabilities import (
             gateway_filter_enabled,
             tools_allowed_for_gateway,
@@ -1964,9 +1992,11 @@ class GatewayDaemon:
         if not gateway_filter_enabled(platform):
             return (
                 "*Slack agent permissions*\n"
-                "Full tool surface — same as the desktop app. "
-                "Bash, computer-use, browser, file write, memory mutations, "
-                "image generation, sub-agents are all available.\n"
+                "Same tools as the desktop app, at the "
+                f"`{gateway_permission_tier()}` permission tier: a step above "
+                "it waits for the owner's Approve on a card, and no answer in "
+                "ten minutes is a deny. A thread with anyone else's messages "
+                "asks for more steps.\n"
                 "\n"
                 "_To restrict_, set `slack.enable_tool_filter: true` in "
                 "`~/.freyja/gateway.yaml` and restart the gateway "
@@ -2930,6 +2960,7 @@ class GatewayDaemon:
         _load_env_into_os_environ()
 
         cfg = GatewayConfig.load()
+        _warn_about_trust_settings(cfg)
         workspace = os.environ.get("FREYJA_WORKSPACE") or str(Path.home())
         default_model = os.environ.get("FREYJA_MODEL") or cfg.default_model
         self.state = _BridgeState(
@@ -2998,10 +3029,10 @@ class GatewayDaemon:
         ok = await adapter.connect(self._on_inbound, listen=listen)
         if ok:
             self.adapters.append(adapter)
-            # Register with the destructive-command approval module
-            # so the bridge's tool wrapper can route approval prompts
-            # to this adapter. Done after connect succeeds — no point
-            # registering a dead adapter.
+            # Register the live adapter so the gateway tools
+            # (send_attachment, slack_widget, code_channel) can reach it.
+            # Done after connect succeeds — no point registering a dead
+            # adapter.
             try:
                 from bridge.gateway.approval import register_approval_adapter
                 register_approval_adapter(Platform.SLACK.value, adapter)
@@ -3639,9 +3670,8 @@ class GatewayDaemon:
     def _on_permission_response(self, cmd: dict[str, Any]) -> None:
         """Resolve a per-session ``DesktopPermissionHandler`` future.
 
-        Sent by the desktop renderer when the operator clicks
-        approve/deny on the permission modal that appears for a
-        gateway-routed session.
+        Sent by the desktop app when the owner clicks approve/deny on the
+        permission modal that appears for a gateway-routed session.
 
         Schema:
           { "type": "permission_response",
@@ -3650,11 +3680,9 @@ class GatewayDaemon:
             "approved": bool,
             "response": "optional human note" }
 
-        We look up the session by id (any platform — not Slack-specific)
-        and resolve via the handler's ``.resolve`` method. Falls back to
-        ``approval.resolve_approval`` so the same desktop click can also
-        settle a Slack-originated destructive-tool prompt. Idempotent —
-        a re-issued response on an already-resolved request is a no-op.
+        The request is answered through the approval registry when it has
+        a Slack card (so the card closes), else through the session's
+        handler. Idempotent: a response for a settled request is a no-op.
         """
         session_id = str(cmd.get("sessionId") or "")
         request_id = str(cmd.get("requestId") or "")
@@ -3663,30 +3691,20 @@ class GatewayDaemon:
         if not request_id:
             logger.warning("control: permission_response missing requestId")
             return
+        from bridge.gateway import approval
+
         resolved = False
-        if session_id and self.state is not None:
+        if approval.get_request(request_id) is not None:
+            resolved = approval.answer_from_desktop(request_id, approved)
+        elif session_id and self.state is not None:
             sessions = getattr(self.state, "sessions", {}) or {}
             sess = sessions.get(session_id)
-            if sess is not None:
-                handler = getattr(sess, "permission_handler", None)
-                if handler is not None:
-                    try:
-                        resolved = bool(handler.resolve(
-                            request_id, approved, response_text,
-                        ))
-                    except Exception:  # noqa: BLE001
-                        logger.exception(
-                            "control: permission_handler.resolve raised",
-                        )
-        if not resolved:
-            # Fall through to the gateway-wide approval registry — the
-            # request_id might belong to a tool-level destructive prompt,
-            # or to an external resolver registered by a stream consumer.
-            try:
-                from bridge.gateway.approval import resolve_approval
-                resolved = bool(resolve_approval(request_id, approved))
-            except Exception:  # noqa: BLE001
-                logger.exception("control: resolve_approval raised")
+            handler = getattr(sess, "permission_handler", None) if sess else None
+            if handler is not None:
+                try:
+                    resolved = bool(handler.resolve(request_id, approved, response_text))
+                except Exception:  # noqa: BLE001
+                    logger.exception("control: permission_handler.resolve raised")
         if not resolved:
             logger.info(
                 "control: permission_response %s ignored (unknown/already resolved)",
