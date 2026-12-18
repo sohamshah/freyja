@@ -81,10 +81,6 @@
       {
         "from": "python-bundle",
         "to": "python-bundle"
-      },
-      {
-        "from": ".env",
-        "to": ".env"
       }
     ]
   }

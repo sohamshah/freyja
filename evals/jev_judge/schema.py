@@ -11,6 +11,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from engine.redact import redact_sensitive_text  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent
 CASES_DIR = ROOT / "data" / "cases"
 RAW_DIR = ROOT / "data" / "raw"
@@ -89,7 +94,9 @@ def write_cases(cases: list[Case], path: Path) -> None:
     with path.open("w") as fh:
         for c in cases:
             c.validate()
-            fh.write(c.to_json() + "\n")
+            # Cases are built from real sessions, which can hold any key
+            # a tool ever printed. Never write one to disk.
+            fh.write(redact_sensitive_text(c.to_json()) + "\n")
 
 
 def read_cases(path: Path) -> Iterator[Case]:

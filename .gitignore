@@ -65,3 +65,23 @@ trace-*.png
 
 # Video build tooling — local only.
 tools/freyja_anthem/
+
+# Private material that must never reach this public repo.
+# Credentials and service-account files
+*credentials*.json
+*service-account*.json
+*.pem
+*.p12
+id_rsa*
+id_ed25519*
+# Eval data built from real sessions (can hold anything a session saw)
+evals/jev_judge/data/cases/
+evals/jev_judge/results/
+# Local notes, reviews and scratch pages
+/MEMORY.md
+/NOTES.md
+/PR_DESCRIPTION.md
+/index.html
+/reports/
+/dist-native/
+/.playwright-mcp/

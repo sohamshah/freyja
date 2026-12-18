@@ -106,6 +106,23 @@ exports.default = async function afterPack(context) {
   const entInherit = path.resolve(__dirname, '..', 'build', 'entitlements.mac.inherit.plist')
   const entMain = path.resolve(__dirname, '..', 'build', 'entitlements.mac.plist')
 
+  // ── 0. Refuse to ship secrets ─────────────────────────────────────
+  // The app once bundled the repo's .env, so every build carried every
+  // key in a world-readable file. Keys live in ~/.freyja/.env only.
+  const secretName = /^(\.env(\..*)?|.*credentials.*\.json|id_(rsa|ed25519|ecdsa))$/i
+  const shipped = []
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, ent.name)
+      if (ent.isDirectory()) walk(p)
+      else if (secretName.test(ent.name) && ent.name !== '.env.example') shipped.push(p)
+    }
+  }
+  walk(resourcesDir)
+  if (shipped.length) {
+    throw new Error(`refusing to package secret-looking files:\n  ${shipped.join('\n  ')}`)
+  }
+
   // ── 1. Sign our bundled binaries (python3, .so, .dylib) ───────────
   const innerBinaries = []
   const pythonBin = path.join(resourcesDir, 'python-bundle', 'bin', 'python3')
