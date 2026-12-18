@@ -177,9 +177,12 @@ EOF
   exit 1
 fi
 
-if [ ! -d node_modules ]; then
-  step "Installing npm deps (first run)"
-  run_step npm install --no-audit --no-fund
+# Reinstall when package-lock.json is newer than the last install, so a
+# pulled Electron or package security bump is what gets packaged. npm ci
+# installs exactly what the lock pins.
+if [ ! -d node_modules ] || [ package-lock.json -nt node_modules/.package-lock.json ]; then
+  step "Installing npm deps (package-lock.json changed)"
+  run_step npm ci --no-audit --no-fund
 fi
 
 # ───── 1. build (the running Freyja is untouched) ────────────────────
