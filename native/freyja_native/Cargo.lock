@@ -70,7 +70,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e58aa60e59d8dbfcc36138f5f18be5f24394d33b38b24f7fd0b1caa33095f22f"
 dependencies = [
  "block-sys",
- "objc2",
+ "objc2 0.5.3",
 ]
 
 [[package]]
@@ -79,7 +79,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2c132eebf10f5cad5289222520a4a058514204aed6d791f1cf4fe8088b82d15f"
 dependencies = [
- "objc2",
+ "objc2 0.5.3",
 ]
 
 [[package]]
@@ -223,7 +223,7 @@ dependencies = [
  "icrate",
  "libc",
  "log",
- "objc2",
+ "objc2 0.5.3",
  "serde",
  "windows",
  "xkbcommon",
@@ -286,7 +286,7 @@ dependencies = [
  "core-graphics 0.24.0",
  "enigo",
  "image",
- "objc2",
+ "objc2 0.6.5",
  "objc2-app-kit",
  "objc2-foundation",
  "pyo3",
@@ -308,7 +308,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3fb69199826926eb864697bddd27f73d9fddcffc004f5733131e15b465e30642"
 dependencies = [
  "block2 0.4.0",
- "objc2",
+ "objc2 0.5.3",
 ]
 
 [[package]]
@@ -414,11 +414,20 @@ checksum = "cdb91bdd390c7ce1a8607f35f3ca7151b65afc0ff5ff3b34fa350f7d7c7e4310"
 
 [[package]]
 name = "objc2"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46a785d4eeff09c14c487497c162e92766fbb3e4059a71840cecc03d9a50b804"
+checksum = "19d5490aaf8f1d7cf7688dfa9b0ce07900e168852c45cd2c03f534dfd27cfd0b"
 dependencies = [
  "objc-sys",
+ "objc2-encode",
+]
+
+[[package]]
+name = "objc2"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08849bbd4767dfae9457696856ae1c84fe4e0281bbe4a7abff2d0e06fb7981f8"
+dependencies = [
  "objc2-encode",
 ]
 
@@ -431,7 +440,7 @@ dependencies = [
  "bitflags 2.11.0",
  "block2 0.5.1",
  "libc",
- "objc2",
+ "objc2 0.5.3",
  "objc2-core-data",
  "objc2-core-image",
  "objc2-foundation",
@@ -446,7 +455,7 @@ checksum = "617fbf49e071c178c0b24c080767db52958f716d9eabdf0890523aeae54773ef"
 dependencies = [
  "bitflags 2.11.0",
  "block2 0.5.1",
- "objc2",
+ "objc2 0.5.3",
  "objc2-foundation",
 ]
 
@@ -457,7 +466,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55260963a527c99f1819c4f8e3b47fe04f9650694ef348ffd2227e8196d34c80"
 dependencies = [
  "block2 0.5.1",
- "objc2",
+ "objc2 0.5.3",
  "objc2-foundation",
  "objc2-metal",
 ]
@@ -477,7 +486,7 @@ dependencies = [
  "bitflags 2.11.0",
  "block2 0.5.1",
  "libc",
- "objc2",
+ "objc2 0.5.3",
 ]
 
 [[package]]
@@ -488,7 +497,7 @@ checksum = "dd0cba1276f6023976a406a14ffa85e1fdd19df6b0f737b063b95f6c8c7aadd6"
 dependencies = [
  "bitflags 2.11.0",
  "block2 0.5.1",
- "objc2",
+ "objc2 0.5.3",
  "objc2-foundation",
 ]
 
@@ -500,7 +509,7 @@ checksum = "e42bee7bff906b14b167da2bac5efe6b6a07e6f7c0a21a7308d40c960242dc7a"
 dependencies = [
  "bitflags 2.11.0",
  "block2 0.5.1",
- "objc2",
+ "objc2 0.5.3",
  "objc2-foundation",
  "objc2-metal",
 ]
