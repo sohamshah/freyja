@@ -24,7 +24,7 @@
 //!   find_ax_element(role, label)    -> Option<Bounds>
 //!
 //! Every binding that calls macOS releases the GIL while it waits
-//! (`py.allow_threads`). Python arguments become Rust values before the
+//! (`py.detach`). Python arguments become Rust values before the
 //! call and the Python result is built after it, so nothing inside touches
 //! a Python object. A capture, a WindowServer query, an app activation or
 //! a long `type_text` that blocks then stalls only the thread that made the
@@ -60,9 +60,9 @@ fn capture_screen(
 ) -> PyResult<Py<PyBytes>> {
     let fmt = capture::ImageFormat::from_str_with_quality(format, quality);
     let bytes = py
-        .allow_threads(|| capture::capture_display(display_id, max_dim, fmt))
+        .detach(|| capture::capture_display(display_id, max_dim, fmt))
         .map_err(err)?;
-    Ok(PyBytes::new_bound(py, &bytes).unbind())
+    Ok(PyBytes::new(py, &bytes).unbind())
 }
 
 #[pyfunction]
@@ -76,17 +76,17 @@ fn capture_window(
 ) -> PyResult<Py<PyBytes>> {
     let fmt = capture::ImageFormat::from_str_with_quality(format, quality);
     let bytes = py
-        .allow_threads(|| capture::capture_window(window_id, max_dim, fmt))
+        .detach(|| capture::capture_window(window_id, max_dim, fmt))
         .map_err(err)?;
-    Ok(PyBytes::new_bound(py, &bytes).unbind())
+    Ok(PyBytes::new(py, &bytes).unbind())
 }
 
 #[pyfunction]
 fn list_displays(py: Python<'_>) -> PyResult<Py<PyList>> {
-    let displays = py.allow_threads(capture::list_displays).map_err(err)?;
-    let list = PyList::empty_bound(py);
+    let displays = py.detach(capture::list_displays).map_err(err)?;
+    let list = PyList::empty(py);
     for d in displays {
-        let dict = PyDict::new_bound(py);
+        let dict = PyDict::new(py);
         dict.set_item("id", d.id)?;
         dict.set_item("width", d.width)?;
         dict.set_item("height", d.height)?;
@@ -107,7 +107,7 @@ static INPUT: Mutex<()> = Mutex::new(());
 
 /// Run an input call with the GIL released and the input lock held.
 fn send_input<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
-    py.allow_threads(|| {
+    py.detach(|| {
         // A panic in an earlier call poisons the lock. It guards no data, so
         // it is taken anyway.
         let _held = INPUT.lock().unwrap_or_else(|e| e.into_inner());
@@ -170,17 +170,17 @@ fn scroll(py: Python<'_>, dx: i32, dy: i32, x: Option<i32>, y: Option<i32>) -> P
 // A read, so it does not wait for the input lock.
 #[pyfunction]
 fn cursor_position(py: Python<'_>) -> PyResult<(i32, i32)> {
-    py.allow_threads(input::cursor_position).map_err(err)
+    py.detach(input::cursor_position).map_err(err)
 }
 
 // ─── Windows ────────────────────────────────────────────────────────────
 
 #[pyfunction]
 fn list_windows(py: Python<'_>) -> PyResult<Py<PyList>> {
-    let infos = py.allow_threads(windows::list_windows).map_err(err)?;
-    let list = PyList::empty_bound(py);
+    let infos = py.detach(windows::list_windows).map_err(err)?;
+    let list = PyList::empty(py);
     for w in infos {
-        let dict = PyDict::new_bound(py);
+        let dict = PyDict::new(py);
         dict.set_item("id", w.id)?;
         dict.set_item("pid", w.pid)?;
         dict.set_item("bundle", w.bundle)?;
@@ -196,10 +196,10 @@ fn list_windows(py: Python<'_>) -> PyResult<Py<PyList>> {
 
 #[pyfunction]
 fn get_frontmost_window(py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
-    let Some(w) = py.allow_threads(windows::get_frontmost_window).map_err(err)? else {
+    let Some(w) = py.detach(windows::get_frontmost_window).map_err(err)? else {
         return Ok(None);
     };
-    let dict = PyDict::new_bound(py);
+    let dict = PyDict::new(py);
     dict.set_item("id", w.id)?;
     dict.set_item("pid", w.pid)?;
     dict.set_item("bundle", w.bundle)?;
@@ -216,13 +216,13 @@ fn get_frontmost_window(py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
 // only its app was activated. Builds before this returned None.
 #[pyfunction]
 fn focus_window(py: Python<'_>, window_id: u32) -> PyResult<bool> {
-    py.allow_threads(|| windows::focus_window(window_id)).map_err(err)
+    py.detach(|| windows::focus_window(window_id)).map_err(err)
 }
 
 #[pyfunction]
 fn focus_app(py: Python<'_>, bundle_id: &str) -> PyResult<()> {
     let bundle_id = bundle_id.to_owned();
-    py.allow_threads(|| windows::focus_app(&bundle_id)).map_err(err)
+    py.detach(|| windows::focus_app(&bundle_id)).map_err(err)
 }
 
 // ─── Accessibility tree ─────────────────────────────────────────────────
@@ -240,7 +240,7 @@ fn read_ax_tree(
     budget_ms: u64,
     max_nodes: usize,
 ) -> PyResult<String> {
-    py.allow_threads(|| ax::read_ax_tree(pid, max_depth, budget_ms, max_nodes))
+    py.detach(|| ax::read_ax_tree(pid, max_depth, budget_ms, max_nodes))
         .map_err(err)
 }
 
@@ -268,7 +268,7 @@ fn read_window_text(
         window_title,
         enable_web,
     };
-    py.allow_threads(|| reader::read_window_text(pid, opts))
+    py.detach(|| reader::read_window_text(pid, opts))
         .map_err(err)
 }
 
@@ -288,7 +288,7 @@ fn ax_press(
     role: &str,
     bounds: (f64, f64, f64, f64),
 ) -> PyResult<bool> {
-    py.allow_threads(|| ax::press_at(pid, x, y, role, bounds))
+    py.detach(|| ax::press_at(pid, x, y, role, bounds))
         .map_err(err)
 }
 
@@ -302,7 +302,7 @@ fn ax_perform(
     bounds: (f64, f64, f64, f64),
     action: &str,
 ) -> PyResult<bool> {
-    py.allow_threads(|| ax::perform_at(pid, x, y, role, bounds, action))
+    py.detach(|| ax::perform_at(pid, x, y, role, bounds, action))
         .map_err(err)
 }
 
@@ -315,7 +315,7 @@ fn find_ax_element(
     label: Option<&str>,
     title: Option<&str>,
 ) -> PyResult<Option<(f64, f64, f64, f64)>> {
-    py.allow_threads(|| ax::find_ax_element(pid, role, label, title))
+    py.detach(|| ax::find_ax_element(pid, role, label, title))
         .map_err(err)
 }
 
@@ -323,22 +323,22 @@ fn find_ax_element(
 // Python wrapper runs one before every input call and every capture.
 #[pyfunction]
 fn check_accessibility_permission(py: Python<'_>) -> PyResult<bool> {
-    Ok(py.allow_threads(ax::check_accessibility_permission))
+    Ok(py.detach(ax::check_accessibility_permission))
 }
 
 #[pyfunction]
 fn prompt_accessibility_permission(py: Python<'_>) -> PyResult<bool> {
-    Ok(py.allow_threads(ax::prompt_accessibility_permission))
+    Ok(py.detach(ax::prompt_accessibility_permission))
 }
 
 #[pyfunction]
 fn check_screen_recording_permission(py: Python<'_>) -> PyResult<bool> {
-    Ok(py.allow_threads(capture::check_screen_recording_permission))
+    Ok(py.detach(capture::check_screen_recording_permission))
 }
 
 #[pyfunction]
 fn prompt_screen_recording_permission(py: Python<'_>) -> PyResult<bool> {
-    Ok(py.allow_threads(capture::prompt_screen_recording_permission))
+    Ok(py.detach(capture::prompt_screen_recording_permission))
 }
 
 /// Entry point — exposes every Python-visible function.

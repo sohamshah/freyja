@@ -10,7 +10,7 @@ name = "freyja_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.22", features = ["extension-module", "abi3-py311"] }
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py311"] }
 enigo = { version = "0.2", features = ["serde"] }
 core-foundation = "0.10"
 core-graphics = "0.24"
@@ -40,7 +40,7 @@ accessibility = "0.2"
 accessibility-sys = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 thiserror = "2"
 
 [profile.release]
