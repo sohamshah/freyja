@@ -2169,9 +2169,10 @@ class GatewayDaemon:
                 await adapter.set_suggested_prompts(chat_id, prompts, title="Try")
         elif tab == "home" and user_id:
             # Any workspace member can open the Home tab, and the status
-            # view lists the operator's sessions, jobs and skills.
+            # view lists the owner's sessions, jobs and skills: the owner's
+            # only.
             config = getattr(adapter, "slack_config", None)
-            if config is not None and config.user_allowed(team_id, user_id):
+            if config is not None and config.is_owner(team_id, user_id):
                 view = await asyncio.to_thread(self._home_view, adapter)
             else:
                 view = _blocks.personal_home_view()

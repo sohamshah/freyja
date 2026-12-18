@@ -655,7 +655,7 @@ slack:
   enable_tool_filter: false        # true limits Slack sessions to SLACK_TOOL_ALLOWLIST
 ```
 
-Everyone on the allowlist gets the same full toolset as the operator (shell, file writes, computer use) unless `enable_tool_filter` is on. So list explicit user ids. `"*"` opens a workspace to every member, and the wizard warns when you choose it. It never lets in a Slack Connect user from another workspace: the gateway checks the author's own team when Slack gives it, and in a channel shared with another organization where Slack does not, only listed ids pass. An empty list lets nobody in, and a workspace that is not in the map is denied. `allowed_user_ids` is a map from workspace id to a list, not a flat list. A flat list names no workspace, so the gateway still starts but lets nobody in, and its log says how to write the setting.
+Everyone on the allowlist can talk to Freyja, but only the owner (`owner_user_ids`, section 15) is trusted, and steps above the `low` tier wait for the owner's approval. `"*"` opens a workspace to every full member, and the wizard warns when you choose it. The gateway checks each user `"*"` admits with `users.info` (cached for an hour) and refuses guests (`is_restricted`, `is_ultra_restricted`), Slack Connect and other external users (`is_stranger`, or a home team that is not the workspace), deleted users, bots and app users. It never lets in a Slack Connect user from another workspace: the gateway checks the author's own team when Slack gives it, and in a channel shared with another organization where Slack does not, only listed ids pass. An empty list lets nobody in, and a workspace that is not in the map is denied. `allowed_user_ids` is a map from workspace id to a list, not a flat list. A flat list names no workspace, so the gateway still starts but lets nobody in, and its log says how to write the setting.
 
 ### 7.3 launchd plist
 
@@ -895,4 +895,6 @@ Untrusted sessions. Content from others stays in the transcript, so a session th
 The prompt. The gateway context block says who sent the message and whether they are the owner, and that others can read the reply in a channel. It no longer claims that only the owner can DM the bot, and it no longer tells the model to ignore an earlier "blocked for safety" reply. If a step comes back denied, the model is told to say so and not to find another way around it.
 
 Protected paths. A write to a protected path (shell startup files, LaunchAgents, git hooks, Freyja's settings and control files) asks in a gateway session at every tier, through the same card, which says so.
+
+Who "*" admits. `"*"` lets in full members of the workspace only (`config.wildcard_member_ok`): the adapter asks `users.info` once an hour per user and refuses guests, Slack Connect users, deleted users, bots and app users. Explicit ids and the owner need no lookup. The Home tab status view and the "what the operator is looking at" context are the owner's only.
 

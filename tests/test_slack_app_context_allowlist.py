@@ -86,9 +86,8 @@ async def test_an_event_with_no_team_is_keyed_by_the_workspace_not_the_bot():
     assert a.describe_app_context("T1", OPERATOR) == "channel C123"
 
 
-async def test_a_slack_connect_user_is_not_cached_under_star():
+async def test_only_the_owners_view_is_cached_under_star():
     a = _adapter(["*"])
     await _context(a, "U0EXTERNAL", team_id="T1", user_team="T9")
-    assert a._app_context == {}
     await _context(a, "U0MEMBER", team_id="T1", user_team="T1")
-    assert list(a._app_context) == [("T1", "U0MEMBER")]
+    assert a._app_context == {}

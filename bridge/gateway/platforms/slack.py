@@ -354,6 +354,9 @@ class SlackAdapter:
         self.on_feedback: Any = None
         self.on_code_channel_command: Any = None
         self._denied_notice_at: dict[str, float] = {}  # user_id → last denial notice
+        # (team_id, user_id) → (full member?, checked at), for users "*"
+        # admits. users.info is asked at most once an hour per user.
+        self._member_cache: dict[tuple[str, str], tuple[bool, float]] = {}
         # Latest `app_context_changed` entities per (team_id, user_id) —
         # what the operator was last looking at. Bounded because it is a
         # convenience cache, not state anything depends on.
@@ -724,7 +727,7 @@ class SlackAdapter:
         if owner_only:
             if (user_team in (None, team_id)) and self.slack_config.is_owner(team_id, user_id):
                 return True
-        elif self.slack_config.user_allowed(team_id, user_id, user_team):
+        elif await self._allowed(team_id, user_id, user_team):
             return True
         logger.info(
             "[slack] ignoring a card click from team=%s user=%s — not in allowlist",
@@ -1215,9 +1218,7 @@ class SlackAdapter:
         # refuse to process anything from a workspace not explicitly
         # opted in. The author's own team keeps "*" from admitting a
         # Slack Connect user when the team above came from the channel.
-        if not self.slack_config.user_allowed(
-            team_id, user_id, self._user_team(event, body)
-        ):
+        if not await self._allowed(team_id, user_id, self._user_team(event, body)):
             logger.info(
                 "[slack] denying message from team=%s user=%s — not in allowlist",
                 team_id, user_id,
@@ -1388,7 +1389,7 @@ class SlackAdapter:
 
         # Same allowlist gate as inbound messages — slash commands are
         # equally privileged. Reject before routing.
-        if not self.slack_config.user_allowed(team_id, user_id):
+        if not await self._allowed(team_id, user_id, command.get("user_team") or None):
             logger.info(
                 "[slack] denying /%s from team=%s user=%s — not in allowlist",
                 cmd, team_id, user_id,
@@ -2365,6 +2366,52 @@ class SlackAdapter:
             return ""
         return None
 
+    _MEMBER_CACHE_TTL_SEC = 3600.0
+    _MEMBER_CACHE_FAIL_TTL_SEC = 60.0
+    _MEMBER_CACHE_MAX = 2000
+
+    async def _allowed(
+        self, team_id: str, user_id: str, user_team: str | None = None,
+    ) -> bool:
+        """The allowlist, with "*" checked against the member's profile:
+        it lets in full members of the workspace only, not guests, Slack
+        Connect users, deleted users or bots (config.wildcard_member_ok).
+        An explicitly listed id and the owner pass without a lookup."""
+        if not self.slack_config.user_allowed(team_id, user_id, user_team):
+            return False
+        if not self.slack_config.admitted_by_wildcard(team_id, user_id):
+            return True
+        return await self._full_member(team_id, user_id)
+
+    async def _full_member(self, team_id: str, user_id: str) -> bool:
+        from bridge.gateway.config import wildcard_member_ok
+
+        key = (team_id, user_id)
+        now = time.monotonic()
+        cached = self._member_cache.get(key)
+        if cached is not None:
+            ok, at = cached
+            ttl = self._MEMBER_CACHE_TTL_SEC if ok else self._MEMBER_CACHE_FAIL_TTL_SEC
+            if now - at < ttl:
+                return ok
+        ok = False
+        client = self._get_client("", team_id)
+        if client is not None:
+            try:
+                info = await client.users_info(user=user_id)
+                ok = wildcard_member_ok((info or {}).get("user") or {}, team_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.info("[slack] users.info for %s failed: %s", user_id, _slack_error(exc))
+        if len(self._member_cache) >= self._MEMBER_CACHE_MAX:
+            self._member_cache.clear()
+        self._member_cache[key] = (ok, now)
+        if not ok:
+            logger.info(
+                "[slack] %s is not a full member of %s (guest, external, deleted "
+                "or bot), so \"*\" does not let them in", user_id, team_id,
+            )
+        return ok
+
     async def _session_action_allowed(
         self,
         team_id: str,
@@ -2379,7 +2426,7 @@ class SlackAdapter:
         """Stop, a rename and a feedback note act on the operator's
         session, so whoever did it passes the same allowlist as a message.
         Anyone else is told privately, where they did it."""
-        if self.slack_config.user_allowed(team_id, user_id, user_team):
+        if await self._allowed(team_id, user_id, user_team):
             return True
         logger.info(
             "[slack] ignoring %s from team=%s user=%s — not in allowlist",
@@ -2545,9 +2592,7 @@ class SlackAdapter:
         team_id = self._team_for(event, channel_id, body)
         # Only the operator's reactions are feedback. Anyone else gets no
         # note: a reaction is not addressed to Freyja (see _tell_denied).
-        if not self.slack_config.user_allowed(
-            team_id, user_id, self._user_team(event, body)
-        ):
+        if not await self._allowed(team_id, user_id, self._user_team(event, body)):
             return
         if self.on_feedback is None:
             return
@@ -2737,9 +2782,8 @@ class SlackAdapter:
         # bot's user id when the event names no team.
         team_id = self._team_for(event, "", body) or "_"
         user_id = str(event.get("user") or "")
-        if not self.slack_config.user_allowed(
-            team_id, user_id, self._user_team(event, body)
-        ):
+        # Only the owner's turns read it.
+        if not self.slack_config.is_owner(team_id, user_id):
             return
         if entities:
             if (

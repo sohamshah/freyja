@@ -141,6 +141,26 @@ class SlackConfig:
         return "*" in ids and (user_team is None or user_team == team_id)
 
 
+def wildcard_member_ok(user: dict[str, Any], team_id: str) -> bool:
+    """Whether a ``users.info`` profile is a full member of ``team_id``,
+    the only kind of user "*" lets in. Guests (``is_restricted``,
+    ``is_ultra_restricted``), Slack Connect and other external users
+    (``is_stranger``, or a home team other than ``team_id``), deleted
+    users, bots, app users and Slackbot are not."""
+    if not isinstance(user, dict) or not user.get("id"):
+        return False
+    if user.get("id") == "USLACKBOT":
+        return False
+    for flag in (
+        "deleted", "is_bot", "is_app_user", "is_restricted",
+        "is_ultra_restricted", "is_stranger",
+    ):
+        if user.get(flag):
+            return False
+    home = str(user.get("team_id") or "")
+    return bool(home) and home == team_id
+
+
 @dataclass
 class GatewayConfig:
     """Top-level gateway config."""

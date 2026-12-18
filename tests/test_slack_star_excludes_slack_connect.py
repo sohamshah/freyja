@@ -44,6 +44,10 @@ class _Client:
         self.calls.append(("rename", kw))
         return {"ok": True}
 
+    async def users_info(self, *, user: str) -> dict:
+        # "*" checks the profile: these members are full members of T1.
+        return {"ok": True, "user": {"id": user, "team_id": "T1"}}
+
 
 class _App:
     """Collects the listeners the adapter registers, as Bolt would."""
