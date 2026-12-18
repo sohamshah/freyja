@@ -53,10 +53,11 @@ from bridge.tools.base import (
     ToolTier,
 )
 
-# Every emitted frame is also written to disk so you can open it with
+# Every emitted frame can also be written to disk so you can open it with
 # Preview and check that the native layer captured what the agent
-# thinks it did. This is ON by default: FREYJA_FRAME_DUMP=0 (or false,
-# no) turns it off, and FREYJA_FRAME_DUMP_DIR moves it from
+# thinks it did. This is OFF by default (security review K9: every
+# screenshot stayed on disk): FREYJA_FRAME_DUMP=1 (or true, yes) turns
+# it on, and FREYJA_FRAME_DUMP_DIR moves it from
 # ~/.freyja/last-frames; both are read when the bridge starts. Each
 # session keeps its newest 20 frames per format, plus latest.jpg /
 # latest.png for the last frame of any session. Nothing removes the
@@ -68,8 +69,8 @@ _FRAME_DUMP_DIR = os.environ.get("FREYJA_FRAME_DUMP_DIR") or str(
     Path.home() / ".freyja" / "last-frames"
 )
 _FRAME_DUMP_ENABLED = (
-    os.environ.get("FREYJA_FRAME_DUMP", "1").lower()
-    not in ("0", "false", "no")
+    os.environ.get("FREYJA_FRAME_DUMP", "0").lower()
+    in ("1", "true", "yes")
 )
 
 logger = logging.getLogger(__name__)
@@ -466,7 +467,10 @@ async def _emit_frame(
             ts = int(time.time() * 1000)
             ext = "jpg" if frame.format == "jpeg" else "png"
             filename = f"{spec.session_id}_{ts}_{_frame_name_reason(reason)}.{ext}"
-            (dump_dir / filename).write_bytes(png_bytes)
+            from bridge.private_files import private_open
+
+            with private_open(dump_dir / filename, "wb") as fh:
+                fh.write(png_bytes)
             # Also write a stable "latest" symlink for the session so
             # you can always `open ~/.freyja/last-frames/latest.jpg`.
             latest = dump_dir / f"latest.{ext}"
@@ -474,7 +478,8 @@ async def _emit_frame(
                 latest.unlink()
             except FileNotFoundError:
                 pass
-            latest.write_bytes(png_bytes)
+            with private_open(latest, "wb") as fh:
+                fh.write(png_bytes)
             # Trim old frames for this session
             existing = _session_frames(dump_dir, spec.session_id, ext)
             for old in existing[:-20]:

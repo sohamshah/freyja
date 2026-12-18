@@ -105,12 +105,16 @@ from bridge.working_memory import (  # noqa: E402
 # previous trace is preserved so a crash can be reconstructed even if
 # the operator restarted the app before noticing.
 #
-# Enable via FREYJA_DEBUG_LOG=1 (default on).
+# Off by default (security review K9): every event of every session,
+# tool arguments and log text included, landed on disk for good. Turn it
+# on with FREYJA_DEBUG_LOG=1 when you need a trace. Rows are redacted
+# (emit) and the file is 0600; the size rollover below keeps at most two
+# files.
 _DEBUG_LOG_PATH = Path.home() / ".freyja" / "bridge-events.jsonl"
 _DEBUG_LOG_PREV_PATH = Path.home() / ".freyja" / "bridge-events.prev.jsonl"
 _DEBUG_LOG_ROLLOVER_BYTES = 100 * 1024 * 1024  # 100 MB
 _DEBUG_LOG_ENABLED = (
-    os.environ.get("FREYJA_DEBUG_LOG", "1").lower() not in ("0", "false", "no")
+    os.environ.get("FREYJA_DEBUG_LOG", "0").lower() in ("1", "true", "yes")
 )
 # Events whose `text` field should be left untruncated — useful for
 # log / error / system_event where the whole message is the point.
