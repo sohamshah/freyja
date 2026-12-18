@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from bridge.process_env import child_env
+from bridge.tools.command_risk import assess_command, classify_command_risk  # noqa: F401
 from bridge.tools.background_shell import (
     CURRENT_TOOL_CONTEXT,
     BackgroundCommand,
@@ -25,7 +26,6 @@ from bridge.tools.background_shell import (
     tail,
 )
 from bridge.tools.base import (
-    PermissionLevel,
     PermissionRequest,
     ToolDefinition,
     ToolResult,
@@ -47,143 +47,6 @@ _BACKGROUND_AMPERSAND = re.compile(r"(?<![&|>])&(?![&>])")
 # Background jobs left writing to a finished command's output, kept until
 # their output closes so the log file gets closed.
 _LINGERING_JOBS: set[asyncio.Task] = set()
-
-
-# Patterns that indicate dangerous commands
-DANGEROUS_PATTERNS = [
-    # Destructive file operations
-    "rm -rf",
-    "rm -fr",
-    "rm --recursive --force",
-    "rmdir",
-    "> /dev/",
-    "dd if=",
-    "mkfs",
-    "format",
-    # System modification
-    "chmod -R",
-    "chown -R",
-    "sudo",
-    "su ",
-    "su\n",
-    # Network/security risks
-    "curl.*|.*sh",
-    "wget.*|.*sh",
-    "curl.*|.*bash",
-    "wget.*|.*bash",
-    # Process control
-    "kill -9",
-    "killall",
-    "pkill",
-    # Package management (can break system)
-    "apt remove",
-    "apt purge",
-    "yum remove",
-    "brew uninstall",
-    "pip uninstall",
-    "npm uninstall -g",
-    # Git destructive operations
-    "git reset --hard",
-    "git clean -f",
-    "git push --force",
-    "git push -f",
-    # Database operations
-    "DROP TABLE",
-    "DROP DATABASE",
-    "TRUNCATE ",
-    "TRUNCATE;",
-    "DELETE FROM",
-]
-
-# Patterns that indicate high-risk but not necessarily dangerous
-HIGH_RISK_PATTERNS = [
-    # File modifications
-    "mv ",
-    "cp -r",
-    "rsync",
-    # Git operations
-    "git push",
-    "git merge",
-    "git rebase",
-    "git checkout",
-    "git branch -d",
-    "git branch -D",
-    # Package installation
-    "pip install",
-    "npm install",
-    "brew install",
-    "apt install",
-    # Network operations
-    "curl",
-    "wget",
-    "ssh",
-    "scp",
-]
-
-# Commands that are generally safe (read-only or low impact)
-SAFE_PATTERNS = [
-    "ls",
-    "cat",
-    "head",
-    "tail",
-    "grep",
-    "find",
-    "wc",
-    "which",
-    "whereis",
-    "pwd",
-    "echo",
-    "date",
-    "whoami",
-    "hostname",
-    "uname",
-    "env",
-    "printenv",
-    "file",
-    "stat",
-    "du",
-    "df",
-    "git status",
-    "git log",
-    "git diff",
-    "git show",
-    "git branch",
-    "pip list",
-    "pip show",
-    "npm list",
-    "npm show",
-    "python --version",
-    "node --version",
-    "pip --version",
-]
-
-
-def classify_command_risk(command: str) -> PermissionLevel:
-    """
-    Classify the risk level of a command.
-
-    Returns:
-        PermissionLevel indicating the risk level
-    """
-    cmd_lower = command.lower().strip()
-
-    # Check for dangerous patterns first
-    for pattern in DANGEROUS_PATTERNS:
-        if pattern.lower() in cmd_lower:
-            return PermissionLevel.DANGEROUS
-
-    # Check for high-risk patterns
-    for pattern in HIGH_RISK_PATTERNS:
-        if pattern.lower() in cmd_lower:
-            return PermissionLevel.HIGH
-
-    # Check for safe patterns
-    for pattern in SAFE_PATTERNS:
-        if cmd_lower.startswith(pattern.lower()):
-            return PermissionLevel.LOW
-
-    # Default to medium risk for unknown commands
-    return PermissionLevel.MEDIUM
 
 
 def sanitize_bash_summary(summary: str | None) -> str:
@@ -322,7 +185,7 @@ command keeps running, and a memo arrives when it exits.""",
         Returns
         -------
         PermissionRequest or None
-            Request with risk level from ``classify_command_risk``,
+            Request with risk level from ``assess_command``,
             or None if no command provided.
         """
         command = arguments.get("command", "")
@@ -331,7 +194,7 @@ command keeps running, and a memo arrives when it exits.""",
         summary = sanitize_bash_summary(arguments.get("summary"))
         working_dir = arguments.get("working_dir", self._working_dir)
         timeout = arguments.get("timeout", self._timeout)
-        risk_level = classify_command_risk(command)
+        risk_level = assess_command(command, str(working_dir)).level
         # Use summary for the user-facing prompt when available,
         # fall back to the raw command otherwise
         display_text = summary or command
