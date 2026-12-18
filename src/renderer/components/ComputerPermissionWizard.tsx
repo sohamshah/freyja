@@ -177,9 +177,11 @@ export function ComputerPermissionWizard() {
               </h3>
               <p className="mb-3 text-[12px] leading-[1.6] text-fg-1">
                 We need this to take screenshots of your display. No
-                video is ever recorded; frames are captured on demand
-                during a computer-use session and streamed to the UI
-                only (never uploaded to any server).
+                video is recorded. A screenshot is taken only when the
+                agent asks for one during a computer-use task. It goes
+                to the AI provider you chose, with your own API key, so
+                the model can see your screen, and it is saved with the
+                session on this Mac. Freyja runs no server of its own.
               </p>
               <div className="mb-3 rounded-md bg-danger/10 p-2.5 text-[11px] leading-[1.55] text-fg-1 ring-1 ring-danger/25">
                 <span className="font-mono text-[9.5px] uppercase text-danger">
