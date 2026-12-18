@@ -3,7 +3,9 @@
 Speaks Anthropic's documented automation protocol for the `claude` CLI:
 
     claude --print --input-format=stream-json --output-format=stream-json \\
-           --verbose --include-partial-messages [--session-id <uuid>|--resume <uuid>]
+           --verbose --include-partial-messages \\
+           --permission-prompt-tool=stdio --permission-mode=default \\
+           [--session-id <uuid>|--resume <uuid>]
 
 The protocol is newline-delimited JSON on stdin (user messages) and stdout
 (system / stream_event / assistant / result events). The subprocess STAYS
@@ -12,6 +14,13 @@ stdin and drain stdout until we see the `result` event for that turn.
 This is how Claude Code's own context window survives across the user's
 turns inside one Freyja session — closer to "real" Claude Code semantics
 than respawning per turn.
+
+Permissions: `--permission-prompt-tool=stdio` makes Claude Code ask its
+host before each tool call that needs permission, as the Agent SDK's
+canUseTool does. It writes a `control_request` (subtype `can_use_tool`) to
+stdout and waits for our `control_response` on stdin. The client hands
+each one to `permission_callback`, which puts it through Freyja's approval
+flow; with no callback every such request is denied.
 
 Resume across Freyja restart: we assign the conversation a stable UUID at
 spawn time via `--session-id`. On the next Freyja launch, we respawn with
@@ -64,6 +73,9 @@ class ClaudeCodeTurnResult:
 
 
 EventHandler = Callable[[dict], Awaitable[None]]
+# (tool_name, tool_input, full request) -> the can_use_tool reply:
+# {"behavior": "allow", "updatedInput": {...}} or {"behavior": "deny", "message": "..."}.
+PermissionCallback = Callable[[str, dict, dict], Awaitable[dict]]
 
 
 class ClaudeCodeClientError(RuntimeError):
@@ -86,8 +98,18 @@ class ClaudeCodeClient:
         env_overrides: dict[str, str] | None = None,
         resume_session_id: Optional[str] = None,
         stderr_tail_lines: int = 80,
+        permission_callback: PermissionCallback | None = None,
+        on_init: Callable[[dict], None] | None = None,
     ) -> None:
         self._command = command
+        self._permission_callback = permission_callback
+        self._on_init = on_init
+        # can_use_tool requests being answered, by request id. The answer
+        # can take minutes (the user decides), so each runs as its own task
+        # and the stdout reader keeps reading.
+        self._control_tasks: dict[str, asyncio.Task] = {}
+        # The permission mode Claude Code reported at init.
+        self.permission_mode: Optional[str] = None
         self._cwd = str(Path(cwd).expanduser().resolve())
         self._env_overrides = dict(env_overrides or {})
         # Generate (or reuse) a stable UUID up-front. We pass it as
@@ -299,6 +321,9 @@ class ClaudeCodeClient:
 
         try:
             while True:
+                if self._control_tasks:
+                    # Waiting on the user, not on Claude Code.
+                    self._last_activity_at = loop.time()
                 idle_left = timeout_s - (loop.time() - self._last_activity_at)
                 if idle_left <= 0:
                     raise asyncio.TimeoutError()
@@ -433,9 +458,28 @@ class ClaudeCodeClient:
         end-of-turn audit and is forwarded raw to on_event."""
         msg_type = msg.get("type")
 
+        if msg_type == "control_request":
+            self._start_control_request(msg)
+            return
+        if msg_type == "control_cancel_request":
+            task = self._control_tasks.pop(str(msg.get("request_id") or ""), None)
+            if task is not None:
+                task.cancel()
+            return
+        if msg_type == "control_response":
+            return  # we send no control requests of our own
+
         if msg_type == "system":
             subtype = msg.get("subtype")
             if subtype == "init":
+                mode = msg.get("permissionMode")
+                if isinstance(mode, str):
+                    self.permission_mode = mode
+                if self._on_init is not None:
+                    try:
+                        self._on_init(msg)
+                    except Exception:  # noqa: BLE001
+                        logger.exception("Claude Code on_init handler raised")
                 sid = msg.get("session_id")
                 if isinstance(sid, str) and sid:
                     if self._session_id is None:
@@ -485,10 +529,63 @@ class ClaudeCodeClient:
             return
 
     # ────────────────────────────────────────────────────────────────────
+    # Internals — permission requests (control protocol)
+    # ────────────────────────────────────────────────────────────────────
+
+    def _start_control_request(self, msg: dict) -> None:
+        request_id = str(msg.get("request_id") or "")
+        if not request_id:
+            return
+        task = asyncio.create_task(
+            self._answer_control_request(request_id, msg.get("request") or {}),
+            name=f"claude-permission-{request_id[:8]}",
+        )
+        self._control_tasks[request_id] = task
+        task.add_done_callback(lambda _t, rid=request_id: self._control_tasks.pop(rid, None))
+
+    async def _answer_control_request(self, request_id: str, request: dict) -> None:
+        subtype = request.get("subtype")
+        try:
+            if subtype != "can_use_tool":
+                raise ClaudeCodeClientError(f"unsupported control request: {subtype}")
+            tool_name = str(request.get("tool_name") or "")
+            tool_input = request.get("input")
+            if not isinstance(tool_input, dict):
+                tool_input = {}
+            if self._permission_callback is None:
+                answer = {
+                    "behavior": "deny",
+                    "message": "Freyja has no approval flow for this session, so it denied the tool.",
+                }
+            else:
+                answer = await self._permission_callback(tool_name, tool_input, request)
+            reply = {
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": request_id, "response": answer},
+            }
+        except asyncio.CancelledError:
+            # Claude Code withdrew the request; it expects no reply.
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Claude Code permission request failed")
+            reply = {
+                "type": "control_response",
+                "response": {"subtype": "error", "request_id": request_id, "error": str(exc)},
+            }
+        self._last_activity_at = asyncio.get_event_loop().time()
+        try:
+            await self._send_line(reply)
+        except ClaudeCodeClientError as exc:
+            logger.warning("could not answer Claude Code permission request: %s", exc)
+
+    # ────────────────────────────────────────────────────────────────────
     # Internals — termination
     # ────────────────────────────────────────────────────────────────────
 
     async def _terminate(self) -> None:
+        for task in list(self._control_tasks.values()):
+            task.cancel()
+        self._control_tasks.clear()
         proc = self._proc
         self._proc = None
         if proc is not None:

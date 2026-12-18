@@ -38,8 +38,6 @@ class RuntimeSpec:
     # Env var the user can set to override `command` (e.g. point at a
     # custom Claude Code build).
     command_env_var: str | None = None
-    # Args env var override (parsed shlex-style by the adapter).
-    args_env_var: str | None = None
 
     def resolved_command(self) -> str:
         """The command string after env-var overrides."""
@@ -69,20 +67,28 @@ _CLAUDE_CODE = RuntimeSpec(
     # documented automation surface. `--verbose` is required when --print
     # is combined with --output-format=stream-json (else only the result
     # line is emitted). `--include-partial-messages` gives us live text
-    # deltas. `--dangerously-skip-permissions` is the only permission
-    # mode that lets it run non-interactively without deny-by-default —
-    # acceptable here because the operator explicitly picked Claude Code
-    # as their session driver.
+    # deltas.
+    #
+    # Permissions go through Freyja. `--permission-prompt-tool=stdio` is
+    # what the Agent SDK passes for its canUseTool callback: Claude Code
+    # sends each tool call that needs permission to us as a `can_use_tool`
+    # control request, and the client puts it through the session's
+    # approval flow and tier (harness_permissions). `--permission-mode=
+    # default` keeps a defaultMode in the user's own Claude Code settings
+    # (bypassPermissions, auto) from skipping that. It used to start with
+    # `--dangerously-skip-permissions`, so every command and file write ran
+    # without any approval. The session's yolo tier is the explicit way to
+    # approve everything.
     args=(
         "--print",
         "--input-format=stream-json",
         "--output-format=stream-json",
         "--verbose",
         "--include-partial-messages",
-        "--dangerously-skip-permissions",
+        "--permission-prompt-tool=stdio",
+        "--permission-mode=default",
     ),
     command_env_var="FREYJA_CLAUDE_CODE_COMMAND",
-    args_env_var="FREYJA_CLAUDE_CODE_ARGS",
 )
 
 _CODEX_APP_SERVER = RuntimeSpec(
@@ -97,7 +103,6 @@ _CODEX_APP_SERVER = RuntimeSpec(
     command="codex",
     args=("app-server",),
     command_env_var="FREYJA_CODEX_COMMAND",
-    args_env_var="FREYJA_CODEX_ARGS",
 )
 
 _RUNTIMES: dict[str, RuntimeSpec] = {

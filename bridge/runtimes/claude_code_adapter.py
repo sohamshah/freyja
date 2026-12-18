@@ -18,6 +18,7 @@ from bridge.runtimes.claude_code_client import (
     ClaudeCodeClientError,
     ClaudeCodeTurnResult,
 )
+from bridge.runtimes.harness_permissions import HandlerGetter, answer_claude_code
 from bridge.runtimes.registry import RuntimeSpec, get_runtime
 
 logger = logging.getLogger(__name__)
@@ -38,8 +39,12 @@ class ClaudeCodeAdapter:
         emit: EmitFn,
         resume_harness_session_id: Optional[str] = None,
         mcp_config: Optional[dict] = None,
+        permission_handler: HandlerGetter | None = None,
     ) -> None:
         self._runtime_id = runtime_id
+        # The session's approval handler, read at each request so a tier
+        # change or a rebuilt handler applies at once. None: deny all.
+        self._permission_handler = permission_handler or (lambda: None)
         self._spec: RuntimeSpec = get_runtime(runtime_id)
         self._session_id = session_id
         self._workspace = workspace
@@ -84,6 +89,8 @@ class ClaudeCodeAdapter:
             args=tuple(self._spec.args) + tuple(extra_args),
             cwd=self._workspace,
             resume_session_id=self._resume_harness_session_id,
+            permission_callback=self._answer_permission,
+            on_init=self._report_permission_mode,
         )
         try:
             await self._client.start()
@@ -174,6 +181,34 @@ class ClaudeCodeAdapter:
         if result.should_retire:
             await self.close()
         return result
+
+    async def _answer_permission(self, tool_name: str, tool_input: dict, _request: dict) -> dict:
+        """Claude Code asks before a tool runs: the session's approval flow
+        answers, at its tier, with the command or path shown word for word."""
+        return await answer_claude_code(
+            self._permission_handler(), tool_name, tool_input, self._workspace
+        )
+
+    def _report_permission_mode(self, init: dict) -> None:
+        """Say in the session how Claude Code's tools are approved. A mode
+        other than default means Claude Code runs some tools without asking
+        Freyja (a wrapper set by FREYJA_CLAUDE_CODE_COMMAND can do that)."""
+        mode = str(init.get("permissionMode") or "default")
+        asks = mode in ("default", "manual")
+        message = (
+            f"{self._spec.label} asks Freyja before it runs a tool; the session's permission tier decides."
+            if asks
+            else f"{self._spec.label} runs in its {mode} permission mode, so it does not ask Freyja before some tools."
+        )
+        self._emit(
+            {
+                "type": "system_event",
+                "sessionId": self._session_id,
+                "subtype": "harness_permissions",
+                "message": message,
+                "details": {"runtime": self._runtime_id, "permissionMode": mode, "asksFreyja": asks},
+            }
+        )
 
     async def cancel(self) -> None:
         if self._client is None:

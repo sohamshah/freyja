@@ -5473,6 +5473,13 @@ class _BridgeSession:
             )
             self._base_system_prompt = ""
             self._system_prompt = ""
+            # The harness asks before it runs a tool, and Freyja's tools it
+            # calls over MCP ask too: both go to this handler, at the
+            # session's tier, as native tool calls do.
+            self.permission_handler = DesktopPermissionHandler(
+                session_id=self.id,
+                initial_tier=self.permission_tier,
+            )
             # Start the per-session Unix-socket server so the harness's
             # MCP subprocess (claude --mcp-config / codex -c mcp_servers)
             # can call Freyja's tools back into the bridge.
@@ -12225,6 +12232,7 @@ class _BridgeSession:
                 emit=emit,
                 resume_harness_session_id=self.harness_session_id,
                 mcp_config=self._build_freyja_mcp_config(),
+                permission_handler=lambda: self.permission_handler,
             )
         except Exception as exc:  # noqa: BLE001
             # Not only an unknown runtime (ValueError): any other error went

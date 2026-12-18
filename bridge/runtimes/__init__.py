@@ -22,12 +22,17 @@ def build_adapter(
     emit: Callable[[dict], None],
     resume_harness_session_id: Optional[str] = None,
     mcp_config: Optional[dict] = None,
+    permission_handler: Optional[Callable[[], Any]] = None,
 ) -> Any:
     """Construct a harness adapter for the given runtime id.
 
     `mcp_config` (when set) tells the adapter to register a Freyja MCP
     server alongside the harness so the harness can call Freyja's tools.
     Shape: {command, args, env}.
+
+    `permission_handler` returns the session's approval handler. Every
+    tool the harness asks to run goes through it (harness_permissions);
+    without one, those requests are denied.
 
     Imports are local so a missing optional dep doesn't break the whole
     bridge module on startup."""
@@ -41,6 +46,7 @@ def build_adapter(
             emit=emit,
             resume_harness_session_id=resume_harness_session_id,
             mcp_config=mcp_config,
+            permission_handler=permission_handler,
         )
     if runtime_id == "codex_app_server":
         from bridge.runtimes.codex_adapter import CodexAdapter
