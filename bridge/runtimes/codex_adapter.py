@@ -17,6 +17,13 @@ from bridge.runtimes.codex_client import (
     CodexClientError,
     CodexTurnResult,
 )
+from bridge.runtimes.harness_permissions import (
+    HandlerGetter,
+    ask,
+    codex_command_ask,
+    codex_file_change_ask,
+    codex_permissions_ask,
+)
 from bridge.runtimes.registry import RuntimeSpec, get_runtime
 
 logger = logging.getLogger(__name__)
@@ -36,8 +43,12 @@ class CodexAdapter:
         emit: EmitFn,
         resume_harness_session_id: Optional[str] = None,
         mcp_config: Optional[dict] = None,
+        permission_handler: HandlerGetter | None = None,
     ) -> None:
         self._runtime_id = runtime_id
+        # The session's approval handler, read at each request so a tier
+        # change or a rebuilt handler applies at once. None: deny all.
+        self._permission_handler = permission_handler or (lambda: None)
         self._spec: RuntimeSpec = get_runtime(runtime_id)
         self._session_id = session_id
         self._workspace = workspace
@@ -438,20 +449,51 @@ class CodexAdapter:
     async def _handle_server_request(
         self, method: str, params: dict
     ) -> dict:
-        """Stage 1: auto-accept exec + file approvals (the operator
-        already picked Codex as the runtime for this session, so the
-        approval modal would be friction). Permission-mode changes and
-        unknown MCP elicitations decline cleanly. Real Freyja approval
-        modal bridging lands in Stage 2 alongside the MCP server."""
+        """Codex asks before it runs a command, changes files or widens its
+        sandbox. Each request goes through the session's approval flow at
+        its tier, with the command or diff shown word for word. They used to
+        be accepted for the whole session without asking anyone.
+
+        An approval answers this one request ("accept", not
+        "acceptForSession"), so Codex asks again next time and Freyja's tier
+        keeps deciding. Shapes: `codex app-server generate-json-schema`."""
+        handler = self._permission_handler()
         if method == "item/commandExecution/requestApproval":
-            return {"decision": "acceptForSession"}
+            approved, _ = await ask(handler, codex_command_ask(params, self._workspace))
+            return {"decision": "accept" if approved else "decline"}
         if method == "item/fileChange/requestApproval":
-            return {"decision": "acceptForSession"}
+            item = self._client.item(str(params.get("itemId") or "")) if self._client else None
+            changes = (item or {}).get("changes")
+            approved, _ = await ask(handler, codex_file_change_ask(params, changes, self._workspace))
+            return {"decision": "accept" if approved else "decline"}
         if method == "item/permissions/requestApproval":
-            return {"decision": "decline"}
+            approved, _ = await ask(handler, codex_permissions_ask(params))
+            # Granting nothing is the refusal; a grant lasts this turn only.
+            granted = params.get("permissions") if approved else {}
+            return {"permissions": granted or {}, "scope": "turn"}
+        if method == "execCommandApproval":  # v1 shape of the command request
+            command = params.get("command")
+            text = " ".join(command) if isinstance(command, list) else str(command or "")
+            approved, _ = await ask(
+                handler,
+                codex_command_ask({**params, "command": text}, self._workspace),
+            )
+            return {"decision": "approved" if approved else "denied"}
+        if method == "applyPatchApproval":  # v1 shape of the file request
+            files = params.get("fileChanges") or {}
+            changes = [
+                {"path": path, "kind": {"type": (c or {}).get("type") or "update"},
+                 "diff": (c or {}).get("unified_diff") or (c or {}).get("content") or ""}
+                for path, c in (files.items() if isinstance(files, dict) else [])
+            ]
+            approved, _ = await ask(handler, codex_file_change_ask(params, changes, self._workspace))
+            return {"decision": "approved" if approved else "denied"}
         if method == "mcpServer/elicitation/request":
+            # Freyja's own MCP server asks the user itself, per tool call
+            # (_dispatch_harness_tool_call). Other servers' forms are not
+            # shown in Freyja, so they are declined.
             server_name = str(params.get("serverName") or "")
-            if server_name == "freyja":  # our future MCP bridge
+            if server_name == "freyja":
                 return {"action": "accept", "content": None, "_meta": None}
             return {"action": "decline", "content": None, "_meta": None}
         raise RuntimeError(f"unhandled Codex server request: {method}")

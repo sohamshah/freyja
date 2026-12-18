@@ -61,5 +61,6 @@ def build_adapter(
             emit=emit,
             resume_harness_session_id=resume_harness_session_id,
             mcp_config=mcp_config,
+            permission_handler=permission_handler,
         )
     raise ValueError(f"unknown harness runtime: {runtime_id!r}")

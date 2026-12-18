@@ -11,9 +11,15 @@ Protocol (verified against Hermes §27.2 / Codex CLI 0.135):
     → initialized (notification)
 
   Thread
-    → thread/resume { threadId, cwd, excludeTurns } (when a thread is known)
-    → thread/start { cwd }                           (otherwise, or on failure)
+    → thread/resume { threadId, cwd, excludeTurns, ...THREAD_SAFETY } (when a thread is known)
+    → thread/start { cwd, ...THREAD_SAFETY }                           (otherwise, or on failure)
     ← result { thread: { id }, model, reasoningEffort }
+
+  THREAD_SAFETY asks Codex to ask: approvalPolicy "untrusted" (every
+  command outside Codex's known-safe set needs approval), approvals routed
+  to us rather than Codex's own reviewer, and a workspace-write sandbox.
+  It overrides whatever ~/.codex/config.toml says, so a config with
+  approval_policy = "never" or danger-full-access cannot skip Freyja.
 
   Models
     → model/list { includeHidden } ← { data: [{ model, supportedReasoningEfforts }] }
@@ -47,6 +53,13 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 logger = logging.getLogger(__name__)
+
+# Sent on thread/start and thread/resume (see the module docstring).
+THREAD_SAFETY: dict[str, str] = {
+    "approvalPolicy": "untrusted",
+    "approvalsReviewer": "user",
+    "sandbox": "workspace-write",
+}
 
 _DEFAULT_INIT_TIMEOUT_S = 15.0
 _DEFAULT_TURN_TIMEOUT_S = 600.0
@@ -172,6 +185,18 @@ class CodexClient:
         self.resumed = False
         # model id → the reasoning efforts it takes (model/list).
         self._models: Optional[dict[str, list[str]]] = None
+        # Server requests being answered. An approval can wait minutes on
+        # the user, so each runs as its own task and the stdout reader
+        # keeps reading (and Stop keeps working) meanwhile.
+        self._server_tasks: set[asyncio.Task] = set()
+        # The latest item/started payload per item id this turn, so an
+        # approval request (which names only the item) can show what the
+        # item is: the file changes behind a fileChange approval.
+        self._items: dict[str, dict] = {}
+
+    def item(self, item_id: str) -> Optional[dict]:
+        """The item Codex announced with this id in the current turn."""
+        return self._items.get(item_id)
 
     # ────────────────────────────────────────────────────────────────────
     # Lifecycle
@@ -311,6 +336,9 @@ class CodexClient:
                             # The reply would otherwise carry every turn of
                             # the thread, tool output and all.
                             "excludeTurns": True,
+                            # A thread started before Freyja asked for
+                            # approvals keeps none of its old policy.
+                            **THREAD_SAFETY,
                         },
                     ),
                     timeout=60.0,
@@ -325,7 +353,7 @@ class CodexClient:
                 result = None
         if result is None:
             result = await asyncio.wait_for(
-                self._request("thread/start", {"cwd": self._cwd}),
+                self._request("thread/start", {"cwd": self._cwd, **THREAD_SAFETY}),
                 timeout=30.0,
             )
         thread_obj = result.get("thread") or {}
@@ -417,6 +445,7 @@ class CodexClient:
         # the watchdog, but a hung subprocess mid-turn does.
         self._turn_last_activity_at = None
         self._turn_error = None
+        self._items = {}
 
         result = CodexTurnResult(thread_id=self._thread_id)
 
@@ -473,6 +502,10 @@ class CodexClient:
                         raise asyncio.TimeoutError()
                 else:
                     remaining = silent_timeout_s
+                if self._server_tasks and self._turn_last_activity_at is not None:
+                    # Codex waits on us (an approval with the user), not
+                    # the other way round.
+                    self._turn_last_activity_at = asyncio.get_event_loop().time()
                 if self._turn_last_activity_at is not None:
                     silent = (
                         asyncio.get_event_loop().time()
@@ -680,7 +713,13 @@ class CodexClient:
 
         # Server-initiated request — must respond
         if "id" in msg:
-            await self._handle_server_request(msg["id"], method, params)
+            self._bump_activity()
+            task = asyncio.create_task(
+                self._handle_server_request(msg["id"], method, params),
+                name=f"codex-request-{method}",
+            )
+            self._server_tasks.add(task)
+            task.add_done_callback(self._server_tasks.discard)
             return
 
         # Notification — accumulate / project
@@ -695,16 +734,24 @@ class CodexClient:
         # retired while waiting on the operator.
         self._bump_activity()
         handler = self._server_request_handler
-        if handler is None:
-            # No handler installed — decline cleanly so codex doesn't hang.
-            await self._respond_error(req_id, -32601, f"no handler for {method}")
-            return
         try:
-            result = await handler(method, params)
+            if handler is None:
+                # No handler installed — decline cleanly so codex doesn't hang.
+                await self._respond_error(req_id, -32601, f"no handler for {method}")
+                return
+            try:
+                result = await handler(method, params)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                logger.exception("Codex server-request handler raised")
+                await self._respond_error(req_id, -32603, str(e))
+                return
             await self._respond(req_id, result or {})
-        except Exception as e:
-            logger.exception("Codex server-request handler raised")
-            await self._respond_error(req_id, -32603, str(e))
+        except CodexClientError as exc:
+            logger.warning("could not answer Codex %s: %s", method, exc)
+        finally:
+            self._bump_activity()
 
     def _bump_activity(self) -> None:
         """Record that Codex just emitted SOMETHING (any RPC call,
@@ -723,6 +770,11 @@ class CodexClient:
         # which used to leave the old `_turn_last_tool_at`-keyed
         # watchdog ticking down to a premature retire.
         self._bump_activity()
+
+        if method == "item/started":
+            item = params.get("item") or {}
+            if isinstance(item, dict) and item.get("id"):
+                self._items[str(item["id"])] = item
 
         # Forward raw to live handler for streaming UI
         if self._turn_on_event is not None and self._turn_active:
@@ -851,6 +903,9 @@ class CodexClient:
     # ────────────────────────────────────────────────────────────────────
 
     async def _terminate(self) -> None:
+        for task in list(self._server_tasks):
+            task.cancel()
+        self._server_tasks.clear()
         proc = self._proc
         self._proc = None
         if proc is not None:

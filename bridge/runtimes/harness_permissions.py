@@ -126,7 +126,6 @@ def command_level(command: str) -> PermissionLevel:
 
 # ─── Paths ──────────────────────────────────────────────────────────────
 
-_HOME = Path.home()
 # Files and folders that run code at login or shell start, hold
 # credentials, or configure an agent's tools and permissions.
 _DANGEROUS_HOME = (
@@ -163,7 +162,8 @@ def _under(path: Path, root: Path) -> bool:
 
 
 def _home_under(path: Path, names: tuple[str, ...]) -> bool:
-    home = _HOME.resolve() if _HOME.exists() else _HOME
+    home = Path.home()
+    home = home.resolve() if home.exists() else home
     return any(_under(path, home / n) for n in names)
 
 

@@ -98,7 +98,7 @@ _CODEX_APP_SERVER = RuntimeSpec(
         "OpenAI's terminal coding agent (`codex` CLI) driven via its "
         "app-server JSON-RPC protocol. Requires codex 0.125+. The real "
         "codex binary owns the agent loop; Freyja projects its events "
-        "and bridges approvals."
+        "and answers its approval requests through the session's tier."
     ),
     command="codex",
     args=("app-server",),
