@@ -12531,6 +12531,7 @@ class _BridgeSession:
                         prompt=request.prompt,
                         level=request.level,
                         details=request.details or "",
+                        protected=bool(getattr(request, "protected", False)),
                     ),
                 )
                 if not approved:

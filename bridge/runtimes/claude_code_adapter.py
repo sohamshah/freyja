@@ -10,8 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
-from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 
 from bridge.runtimes.claude_code_client import (
     ClaudeCodeClient,

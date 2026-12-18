@@ -8,9 +8,12 @@ same `request_permission(action, level, details)` call a native tool makes,
 so the session's tier decides what runs without asking and the user sees
 the command or path word for word before anything else runs.
 
-Levels follow the native tools: shell commands use the bash classifier,
-file writes inside the session's workspace are LOW, writes elsewhere HIGH,
-and writes to startup, credential and tool-config files DANGEROUS.
+Levels follow the native tools: shell commands use the bash tool's
+assess_command, file writes inside the session's workspace are LOW, writes
+elsewhere HIGH, and writes to startup, credential and tool-config files
+DANGEROUS. A write to a protected path (protected_paths, plus Claude Code's
+and Codex's own settings) is marked protected, so the owner is asked at
+every tier, yolo included, as for a native tool.
 """
 
 from __future__ import annotations
@@ -19,13 +22,15 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shlex
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from engine.permissions import PermissionLevel
+from bridge.tools.protected_paths import protected_path_reason, secret_in_text
+from engine.permissions import PermissionLevel, approval_text
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +56,8 @@ class HarnessAsk:
     prompt: str
     level: PermissionLevel
     details: str = ""
+    # Writes a protected path: asked at every tier, yolo included.
+    protected: bool = False
 
 
 # ─── Asking ─────────────────────────────────────────────────────────────
@@ -76,9 +83,10 @@ async def ask(handler: Any, request: HarnessAsk) -> tuple[bool, str]:
     No handler means no one can approve, so the answer is no."""
     if handler is None:
         return False, "this session has no approval handler"
+    extra = {"protected": True} if request.protected else {}
     async with _lock_for(handler):
         result = handler.request_permission(
-            action=request.prompt, level=request.level, details=request.details
+            action=request.prompt, level=request.level, details=request.details, **extra
         )
         if asyncio.iscoroutine(result):
             result = await result
@@ -86,8 +94,6 @@ async def ask(handler: Any, request: HarnessAsk) -> tuple[bool, str]:
 
 
 # ─── Shell commands ─────────────────────────────────────────────────────
-
-_SHELL_META = ("|", ";", "&", "$", "`", "<", ">", "\n", "(", ")")
 
 
 def _unwrap_shell(command: str) -> str:
@@ -106,22 +112,23 @@ def _unwrap_shell(command: str) -> str:
     return command
 
 
-def command_level(command: str) -> PermissionLevel:
-    """The bash tool's risk level for `command`. A pipe, chain, redirect
-    or substitution is never LOW: anything can follow it."""
-    script = _unwrap_shell(command)
-    try:
-        from bridge.tools.bash_tool import classify_command_risk  # noqa: PLC0415
+@dataclass(frozen=True)
+class _CommandRating:
+    level: PermissionLevel
+    protected: bool
+    reasons: tuple[str, ...]
 
-        level = classify_command_risk(script)
+
+def command_rating(command: str, working_dir: str | None = None) -> _CommandRating:
+    """The bash tool's rating of `command` (assess_command)."""
+    try:
+        from bridge.tools.command_risk import assess_command  # noqa: PLC0415
+
+        risk = assess_command(_unwrap_shell(command), working_dir)
     except Exception:  # noqa: BLE001
-        logger.exception("bash risk classifier failed; treating the command as HIGH")
-        return PermissionLevel.HIGH
-    if not isinstance(level, PermissionLevel):
-        level = PermissionLevel.MEDIUM
-    if level == PermissionLevel.LOW and any(m in script for m in _SHELL_META):
-        return PermissionLevel.MEDIUM
-    return level
+        logger.exception("command risk check failed; treating the command as HIGH")
+        return _CommandRating(PermissionLevel.HIGH, False, ("its risk could not be read",))
+    return _CommandRating(risk.level, bool(risk.protected), tuple(risk.reasons))
 
 
 # ─── Paths ──────────────────────────────────────────────────────────────
@@ -140,7 +147,12 @@ _DANGEROUS_ANYWHERE = (
 )
 # Inside any folder, including the workspace.
 _DANGEROUS_PARTS = (".git/hooks", ".git/config", ".claude", ".codex", ".freyja", ".mcp.json", ".envrc")
-_SECRET_READS = (".ssh", ".gnupg", ".aws", ".freyja", "Library/Keychains", ".config/gh", ".netrc")
+# The harnesses' own settings: a write there can turn their approvals off
+# or add a hook that runs a command. Protected, like Freyja's settings.
+_HARNESS_SETTINGS = re.compile(
+    r"(?:^|/)(?:\.claude/settings(?:\.local)?\.json|\.claude\.json|\.codex/config\.toml)$",
+    re.IGNORECASE,
+)
 
 
 def _resolve(path: str, workspace: str) -> Path:
@@ -167,9 +179,20 @@ def _home_under(path: Path, names: tuple[str, ...]) -> bool:
     return any(_under(path, home / n) for n in names)
 
 
+def write_risk(path: str, workspace: str) -> tuple[PermissionLevel, str | None]:
+    """Risk of writing `path`, and what protected file it is (or None).
+    LOW inside the workspace, HIGH outside it, DANGEROUS for startup,
+    credential and tool-config files."""
+    target = _resolve(path, workspace)
+    protected = protected_path_reason(target)
+    if protected is None and _HARNESS_SETTINGS.search(target.as_posix()):
+        protected = "a coding agent's settings"
+    if protected:
+        return PermissionLevel.DANGEROUS, protected
+    return write_level(path, workspace), None
+
+
 def write_level(path: str, workspace: str) -> PermissionLevel:
-    """Risk of writing `path`: LOW inside the workspace, HIGH outside it,
-    DANGEROUS for startup, credential and tool-config files."""
     target = _resolve(path, workspace)
     text = target.as_posix()
     if _home_under(target, _DANGEROUS_HOME) or any(
@@ -185,11 +208,11 @@ def write_level(path: str, workspace: str) -> PermissionLevel:
 
 
 def read_level(path: str, workspace: str) -> PermissionLevel:
-    """Reading is LOW, except credential folders, which are HIGH."""
+    """Reading is LOW, except a file that holds keys or tokens, which is HIGH."""
     if not path:
         return PermissionLevel.LOW
     target = _resolve(path, workspace)
-    return PermissionLevel.HIGH if _home_under(target, _SECRET_READS) else PermissionLevel.LOW
+    return PermissionLevel.HIGH if secret_in_text(target.as_posix()) else PermissionLevel.LOW
 
 
 def _clip(text: Any, limit: int = 4000) -> str:
@@ -215,15 +238,20 @@ def claude_code_ask(tool_name: str, tool_input: dict, workspace: str) -> Harness
     inp = tool_input if isinstance(tool_input, dict) else {}
     if tool_name == "Bash":
         command = str(inp.get("command") or "")
-        details = [f"Working directory: {workspace}"]
+        rating = command_rating(command, workspace)
+        details = []
+        if rating.reasons:
+            details.append("Why it asks: " + "; ".join(rating.reasons[:4]))
         if inp.get("description"):
-            details.insert(0, f"The agent's description: {inp['description']}")
+            details.append(f"The agent describes it as: {approval_text(str(inp['description']), 300)}")
+        details.append(f"Working directory: {workspace}")
         if inp.get("run_in_background"):
             details.append("Runs in the background")
         return HarnessAsk(
-            prompt=f"Claude Code wants to run: {command}",
-            level=command_level(command),
+            prompt=f"Claude Code wants to run: {approval_text(command)}",
+            level=rating.level,
             details="\n".join(details),
+            protected=rating.protected,
         )
     if tool_name in _CLAUDE_WRITE_TOOLS:
         path = str(inp.get("file_path") or inp.get("notebook_path") or "")
@@ -236,10 +264,14 @@ def claude_code_ask(tool_name: str, tool_input: dict, workspace: str) -> Harness
             body = _clip(inp.get("new_source") or "")
         else:
             body = f"Replace:\n{_clip(inp.get('old_string') or '', 2000)}\nWith:\n{_clip(inp.get('new_string') or '', 2000)}"
+        level, protected = write_risk(path, workspace) if path else (PermissionLevel.HIGH, None)
+        if protected:
+            body = f"This file is {protected}. A change here can run code later or change what agents may do.\n{body}"
         return HarnessAsk(
             prompt=f"Claude Code wants to {verb} {path}",
-            level=write_level(path, workspace) if path else PermissionLevel.HIGH,
+            level=level,
             details=body,
+            protected=bool(protected),
         )
     if tool_name in _CLAUDE_READ_TOOLS:
         path = str(inp.get("file_path") or inp.get("path") or inp.get("notebook_path") or "")
@@ -286,8 +318,16 @@ async def answer_claude_code(
 
 def codex_command_ask(params: dict, workspace: str) -> HarnessAsk:
     command = str(params.get("command") or "")
-    level = command_level(command) if command else PermissionLevel.HIGH
+    cwd = str(params.get("cwd") or workspace)
+    rating = (
+        command_rating(command, cwd)
+        if command
+        else _CommandRating(PermissionLevel.HIGH, False, ("Codex did not say which command",))
+    )
+    level = rating.level
     details = []
+    if rating.reasons:
+        details.append("Why it asks: " + "; ".join(rating.reasons[:4]))
     if params.get("reason"):
         details.append(f"Codex says: {params['reason']}")
     details.append(f"Working directory: {params.get('cwd') or workspace}")
@@ -297,31 +337,40 @@ def codex_command_ask(params: dict, workspace: str) -> HarnessAsk:
         level = _max(level, PermissionLevel.MEDIUM)
     if params.get("kind") == "writeStdin":
         level = _max(level, PermissionLevel.MEDIUM)
-        prompt = f"Codex wants to type into a running command: {command}"
+        prompt = f"Codex wants to type into a running command: {approval_text(command)}"
     else:
-        prompt = f"Codex wants to run: {command or '(command not given)'}"
-    return HarnessAsk(prompt=prompt, level=level, details="\n".join(details))
+        prompt = f"Codex wants to run: {approval_text(command) if command else '(command not given)'}"
+    return HarnessAsk(prompt=prompt, level=level, details="\n".join(details), protected=rating.protected)
 
 
 def codex_file_change_ask(params: dict, changes: Optional[list], workspace: str) -> HarnessAsk:
     paths = [str(c.get("path") or "") for c in (changes or []) if isinstance(c, dict)]
     paths = [p for p in paths if p]
-    if paths:
-        level = _max(*(write_level(p, workspace) for p in paths))
-    else:
-        level = PermissionLevel.HIGH
+    risks = [write_risk(p, workspace) for p in paths]
+    level = _max(*(r[0] for r in risks)) if risks else PermissionLevel.HIGH
+    protected = [r[1] for r in risks if r[1]]
     details = []
     if params.get("reason"):
         details.append(f"Codex says: {params['reason']}")
     grant_root = params.get("grantRoot")
     if grant_root:
-        level = _max(level, write_level(str(grant_root), workspace), PermissionLevel.HIGH)
+        root_level, root_protected = write_risk(str(grant_root), workspace)
+        level = _max(level, root_level, PermissionLevel.HIGH)
+        if root_protected:
+            protected.append(root_protected)
         details.append(f"Also asks to write anywhere under {grant_root}")
+    if protected:
+        details.insert(0, f"Changes {protected[0]}. A change here can run code later or change what agents may do.")
     for c in changes or []:
         if isinstance(c, dict):
             details.append(f"{(c.get('kind') or {}).get('type') or 'update'} {c.get('path')}:\n{_clip(c.get('diff') or '', 2000)}")
     shown = ", ".join(paths) if paths else "files it did not name"
-    return HarnessAsk(prompt=f"Codex wants to change {shown}", level=level, details="\n".join(details))
+    return HarnessAsk(
+        prompt=f"Codex wants to change {shown}",
+        level=level,
+        details="\n".join(details),
+        protected=bool(protected),
+    )
 
 
 def codex_permissions_ask(params: dict) -> HarnessAsk:
