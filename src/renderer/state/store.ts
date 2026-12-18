@@ -6436,7 +6436,8 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
       })
       if (!res?.ok) {
         set({ settings: prev })
-        useHarness.getState().showToast('Failed to save settings', 'warn')
+        // The owner said no in the confirm dialog: nothing failed.
+        if (!res?.cancelled) useHarness.getState().showToast('Failed to save settings', 'warn')
       } else if (res.settings) {
         set({ settings: res.settings as DesktopSettings })
       }

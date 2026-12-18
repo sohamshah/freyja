@@ -56,9 +56,7 @@ export function ComputerPermissionWizard() {
       // opened again on the next toggle with no word why.
       let error = ''
       try {
-        const res = await api.settingsUpdate({
-          computer: { ...settings.computer, wizardState: 'done' },
-        })
+        const res = await api.settingsUpdate({ computer: { wizardState: 'done' } })
         if (res && res.ok === false) error = res.error || 'the settings could not be saved'
       } catch (err) {
         error = String(err)

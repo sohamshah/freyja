@@ -2,7 +2,7 @@
 // (src/main/linkPolicy.ts). Run from the repo root:
 //   npx tsx test-link-policy.mjs
 import assert from 'node:assert/strict'
-import { isAppPageUrl, externalUrlAction, isRiskyToOpen } from './src/main/linkPolicy.ts'
+import { isAppPageUrl, externalUrlAction, isRiskyToOpen, settingsPatchProblem } from './src/main/linkPolicy.ts'
 
 let failures = 0
 function check(name, fn) {
@@ -67,6 +67,15 @@ check('a file the OS would run is revealed, not opened', () => {
   assert.ok(isRiskyToOpen('/Applications/Evil.app', dir))
   assert.ok(!isRiskyToOpen('/Users/me/report.md', file(0o644)))
   assert.ok(!isRiskyToOpen('/Users/me/project', dir))
+})
+
+check('the settings IPC changes only what the app screens change', () => {
+  assert.equal(settingsPatchProblem({ permissions: { autoApprove: 'low' }, island: { enabled: true } }), null)
+  assert.equal(settingsPatchProblem({ computer: { enabled: true, wizardState: 'done' } }), null)
+  assert.ok(settingsPatchProblem({ computer: { blocklist: [] } }))
+  assert.ok(settingsPatchProblem({ computer: { allowlist: ['com.apple.keychainaccess'] } }))
+  assert.ok(settingsPatchProblem({ version: 2 }))
+  assert.ok(settingsPatchProblem(null))
 })
 
 if (failures) {

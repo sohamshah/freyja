@@ -131,3 +131,24 @@ const TIER_ORDER: readonly PermissionTier[] = ['none', 'low', 'medium', 'high', 
 export function tierRank(tier: unknown): number {
   return TIER_ORDER.indexOf(tier as PermissionTier)
 }
+
+/** Settings the app's own screens change. Anything else is edited in
+ *  ~/.freyja/settings.json, never through IPC. */
+export function settingsPatchProblem(patch: unknown): string | null {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return 'bad settings patch'
+  const allowed: Record<string, readonly string[]> = {
+    permissions: ['autoApprove'],
+    computer: ['enabled', 'wizardState'],
+    appearance: ['theme'],
+    island: ['enabled', 'notchWidth'],
+  }
+  for (const [section, value] of Object.entries(patch as Record<string, unknown>)) {
+    const keys = allowed[section]
+    if (!keys) return `settings.${section} cannot be changed here`
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return `bad settings.${section}`
+    for (const key of Object.keys(value)) {
+      if (!keys.includes(key)) return `settings.${section}.${key} cannot be changed here; edit ~/.freyja/settings.json`
+    }
+  }
+  return null
+}

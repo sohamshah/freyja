@@ -38,7 +38,7 @@ import { startArtifactServer, type ArtifactServer } from './artifactServer.js'
 import { startInputProxy, type InputProxy } from './inputProxy.js'
 import { IPC, type AppInfo, type BridgeCommand } from '../shared/events.js'
 import { configureAppPages, handle, trustWebContents } from './ipcGuard.js'
-import { externalUrlAction, isRiskyToOpen, tierRank } from './linkPolicy.js'
+import { externalUrlAction, isRiskyToOpen, settingsPatchProblem, tierRank } from './linkPolicy.js'
 import { isBinaryType, isStreamableType, mimeTypeForPath } from '../shared/mime.js'
 import {
   deleteSession as persistDeleteSession,
@@ -694,6 +694,42 @@ function initBridge() {
     })
 }
 
+/**
+ * Ask the owner in a native dialog. Page script cannot click, read or
+ * dismiss it, so a change that makes the agent more powerful needs a real
+ * click even when script in the page asked for it. Cancel is the default
+ * button, so a stray Enter does not approve.
+ */
+async function confirmWithOwner(message: string, detail: string, confirmLabel: string): Promise<boolean> {
+  const opts: Electron.MessageBoxOptions = {
+    type: 'warning',
+    buttons: [confirmLabel, 'Cancel'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+    message,
+    detail,
+  }
+  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+  const res = parent ? await dialog.showMessageBox(parent, opts) : await dialog.showMessageBox(opts)
+  return res.response === 0
+}
+
+const TIER_DETAIL: Record<string, string> = {
+  low: 'Freyja will run low-risk tools without asking.',
+  medium: 'Freyja will run low and medium-risk tools without asking.',
+  high: 'Freyja will run high-risk tools, such as shell commands and file writes, without asking.',
+  yolo: 'Freyja will run every tool without asking, destructive commands included.',
+}
+
+function confirmTierRaise(tier: string, scope: string): Promise<boolean> {
+  return confirmWithOwner(
+    `Stop asking before ${tier}-risk tools in ${scope}?`,
+    TIER_DETAIL[tier] ?? '',
+    'Stop asking',
+  )
+}
+
 function setupIpc() {
   handle(IPC.appInfo, (): AppInfo => {
     return {
@@ -738,6 +774,15 @@ function setupIpc() {
   }, { from: ['island'] })
 
   handle(IPC.sendCommand, async (_event, cmd: BridgeCommand) => {
+    // Raising one session to high or yolo needs the owner's click in a
+    // native dialog, whichever process owns the session.
+    if (cmd?.type === 'set_permission_policy') {
+      const tier = String((cmd as any).autoApprove || '')
+      if (tierRank(tier) < 0) return { ok: false, error: 'unknown permission tier' }
+      if (tierRank(tier) >= tierRank('high') && !(await confirmTierRaise(tier, 'this session'))) {
+        return { ok: false, cancelled: true, error: 'cancelled' }
+      }
+    }
     // Gateway-routed sessions live inside the daemon (Slack today,
     // plus any sub-agents the daemon spawned beneath them). We route
     // the command to the daemon's control-channel file so its loop
@@ -1356,6 +1401,19 @@ function setupIpc() {
 
   handle(IPC.settingsUpdate, async (_event, patch: Partial<DesktopSettings>) => {
     try {
+      const problem = settingsPatchProblem(patch)
+      if (problem) return { ok: false, error: problem }
+      const nextTier = patch.permissions?.autoApprove
+      if (nextTier !== undefined) {
+        if (tierRank(nextTier) < 0) return { ok: false, error: 'unknown permission tier' }
+        const currentTier = loadSettings().permissions?.autoApprove
+        if (
+          tierRank(nextTier) > tierRank(currentTier) &&
+          !(await confirmTierRaise(nextTier, 'every new session'))
+        ) {
+          return { ok: false, cancelled: true, error: 'cancelled' }
+        }
+      }
       const next = saveSettings(patch)
       // Appearance lands on the window right away; the renderer sees the
       // change through `prefers-color-scheme` and re-skins itself.
@@ -1410,7 +1468,14 @@ function setupIpc() {
   })
 
   handle(IPC.gatewayStatus, async () => handleGatewayStatus())
-  handle(IPC.gatewayInstall, async () => handleGatewayInstall())
+  handle(IPC.gatewayInstall, async () => {
+    const ok = await confirmWithOwner(
+      'Install the Slack gateway?',
+      'It runs in the background at login and answers Slack messages as your agent.',
+      'Install',
+    )
+    return ok ? handleGatewayInstall() : { ok: false, error: 'cancelled' }
+  })
   handle(IPC.gatewayUninstall, async () => handleGatewayUninstall())
   handle(IPC.gatewayStart, async () => handleGatewayStart())
   handle(IPC.gatewayStop, async () => handleGatewayStop())
@@ -1424,13 +1489,28 @@ function setupIpc() {
   )
   handle(
     IPC.slackSaveTokens,
-    async (_e, botToken: string, appToken: string) =>
-      handleSlackSaveTokens(botToken, appToken),
+    async (_e, botToken: string, appToken: string) => {
+      const ok = await confirmWithOwner(
+        'Save these Slack tokens?',
+        'Freyja will connect to the Slack workspace these tokens belong to and replace any tokens saved before.',
+        'Save',
+      )
+      return ok ? handleSlackSaveTokens(botToken, appToken) : { ok: false, error: 'cancelled' }
+    },
   )
   handle(
     IPC.slackSetAllowlist,
-    async (_e, teamId: string, userIds: string[], enforce: boolean) =>
-      handleSlackSetAllowlist(teamId, userIds, enforce),
+    async (_e, teamId: string, userIds: string[], enforce: boolean) => {
+      const who = Array.isArray(userIds) && userIds.includes('*')
+        ? 'every member of the workspace'
+        : `${Array.isArray(userIds) ? userIds.length : 0} named member(s)`
+      const ok = await confirmWithOwner(
+        'Change who can talk to your agent in Slack?',
+        `After this, ${who} can send it work${enforce ? '' : ', and the list is not enforced'}.`,
+        'Change',
+      )
+      return ok ? handleSlackSetAllowlist(teamId, userIds, enforce) : { ok: false, error: 'cancelled' }
+    },
   )
   handle(IPC.slackGetConfig, async () => handleSlackGetConfig())
   handle(IPC.jevClassify, async (_e, query: string) => classifyPaletteQuery(String(query ?? '')), {
