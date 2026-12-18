@@ -40,7 +40,8 @@ logger = logging.getLogger(__name__)
 def freyja_home() -> Path:
     """Resolve the Freyja home directory, creating it if missing."""
     home = Path(os.environ.get("FREYJA_HOME") or (Path.home() / ".freyja"))
-    home.mkdir(parents=True, exist_ok=True)
+    # Owner-only: it holds keys and transcripts (K8).
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
     return home
 
 
@@ -58,7 +59,7 @@ def takeover_marker_path() -> Path:
 
 def logs_dir() -> Path:
     p = freyja_home() / "logs"
-    p.mkdir(parents=True, exist_ok=True)
+    p.mkdir(parents=True, exist_ok=True, mode=0o700)
     return p
 
 

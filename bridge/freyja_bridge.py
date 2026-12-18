@@ -238,7 +238,9 @@ def _write_debug_log(event: dict[str, Any]) -> None:
         # Stamp each row with wall-clock time so an external watcher
         # can correlate against system logs / crash dumps.
         trimmed["_t"] = time.time()
-        with _DEBUG_LOG_PATH.open("a") as f:
+        from bridge.private_files import private_open
+
+        with private_open(_DEBUG_LOG_PATH, "a") as f:
             f.write(json.dumps(trimmed, ensure_ascii=False, default=str))
             f.write("\n")
     except Exception:  # noqa: BLE001
@@ -649,7 +651,9 @@ def _append_session_event_jsonl(session_id: str, event: dict[str, Any]) -> None:
             if fp is None or fp.closed:
                 path = _session_event_path(session_id)
                 path.parent.mkdir(parents=True, exist_ok=True)
-                fp = open(path, "a", encoding="utf-8")  # noqa: SIM115
+                from bridge.private_files import private_open
+
+                fp = private_open(path, "a")  # noqa: SIM115
                 _SESSION_EVENT_FILES[session_id] = fp
                 # Enforce the LRU cap. Eviction happens only on new opens,
                 # which is when an unbounded cache would otherwise grow.
@@ -19473,6 +19477,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args(sys.argv[1:])
+    # ~/.freyja holds keys and every transcript: owner-only (K8).
+    from bridge.private_files import secure_freyja_home
+
+    secure_freyja_home()
     # Headless / scheduler-only mode (LaunchAgent daemon entry).
     # No stdin command loop, no renderer IPC — just bring up the
     # scheduler and the gateway, then run until killed. The flag also

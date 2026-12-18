@@ -118,8 +118,12 @@ def save_env_values(updates: dict[str, str]) -> Path:
     if not output.endswith("\n"):
         output += "\n"
 
+    from bridge.private_files import write_private_text
+
+    # 0600 from the start: a tmp written with the umask was readable by
+    # others until the chmod below (K8).
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(output, encoding="utf-8")
+    write_private_text(tmp, output)
     tmp.replace(path)
 
     # Tighten perms — this file holds tokens. Owner read/write only.

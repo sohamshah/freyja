@@ -560,7 +560,8 @@ function writeValue(sink: Sink, value: unknown, depth: number): void {
 /** Fill a file through a sink. The file appears only when it is whole. */
 function writeAtomically(dest: string, fill: (sink: Sink) => void): void {
   const partial = `${dest}.partial`
-  const fd = fs.openSync(partial, 'w')
+  // Exports and records hold whole transcripts: owner-only (security review K8).
+  const fd = fs.openSync(partial, 'w', 0o600)
   try {
     const sink = new Sink(fd)
     fill(sink)

@@ -24,13 +24,13 @@ export function desktopLog(message: string): void {
   const line = `${new Date().toISOString()} pid=${process.pid} +${sinceStart}ms ${message}\n`
   console.log(`[desktop] ${message}`)
   try {
-    fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true })
+    fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true, mode: 0o700 })
     try {
       if (fs.statSync(LOG_FILE).size > MAX_BYTES) fs.renameSync(LOG_FILE, `${LOG_FILE}.1`)
     } catch {
       // No log yet.
     }
-    fs.appendFileSync(LOG_FILE, line)
+    fs.appendFileSync(LOG_FILE, line, { mode: 0o600 })
   } catch {
     // A log line is never worth failing a launch or a quit.
   }

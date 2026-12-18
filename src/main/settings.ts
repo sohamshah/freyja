@@ -92,7 +92,7 @@ export function normalizeAppearanceTheme(value: unknown): AppearanceTheme {
 
 function ensureDir(): void {
   if (!fs.existsSync(SETTINGS_DIR)) {
-    fs.mkdirSync(SETTINGS_DIR, { recursive: true })
+    fs.mkdirSync(SETTINGS_DIR, { recursive: true, mode: 0o700 })
   }
 }
 
@@ -126,7 +126,7 @@ export function saveSettings(patch: Partial<DesktopSettings>): DesktopSettings {
   const current = loadSettings()
   const next = merge(current, patch)
   const tmp = SETTINGS_FILE + '.tmp'
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 })
   fs.renameSync(tmp, SETTINGS_FILE)
   return next
 }

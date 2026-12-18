@@ -3806,6 +3806,10 @@ async def _async_main(*, replace: bool) -> int:
         return 0
 
     _setup_logging()
+    # ~/.freyja holds keys and every transcript: owner-only (K8).
+    from bridge.private_files import secure_freyja_home
+
+    secure_freyja_home()
     _load_env_into_os_environ()
 
     logger.info(

@@ -25,6 +25,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterator
 
+from bridge.private_files import private_open, write_private_text
+
 logger = logging.getLogger(__name__)
 
 SESSIONS_DIR = Path.home() / ".freyja" / "sessions"
@@ -82,7 +84,7 @@ def save_goal_state(session_id: str, data: dict[str, Any]) -> None:
     payload.setdefault("version", 1)
     payload.setdefault("sessionId", session_id)
     try:
-        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        write_private_text(tmp, json.dumps(payload, separators=(",", ":")))
         tmp.replace(dest)
     except Exception:
         logger.exception("Failed to save goal state for %s", session_id)
@@ -259,7 +261,7 @@ def _write_inbox(session_id: str, data: dict[str, Any]) -> None:
     dest = _inbox_path(session_id)
     tmp = dest.with_suffix(".tmp")
     try:
-        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        write_private_text(tmp, json.dumps(data, separators=(",", ":")))
         tmp.replace(dest)
     except Exception:
         logger.exception("Failed to save inbox for %s", session_id)
@@ -324,7 +326,7 @@ def append_raw_message(
     }
     externalize_images(payload)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
+    with private_open(path, "a") as fh:
         fh.write(jsonl_line(payload))
         fh.write("\n")
 
@@ -423,7 +425,7 @@ def append_subagent_compaction(
         }
         path = compactions_path(session_id)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
+        with private_open(path, "a") as fh:
             fh.write(jsonl_line(row))
             fh.write("\n")
     except Exception:  # noqa: BLE001
@@ -490,7 +492,7 @@ def save_subagent_state(session_id: str, data: dict[str, Any]) -> None:
     dest = _subagent_path(session_id)
     tmp = dest.with_suffix(".tmp")
     try:
-        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        write_private_text(tmp, json.dumps(data, separators=(",", ":")))
         tmp.replace(dest)
     except Exception:
         logger.exception("Failed to save subagent state for %s", session_id)
@@ -533,7 +535,7 @@ def save_transcript(session_id: str, data: dict[str, Any]) -> None:
     tmp = dest.with_suffix(".tmp")
     try:
         externalize_images(data)
-        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        write_private_text(tmp, json.dumps(data, separators=(",", ":")))
         tmp.replace(dest)
     except Exception:
         logger.exception("Failed to save transcript for %s", session_id)
@@ -636,7 +638,7 @@ def keep_settings(session_id: str, aside: Path) -> Path | None:
     }
     tmp = aside.with_name(f"{aside.name}.tmp")
     try:
-        tmp.write_text(json.dumps(settings, separators=(",", ":")), encoding="utf-8")
+        write_private_text(tmp, json.dumps(settings, separators=(",", ":")))
         _link_unless_there(tmp, path)
     except OSError:
         logger.exception("Failed to keep the settings of %s", session_id)
@@ -1198,7 +1200,7 @@ def _clone_json_file(
     tmp = dst.with_suffix(dst.suffix + ".tmp")
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        write_private_text(tmp, json.dumps(data, separators=(",", ":")))
         tmp.replace(dst)
         return True
     except Exception:
@@ -1229,7 +1231,7 @@ def _clone_jsonl_file(
     tmp = dst.with_suffix(dst.suffix + ".tmp")
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
-        with src.open("r", encoding="utf-8") as fin, tmp.open("w", encoding="utf-8") as fout:
+        with src.open("r", encoding="utf-8") as fin, private_open(tmp, "w") as fout:
             for line in fin:
                 raw = line.strip()
                 if not raw:
@@ -1413,16 +1415,15 @@ def clone_compaction_snapshots(
         try:
             if ext == "json":
                 data = json.loads(path.read_text(encoding="utf-8"))
-                dst.write_text(
-                    json.dumps(remap_ids(data, id_remap), separators=(",", ":")),
-                    encoding="utf-8",
+                write_private_text(
+                    dst, json.dumps(remap_ids(data, id_remap), separators=(",", ":")),
                 )
             else:
                 text = path.read_text(encoding="utf-8")
                 for old, new in id_remap.items():
                     if old:
                         text = text.replace(old, new)
-                dst.write_text(text, encoding="utf-8")
+                write_private_text(dst, text)
             written += 1
         except Exception:
             logger.exception("branch: cannot clone compaction snapshot %s", path)

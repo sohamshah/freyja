@@ -41,7 +41,7 @@ let indexWriteQueue: Promise<unknown> = Promise.resolve()
 
 function ensureDir(): void {
   if (!fs.existsSync(SESSIONS_DIR)) {
-    fs.mkdirSync(SESSIONS_DIR, { recursive: true })
+    fs.mkdirSync(SESSIONS_DIR, { recursive: true, mode: 0o700 })
   }
 }
 
@@ -231,7 +231,7 @@ const fs = require('node:fs')
 parentPort.on('message', ({ id, filePath, tmpPath, value }) => {
   try {
     const raw = JSON.stringify(value)
-    fs.writeFileSync(tmpPath, raw, 'utf8')
+    fs.writeFileSync(tmpPath, raw, { encoding: 'utf8', mode: 0o600 })
     fs.renameSync(tmpPath, filePath)
     parentPort.postMessage({ id, bytes: Buffer.byteLength(raw, 'utf8') })
   } catch (err) {
@@ -300,7 +300,8 @@ async function writeJsonAtomicHere(filePath: string, value: unknown): Promise<nu
   const raw = JSON.stringify(value)
   const bytes = Buffer.byteLength(raw, 'utf8')
   const tmp = tmpPathFor(filePath)
-  await fs.promises.writeFile(tmp, raw, 'utf8')
+  // Sessions hold every transcript: owner-only (security review K8).
+  await fs.promises.writeFile(tmp, raw, { encoding: 'utf8', mode: 0o600 })
   await fs.promises.rename(tmp, filePath)
   return bytes
 }
