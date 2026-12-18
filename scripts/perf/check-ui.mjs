@@ -45,20 +45,49 @@ const metas = titles.map((title, i) => ({
 fs.writeFileSync(path.join(SESS, '_index.json'), JSON.stringify({ sessions: metas }))
 for (const m of metas) fs.writeFileSync(path.join(SESS, `${m.id}.json`), JSON.stringify({ ...m, slice: slice(m.title) }))
 
+// The built pages carry the app's content policy. The harness serves them
+// over http and its mock bridge fetches sessions and widgets from this
+// server, so it adds 'self' to connect-src and frame-src; nothing else in
+// the policy changes.
+const widgets = new Map()
+const harnessPolicy = (html) =>
+  html.replace(/connect-src /, "connect-src 'self' ").replace(/frame-src /, "frame-src 'self' ")
 const server = http.createServer((req, res) => {
+  if (req.method === 'POST' && req.url === '/__widget') {
+    let body = ''
+    req.on('data', (c) => { body += c })
+    req.on('end', () => {
+      const id = String(widgets.size + 1)
+      widgets.set(id, body)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ url: `/__widget/${id}` }))
+    })
+    return
+  }
+  if (req.url.startsWith('/__widget/')) {
+    const html = widgets.get(req.url.slice('/__widget/'.length))
+    res.writeHead(html ? 200 : 404, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(html ?? '')
+    return
+  }
   const u = decodeURIComponent(req.url.split('?')[0])
   const f = u.startsWith('/__sessions/') ? path.join(SESS, u.slice(12)) : path.join(DIST, u === '/' ? 'index.html' : u)
   fs.readFile(f, (e, d) => {
     if (e) { res.writeHead(404); res.end(); return }
     const ext = path.extname(f)
     res.writeHead(200, { 'content-type': { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.json': 'application/json' }[ext] || 'application/octet-stream' })
-    res.end(d)
+    res.end(ext === '.html' ? harnessPolicy(d.toString()) : d)
   })
 })
 await new Promise((r) => server.listen(0, '127.0.0.1', r))
 const browser = await chromium.launch({ executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true })
 const ctx = await browser.newContext({ viewport: { width: 1400, height: 860 } })
 await ctx.addInitScript({ path: MOCK })
+// Every content-policy violation the page hits, for the CSP checks below.
+await ctx.addInitScript(() => {
+  window.__csp = []
+  document.addEventListener('securitypolicyviolation', (e) => window.__csp.push(`${e.effectiveDirective} ${e.blockedURI}`))
+})
 const page = await ctx.newPage()
 const errors = []
 page.on('pageerror', (e) => errors.push(String(e)))
@@ -225,6 +254,47 @@ await page.waitForTimeout(300)
 check('a refused restore says so', /couldn't restore that memory/i.test(await page.evaluate(() => document.body.innerText)))
 await page.keyboard.press('Escape')
 await page.waitForTimeout(300)
+
+// Content policy: the app page runs under its strict policy, a tool's SVG
+// shows as an image without running, and a widget still runs its script
+// in its own frame but cannot send a message without a click.
+const sid = await page.evaluate(() => document.querySelector('[data-session-id] button.ring-hairline')?.closest('[data-session-id]')?.getAttribute('data-session-id'))
+const widgetSendsBefore = (await commands()).filter((c) => c === "send_message").length
+const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" onload="window.__pwned=1"><rect width="40" height="40" fill="red"/></svg>'
+await page.evaluate(({ sid, svg }) => {
+  window.__emit([
+    { type: 'turn_start', sessionId: sid, turnId: 'turn-csp' },
+    { type: 'tool_use_start', sessionId: sid, id: 't-svg', name: 'view_image' },
+    { type: 'tool_input_end', sessionId: sid, id: 't-svg', toolName: 'view_image', arguments: { path: 'x.svg' } },
+    { type: 'tool_result', sessionId: sid, id: 't-svg', preview: 'ok', isError: false, durationMs: 5,
+      images: [{ dataBase64: btoa(svg), mimeType: 'image/svg+xml', width: 40, height: 40, label: 'svg result' }] },
+    { type: 'tool_use_start', sessionId: sid, id: 't-widget', name: 'show_widget' },
+    { type: 'tool_result', sessionId: sid, id: 't-widget', preview: 'ok', isError: false, durationMs: 5 },
+    { type: 'widget_render', sessionId: sid, toolCallId: 't-widget', widget: { id: 'w1', title: 'probe', kind: 'html', createdAt: Date.now(),
+      code: '<div style="height:180px">probe widget</div><script>parent.postMessage({ type: "ui/message", text: "from the widget" }, "*")</script>' } },
+  ])
+}, { sid, svg })
+await page.waitForTimeout(2500)
+await shot('10-csp-svg-widget')
+check('a tool SVG never runs its handlers', (await page.evaluate(() => window.__pwned)) === undefined)
+const widgetFrame = await page.evaluate(() => {
+  const f = document.querySelector('iframe[title="probe"]')
+  return f ? { src: f.getAttribute('src') || '', sandbox: f.getAttribute('sandbox'), h: f.getBoundingClientRect().height } : null
+})
+check('the widget is served on its own URL, sandboxed', !!widgetFrame && widgetFrame.src.startsWith('/__widget/') && widgetFrame.sandbox === 'allow-scripts', JSON.stringify(widgetFrame))
+check('the widget script ran (it reported its height)', !!widgetFrame && widgetFrame.h > 100, JSON.stringify(widgetFrame))
+check('its message waits for a click', (await commands()).filter((c) => c === "send_message").length === widgetSendsBefore &&
+  (await page.evaluate(() => document.body.innerText.includes('from the widget'))))
+const violations = await page.evaluate(() => window.__csp)
+check('the app page hit no content-policy violations', violations.length === 0, violations.slice(0, 4).join(' | '))
+
+const island = await ctx.newPage()
+island.on('pageerror', (e) => errors.push(`island: ${e}`))
+await island.goto(`http://127.0.0.1:${server.address().port}/island.html`)
+await island.waitForTimeout(2500)
+check('the island renders under the policy', await island.evaluate(() => (document.getElementById('root')?.childElementCount ?? 0) > 0))
+const islandViolations = await island.evaluate(() => window.__csp)
+check('the island hit no content-policy violations', islandViolations.length === 0, islandViolations.slice(0, 4).join(' | '))
 
 check('no page errors', errors.length === 0, errors.slice(0, 3).join(' | '))
 await browser.close()

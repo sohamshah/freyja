@@ -563,20 +563,9 @@ function HtmlRenderer({ path }: { path: string }) {
     )
   }
 
-  // No preview origin — fall back to the static frame rather than nothing.
-  return (
-    <div className="flex h-full flex-col">
-      <PreviewNotice tone="warn">
-        preview server unavailable — scripts and linked assets are disabled
-      </PreviewNotice>
-      <iframe
-        src={`file://${path}`}
-        className="min-h-0 flex-1 border-0 bg-white"
-        sandbox=""
-        title="HTML preview (static)"
-      />
-    </div>
-  )
+  // No preview origin. A file:// frame is outside the app's content policy,
+  // so say so instead of showing a blank frame.
+  return <MediaUnavailable path={path} size={0} what="HTML" />
 }
 
 // ─── Image ──────────────────────────────────────────────────────────

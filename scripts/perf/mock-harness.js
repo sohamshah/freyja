@@ -63,6 +63,12 @@
       return { ok: true, bytes: 0, durationMs: 0 }
     },
     async settingsGet() { return { ok: false } },
+    // The app serves widgets from main on their own scheme; the harness
+    // server stands in for it (check-ui.mjs).
+    async widgetServe(html) {
+      const r = await fetch('/__widget', { method: 'POST', body: html })
+      return r.ok ? { ok: true, url: (await r.json()).url } : { ok: false }
+    },
     async getAppInfo() { return { version: 'harness' } },
   }
   window.harness = new Proxy(base, {
