@@ -27,6 +27,17 @@ function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ESCAPE_MAP[c] ?? c)
 }
 
+/** Link targets a rendered message may carry: web and mail links, local
+ *  file paths (the main process only reveals those in Finder), and in-page
+ *  anchors. `url` is already HTML-escaped. Control characters and spaces
+ *  are dropped before the check, as a browser drops them when it parses
+ *  the scheme. */
+export function isSafeHref(url: string): boolean {
+  const u = url.replace(/&amp;/g, '&').replace(/[\u0000- \u007f]/g, '').toLowerCase()
+  if (u.startsWith('#') || (u.startsWith('/') && !u.startsWith('//'))) return true
+  return /^(https?:\/\/|mailto:|file:\/\/)/.test(u)
+}
+
 // ── Math (KaTeX) ───────────────────────────────────────────────────────────
 // Math is extracted from the raw source into sentinel placeholders BEFORE any
 // markdown/escaping runs, so `_`, `^`, `\`, `*`, `<`, `&` inside TeX are never
@@ -146,10 +157,13 @@ function inline(src: string): string {
   out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, (_m, pre, t) => `${pre}<em>${t}</em>`)
   out = out.replace(/(^|[^_])_([^_\n]+)_/g, (_m, pre, t) => `${pre}<em>${t}</em>`)
   out = out.replace(/~~([^~\n]+)~~/g, (_m, t) => `<del>${t}</del>`)
-  // Markdown-style links [label](url)
+  // Markdown-style links [label](url). A link whose scheme is not on the
+  // safe list keeps its label as plain text: a model-written
+  // `javascript:` or `smb:` link must not become something to click.
   out = out.replace(
     /\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;([^&]+)&quot;)?\)/g,
     (_m, label, url, title) => {
+      if (!isSafeHref(url)) return label
       const t = title ? ` title="${title}"` : ''
       return `<a href="${url}" target="_blank" rel="noreferrer"${t}>${label}</a>`
     },

@@ -325,12 +325,17 @@ function PdfRenderer({ path, size }: { path: string; size: number }) {
 // ─── SVG ────────────────────────────────────────────────────────────
 
 function SvgRenderer({ content, path }: { content: string; path: string }) {
-  // A <script> inserted through innerHTML never executes, so a generated SVG
-  // that draws itself in JS renders as a blank frame. Those get a real
-  // document via the preview origin; static SVGs stay inline, where they
-  // inherit the pane's layout and scale to it.
+  // A generated SVG is never inserted into this window's DOM: its event
+  // handlers would run here, next to the whole preload API. A static SVG is
+  // drawn through <img>, where the browser runs no script. An SVG that draws
+  // itself in JS gets a real document instead, in a sandboxed frame on the
+  // preview origin, so its scripts run with an opaque origin.
   const scripted = /<script[\s>]/i.test(content)
   const served = useServedUrl(path)
+  const src = useMemo(
+    () => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(content)}`,
+    [content],
+  )
 
   if (scripted) {
     if (served === undefined) return <LoadingPane />
@@ -355,11 +360,9 @@ function SvgRenderer({ content, path }: { content: string; path: string }) {
     <div className="flex h-full flex-col">
       <div className="flex-1 overflow-auto bg-[#fafafa] p-8">
         <div className="mx-auto max-w-[960px]">
-          <div
-            className="flex items-center justify-center rounded-xl bg-white p-8 shadow-sm ring-hairline"
-            // eslint-disable-next-line react/no-danger
-            dangerouslySetInnerHTML={{ __html: content }}
-          />
+          <div className="flex items-center justify-center rounded-xl bg-white p-8 shadow-sm ring-hairline">
+            <img src={src} alt={path} className="block h-auto max-h-[80vh] w-full object-contain" draggable={false} />
+          </div>
         </div>
       </div>
     </div>
