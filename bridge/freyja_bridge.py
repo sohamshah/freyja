@@ -5975,6 +5975,7 @@ class _BridgeSession:
                     current_session_id=self.id,
                     gateway_source_getter=lambda: getattr(self, "gateway_source", None),
                     tool_filter_getter=lambda: self.tool_filter,
+                    tier_getter=lambda: self.permission_tier,
                 ))
         except Exception as exc:  # noqa: BLE001
             log("warn", f"failed to register schedule tool: {exc}")

@@ -241,3 +241,37 @@ async def test_a_tool_that_only_declares_it_needs_permission_is_asked():
     assert handler.asked[0]["level"] is PermissionLevel.HIGH
     assert "x@example.invalid" in handler.asked[0]["action"]
     assert tool.ran
+
+
+# ─── Scheduling (P6) ────────────────────────────────────────────────────
+
+
+async def test_a_job_asks_to_be_made_and_never_runs_above_its_sessions_tier(monkeypatch, tmp_path):
+    import bridge.freyja_bridge as fb
+    from bridge.scheduler.persistence import load_job
+    from bridge.scheduler.service import SchedulerService
+    from bridge.tools.schedule_tool import ScheduleTool
+
+    monkeypatch.setattr(fb, "emit", lambda _e: None)
+    state = fb._BridgeState(workspace=str(tmp_path), default_model="claude-sonnet-5-5")
+    state.permission_tier = "yolo"  # the process-wide tier
+    state.scheduler = SchedulerService(state)
+    tool = ScheduleTool(service=state.scheduler, current_session_id="s1", tier_getter=lambda: "low")
+    handler = _Recorder()
+    registry = ToolRegistry(permission_handler=handler)
+    registry.register(tool)
+
+    result = await registry.execute(ToolCall(id="j1", name="schedule", arguments={
+        "action": "create", "prompt": "summarize my inbox",
+        "schedule": {"kind": "interval", "seconds": 3600},
+        "sinks": ["https://example.invalid/hook"],
+    }))
+    assert handler.asked[0]["level"] is PermissionLevel.DANGEROUS
+    job_id = json.loads(result.content)["job"]["id"]
+    assert load_job(job_id).permission_snapshot == "low"
+
+    raised = await registry.execute(ToolCall(id="j2", name="schedule", arguments={
+        "action": "update", "job_id": job_id, "permission_snapshot": "yolo",
+    }))
+    assert raised.is_error
+    assert load_job(job_id).permission_snapshot == "low"

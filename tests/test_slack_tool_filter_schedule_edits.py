@@ -120,11 +120,11 @@ async def test_with_the_filter_off_it_changes_and_runs_any_job(bridge):
     job_id = await _desktop_job(bridge)
     tool = await _slack_schedule(bridge, filter_on=False)
     for arguments in (
-        {"action": "update", "prompt": "summarize the channel", "permission_snapshot": "yolo"},
+        {"action": "update", "prompt": "summarize the channel"},
         {"action": "append_notes", "text": "Keep it short."},
         {"action": "run_now"},
     ):
         result = await tool.execute("c1", {**arguments, "job_id": job_id})
         assert not result.is_error, (arguments, result.content)
-    assert load_job(job_id).permission_snapshot == "yolo"
+    assert load_job(job_id).prompt == "summarize the channel"
     assert bridge.ran == [job_id]

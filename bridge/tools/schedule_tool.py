@@ -34,6 +34,11 @@ from bridge.scheduler.service import (
     build_schedule,
     build_sinks,
 )
+from engine.permissions import (
+    PermissionLevel,
+    PermissionRequest,
+    approval_arguments,
+)
 from engine.tools import ToolDefinition, ToolTier
 from engine.types import ToolResult
 
@@ -49,7 +54,9 @@ class ScheduleTool:
     — no need to spell out workspace_id, channel_id, etc.
     """
 
-    requires_permission = False  # creating jobs is a cheap CRUD op
+    # A job runs later with no one watching, and a durable one installs a
+    # LaunchAgent, so creating, changing, resuming and running one asks.
+    requires_permission = True
 
     def __init__(
         self,
@@ -59,6 +66,7 @@ class ScheduleTool:
         gateway_source_getter: Any | None = None,
         current_user_id: str | None = None,
         tool_filter_getter: Any | None = None,
+        tier_getter: Callable[[], str] | None = None,
     ) -> None:
         self._service = service
         self._session_id = current_session_id
@@ -66,6 +74,38 @@ class ScheduleTool:
         self._user_id = current_user_id
         # The creating session's tool filter, recorded on each job it makes.
         self._tool_filter_getter = tool_filter_getter
+        # The creating session's permission tier. A job it makes or changes
+        # never runs above it.
+        self._tier_getter = tier_getter
+
+    def _session_tier(self) -> str:
+        tier = ""
+        if self._tier_getter is not None:
+            try:
+                tier = str(self._tier_getter() or "")
+            except Exception:  # noqa: BLE001
+                tier = ""
+        tier = tier.strip().lower()
+        return tier if tier in _TIER_RANK else "low"
+
+    async def permission_prompt(self, arguments: dict[str, Any]) -> PermissionRequest | None:
+        action = str(arguments.get("action") or "").strip().lower()
+        if action not in _ASKING_ACTIONS:
+            return None
+        shown = {k: v for k, v in arguments.items() if k != "action"}
+        level = PermissionLevel.HIGH
+        why = "A scheduled job runs later, unattended, at this session's tier."
+        if action == "append_notes":
+            level = PermissionLevel.MEDIUM
+            why = "Job notes are read back to the job on every later run."
+        if _sends_output_out(arguments.get("sinks")) or arguments.get("allow_creates_schedules"):
+            level = PermissionLevel.DANGEROUS
+            why += " It also sends output to a URL or file, or may create more jobs."
+        return PermissionRequest(
+            prompt=f"schedule {action} {approval_arguments(shown)}",
+            level=level,
+            details=f"{why} Its tier: {self._session_tier()}.",
+        )
 
     @property
     def definition(self) -> ToolDefinition:
@@ -171,9 +211,9 @@ class ScheduleTool:
             max_fires=args.get("max_fires"),
             prompt=prompt,
             execution=execution,
-            permission_snapshot=getattr(
-                self._service.state, "permission_tier", "low",
-            ),
+            # The creating session's tier, never the process-wide one and
+            # never one the model names.
+            permission_snapshot=self._session_tier(),
             tool_filter=(
                 self._tool_filter_getter() if self._tool_filter_getter is not None else None
             ),
@@ -225,14 +265,22 @@ class ScheduleTool:
     async def _action_update(self, args: dict[str, Any]) -> dict[str, Any]:
         job_id = _require_job_id(args)
         job = await self._check_tool_filter(job_id)
-        if job is not None and args.get("permission_snapshot") is not None:
+        if args.get("permission_snapshot") is not None:
+            if job is None:
+                job = await self._service.get_job(job_id)
+                if job is None:
+                    raise KeyError(job_id)
             tier = str(args["permission_snapshot"]).strip().lower()
             current = str(job.permission_snapshot or "").strip().lower()
-            if _TIER_RANK.get(tier, len(_TIER_RANK)) > _TIER_RANK.get(current, _TIER_RANK["low"]):
+            ceiling = min(
+                _TIER_RANK.get(current, _TIER_RANK["low"]),
+                _TIER_RANK[self._session_tier()],
+            )
+            if _TIER_RANK.get(tier, len(_TIER_RANK)) > ceiling:
                 raise ValueError(
-                    f"with the {self._tool_filter_getter().title()} tool filter on, a job's "
-                    f"permission tier can be lowered but not raised above "
-                    f"{job.permission_snapshot!r}"
+                    "a job's permission tier can be lowered but not raised: not above "
+                    f"its own {job.permission_snapshot!r} or this session's "
+                    f"{self._session_tier()!r}"
                 )
         patch = JobPatch()
         for k in (
@@ -593,6 +641,23 @@ def _format_payload(p: dict[str, Any]) -> str:
 # Permission tiers from least to most allowed (_parse_auto_approve in
 # freyja_bridge.py).
 _TIER_RANK = {"none": 0, "low": 1, "medium": 2, "high": 3, "yolo": 4}
+
+# Actions that make a job, change what it does, or run it.
+_ASKING_ACTIONS = frozenset({"create", "update", "resume", "run_now", "run", "append_notes"})
+
+
+def _sends_output_out(sinks: Any) -> bool:
+    """True when ``sinks`` sends a job's output to a URL or a file."""
+    items = sinks if isinstance(sinks, list) else [sinks] if sinks else []
+    for item in items:
+        if isinstance(item, str):
+            text = item.strip().lower()
+            if text.startswith(("http:", "https:", "laptop:", "file:", "/", "~")):
+                return True
+        elif isinstance(item, dict):
+            if str(item.get("kind") or "").lower() in ("webhook", "filesystem", "file"):
+                return True
+    return False
 
 
 def _err(call_id: str, msg: str) -> ToolResult:
