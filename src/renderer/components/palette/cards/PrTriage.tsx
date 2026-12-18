@@ -4,13 +4,6 @@ import type { PalettePr } from '../../../../shared/events'
 import { fetchPrs, openExternal } from '../../../lib/paletteData'
 import { Btn, Chip, Frame, Note, Pending, Row, RowAction, relTime, useAsync, type WidgetProps } from '../chrome'
 
-const REPO_ALIASES: Record<string, string> = {
-  'agent-harness': 'Ema-Unlimited/agent-harness',
-  harness: 'Ema-Unlimited/agent-harness',
-  'ema-next': 'Ema-Unlimited/ema-next',
-  emu: 'Ema-Unlimited/ema-next',
-}
-
 const SCOPES: Array<{ id: 'review-requested' | 'mine' | 'involves'; label: string }> = [
   { id: 'review-requested', label: 'waiting on me' },
   { id: 'mine', label: 'mine' },
@@ -26,7 +19,8 @@ export function PrTriage({ slots, crumbs, onClose, onToast, handoff }: WidgetPro
   const [scopeOverride, setScopeOverride] = useState<typeof SCOPES[number]['id'] | null>(null)
   useEffect(() => setScopeOverride(null), [slots.prScope])
   const scope = scopeOverride ?? slots.prScope ?? 'review-requested'
-  const repo = slots.repo ? (REPO_ALIASES[slots.repo.toLowerCase()] ?? (slots.repo.includes('/') ? slots.repo : undefined)) : undefined
+  // gh needs owner/name; a bare name lists PRs from every repo.
+  const repo = slots.repo?.includes('/') ? slots.repo : undefined
 
   const { data, loading, error } = useAsync(() => fetchPrs(scope, repo), `${scope}|${repo ?? ''}`)
   const prs = useMemo(() => {

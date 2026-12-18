@@ -4,7 +4,7 @@ import { requiredSlots, slotFilled, type PaletteSlots, type TimeSlot } from '../
 import { CAL_SERVER, freeSlots, listEvents, mcpServerState, openExternal, type CalEvent } from '../../../lib/paletteData'
 import { Btn, Chip, Frame, Label, Note, Pending, Progress, Row, RowAction, Slot, Well, fmtTime, useAsync, type WidgetProps } from '../chrome'
 
-const SETUP_SNIPPET = `gcloud services enable calendarmcp.googleapis.com --project=ema-dev-401514
+const SETUP_SNIPPET = `gcloud services enable calendarmcp.googleapis.com --project=YOUR_GCP_PROJECT
 python3 - <<'EOF'
 import json, copy, pathlib
 p = pathlib.Path.home() / '.freyja' / 'mcp.json'

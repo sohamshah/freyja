@@ -212,7 +212,7 @@ function AgentTask({ type, query, slots, onClose, onToast, crumbs }: WidgetProps
       <Well className="space-y-1.5">
         <Slot label="Profile" value={profile} hint="what kind? “review”, “explore”, “test”, “implement”" />
         <Slot label="Model" value={profile ? PROFILE_MODEL[profile] : undefined} hint="" />
-        <Slot label="Target" value={target} hint="which PR or repo? “pr 1321 on agent-harness”" />
+        <Slot label="Target" value={target} hint="which PR or repo? “pr 42 on owner/repo”" />
         <Slot label="Focus" value={slots.focus} hint="a lens? “for security”, “for performance”" />
       </Well>
       <div className="text-[10.5px] text-fg-3">Runs in the background; a memo lands in this conversation when it finishes.</div>

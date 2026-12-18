@@ -46,7 +46,7 @@ export function DispatcherBrief({ open, onClose, cards, agents, objective }: Pro
           restarting.
         </>
       }
-      signoffName="soham"
+      signoffName="operator"
       preview={
         <BriefPreview
           label="given the rules below, the next dispatch will be:"

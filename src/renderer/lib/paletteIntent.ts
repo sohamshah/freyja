@@ -248,7 +248,10 @@ export function parseSlots(text: string, now = new Date()): PaletteSlots {
 
   const pr = text.match(/\b(?:pr|pull request|#)\s*#?(\d{2,6})\b/i)
   if (pr) slots.prNumber = pr[1]
-  const repo = q.match(/\b(agent-harness|ema-next|freyja|vercel-blog|infra|evals)\b/)
+  // "on owner/repo", or "in the api repo"
+  const repo =
+    q.match(/\b(?:on|in|for)\s+(?:the\s+)?([a-z0-9][\w-]*\/[a-z0-9][\w.-]*)/) ??
+    q.match(/\b(?:on|in)\s+(?:the\s+)?([a-z0-9][\w.-]{1,60})\s+repo\b/)
   if (repo) slots.repo = repo[1]
   if (/\breview\b/.test(q)) slots.profile = 'review'
   else if (/\b(?:explore|research|investigate|look into)\b/.test(q)) slots.profile = 'explore'

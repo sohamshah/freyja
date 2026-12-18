@@ -103,7 +103,7 @@ export function intentPlan(p: IntentProps): Plan {
         title: targetLine ?? 'Delegate',
         rows: [
           { label: 'profile', value: slots.profile, hint: 'what kind? “review”, “explore”, “test”, “implement”' },
-          { label: 'target', value: targetLine, hint: 'which PR or repo? “pr 1321 on agent-harness”' },
+          { label: 'target', value: targetLine, hint: 'which PR or repo? “pr 42 on owner/repo”' },
           { label: 'focus', value: slots.focus, hint: 'a lens? “for security”' },
         ],
         primary: primary ? { ...primary, disabled: primary.disabled || !ready } : null,
@@ -264,7 +264,7 @@ export function intentPlan(p: IntentProps): Plan {
         title: 'Pull requests',
         rows: [
           { label: 'scope', value: slots.prScope === 'mine' ? 'mine' : slots.prScope === 'involves' ? 'involving me' : 'waiting on me', hint: '' },
-          { label: 'repo', value: slots.repo, hint: '“on agent-harness”' },
+          { label: 'repo', value: slots.repo, hint: '“on owner/repo”' },
           { label: 'pr', value: slots.prNumber ? `#${slots.prNumber}` : undefined, hint: '“pr 1321”' },
         ],
         primary: null,

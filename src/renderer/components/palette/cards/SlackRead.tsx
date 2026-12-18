@@ -1,9 +1,7 @@
 import React, { useMemo } from 'react'
 import { useHarness } from '../../../state/store'
-import { SLACK_SERVER, mcpServerState, openExternal, slackFindChannel, slackPlain, slackReadChannel, slackSearch, type SlackMessage } from '../../../lib/paletteData'
+import { SLACK_SERVER, mcpServerState, openExternal, slackChannelUrl, slackFindChannel, slackPlain, slackReadChannel, slackSearch, type SlackMessage } from '../../../lib/paletteData'
 import { Btn, Frame, Note, Pending, Row, RowAction, Slot, Well, useAsync, type WidgetProps } from '../chrome'
-
-const SLACK_HOST = 'https://ematechnologies.slack.com'
 
 function dayBounds(iso?: string): { oldest?: number; on?: string } {
   if (!iso) return {}
@@ -27,7 +25,7 @@ export function SlackRead({ slots, query, crumbs, onClose, onToast }: WidgetProp
         const ch = found.channels[0]
         if (!ch) return { messages: [] as SlackMessage[], error: found.error ?? `No channel like #${channel}`, channelId: undefined as string | undefined, channelName: undefined as string | undefined }
         const read = await slackReadChannel(ch.id, 25, oldest)
-        return { messages: read.messages, error: read.error, channelId: ch.id, channelName: ch.name }
+        return { messages: read.messages, error: read.error, channelId: ch.id, channelName: ch.name, channelUrl: slackChannelUrl(ch) }
       }
       if (person || topic) {
         const parts: string[] = []
@@ -54,7 +52,7 @@ export function SlackRead({ slots, query, crumbs, onClose, onToast }: WidgetProp
 
   const scopeLabel = channel ? `#${data?.channelName ?? channel}` : person ? `from ${person}` : topic ? `“${topic}”` : 'Slack'
   const fallback = `In Slack, ${channel ? `read #${channel}` : 'search'}${person ? ` for what ${person} said` : ''}${topic ? ` about ${topic}` : ''}${slots.day ? ` on ${slots.day.iso}` : ''} and summarize the key points.`
-  const channelUrl = data?.channelId ? `${SLACK_HOST}/archives/${data.channelId}` : undefined
+  const channelUrl = data && 'channelUrl' in data ? data.channelUrl : undefined
 
   return (
     <Frame

@@ -145,6 +145,13 @@ export interface SlackChannel {
   id: string
   name: string
   purpose?: string
+  /** The channel's link in the connected workspace, from the search result. */
+  url?: string
+}
+
+/** A link that opens a channel in the Slack workspace the owner is signed in to. */
+export function slackChannelUrl(channel: { id: string; url?: string }): string {
+  return channel.url ?? `https://slack.com/app_redirect?channel=${encodeURIComponent(channel.id)}`
 }
 
 export interface SlackMessage {
@@ -163,7 +170,8 @@ export async function slackFindChannel(name: string): Promise<{ channels: SlackC
   for (const block of text.split(/\n---\n/)) {
     const n = block.match(/Name:\s*#?([^\n]+)/)
     const id = block.match(/archives\/([A-Z0-9]+)/)
-    if (n && id) channels.push({ id: id[1], name: n[1].trim(), purpose: block.match(/Purpose:\s*([^\n]+)/)?.[1]?.trim() })
+    const url = block.match(/https:\/\/[a-z0-9-]+(?:\.enterprise)?\.slack\.com\/archives\/[A-Z0-9]+/i)?.[0]
+    if (n && id) channels.push({ id: id[1], name: n[1].trim(), purpose: block.match(/Purpose:\s*([^\n]+)/)?.[1]?.trim(), url })
   }
   const exact = channels.find((c) => c.name.toLowerCase() === name.toLowerCase())
   return { channels: exact ? [exact, ...channels.filter((c) => c !== exact)] : channels }
