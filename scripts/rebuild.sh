@@ -22,6 +22,7 @@
 #      script stops and the running Freyja is untouched.
 #   2. Quits Freyja and waits until it has exited.
 #   3. Swaps the new .app into /Applications (an APFS clone, then a rename).
+#      Without admin rights it swaps only the app's Contents folder.
 #   4. Clears macOS window-restoration state and opens Freyja.
 #   5. Restarts the gateway and scheduler daemons, which otherwise keep
 #      running the old Python code.
@@ -256,6 +257,12 @@ fi
 # Clone the build next to the repo (APFS clonefile: ~1 s, no extra disk),
 # then swap it in with two renames, so /Applications/Freyja.app is
 # missing only between them. No sudo: the app folder belongs to the user.
+#
+# A user without admin rights cannot rename or delete anything directly
+# in /Applications (root:admin, mode 775). The Freyja.app folder still
+# belongs to the user, so the swap then happens one level down, on its
+# Contents folder. The app's path stays the same, so the daemons' paths
+# and the TCC grants do not change.
 step "Installing to $DST"
 STAGE="out/.install-new"
 OLD="out/.install-old"
@@ -265,13 +272,31 @@ if ! cp -Rc "$SRC" "$STAGE/" 2>/dev/null; then
   rm -rf "$STAGE/Freyja.app"
   cp -R "$SRC" "$STAGE/"
 fi
-if [ -e "$DST" ]; then
-  mv "$DST" "$OLD/Freyja.app"
+if [ -w "$(dirname "$DST")" ]; then
+  SWAP_NEW="$STAGE/Freyja.app"
+  SWAP_DST="$DST"
+  SWAP_OLD="$OLD/Freyja.app"
+elif [ -d "$DST" ] && [ -w "$DST" ]; then
+  echo "  · cannot write $(dirname "$DST") (no admin rights); replacing $DST/Contents in place"
+  SWAP_NEW="$STAGE/Freyja.app/Contents"
+  SWAP_DST="$DST/Contents"
+  SWAP_OLD="$OLD/Contents"
+else
+  cat >&2 <<EOF
+ERROR: cannot install to $DST. This account cannot write $(dirname "$DST"),
+and $DST is missing or does not belong to you. An admin can give you the
+folder once. After that, every rebuild works without admin rights:
+  sudo mkdir -p "$DST" && sudo chown "$USER":staff "$DST"
+EOF
+  exit 1
 fi
-if ! mv "$STAGE/Freyja.app" "$DST"; then
+if [ -e "$SWAP_DST" ]; then
+  mv "$SWAP_DST" "$SWAP_OLD"
+fi
+if ! mv "$SWAP_NEW" "$SWAP_DST"; then
   echo "ERROR: could not move the new app into $DST." >&2
-  if [ -e "$OLD/Freyja.app" ]; then
-    mv "$OLD/Freyja.app" "$DST" && echo "The previous app is back in place." >&2
+  if [ -e "$SWAP_OLD" ]; then
+    mv "$SWAP_OLD" "$SWAP_DST" && echo "The previous app is back in place." >&2
   fi
   exit 1
 fi
