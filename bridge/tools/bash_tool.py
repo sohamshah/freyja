@@ -17,6 +17,7 @@ from typing import Any
 
 from bridge.process_env import child_env
 from bridge.tools.command_risk import assess_command, classify_command_risk  # noqa: F401
+from engine.permissions import approval_text
 from bridge.tools.background_shell import (
     CURRENT_TOOL_CONTEXT,
     BackgroundCommand,
@@ -47,6 +48,18 @@ _BACKGROUND_AMPERSAND = re.compile(r"(?<![&|>])&(?![&>])")
 # Background jobs left writing to a finished command's output, kept until
 # their output closes so the log file gets closed.
 _LINGERING_JOBS: set[asyncio.Task] = set()
+
+
+def command_details(risk: Any, summary: str, working_dir: Any, extra: str) -> str:
+    """The lines under a command in its approval prompt."""
+    lines = []
+    if risk.reasons:
+        lines.append("Why it asks: " + "; ".join(risk.reasons[:4]))
+    if summary:
+        lines.append(f"The model describes it as: {approval_text(summary, 300)}")
+    lines.append(f"Working directory: {working_dir}")
+    lines.append(extra)
+    return "\n".join(lines)
 
 
 def sanitize_bash_summary(summary: str | None) -> str:
@@ -196,13 +209,13 @@ command keeps running, and a memo arrives when it exits.""",
         timeout = arguments.get("timeout", self._timeout)
         risk = assess_command(command, str(working_dir))
         risk_level = risk.level
-        # Use summary for the user-facing prompt when available,
-        # fall back to the raw command otherwise
-        display_text = summary or command
+        # The prompt shows the command word for word. The model's summary
+        # goes under it, labelled as the model's: an injected model can call
+        # an upload "List project files".
         return PermissionRequest(
-            prompt=f"Execute command: {display_text}",
+            prompt=approval_text(command),
             level=risk_level,
-            details=f"Working directory: {working_dir}\nTimeout: {timeout}s",
+            details=command_details(risk, summary, working_dir, f"Timeout: {timeout}s"),
             protected=risk.protected,
         )
 

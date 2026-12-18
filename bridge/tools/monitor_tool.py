@@ -23,7 +23,13 @@ from bridge.tools.background_shell import (
     stop_process_group,
 )
 from bridge.tools.base import PermissionRequest, ToolDefinition, ToolResult, ToolTier
-from bridge.tools.bash_tool import classify_command_risk, sanitize_bash_summary
+from bridge.tools.bash_tool import (  # noqa: F401
+    classify_command_risk,
+    command_details,
+    sanitize_bash_summary,
+)
+from bridge.tools.command_risk import assess_command
+from engine.permissions import approval_text
 
 DEFAULT_TIMEOUT_MS = 300_000
 MAX_TIMEOUT_MS = 1_800_000
@@ -379,13 +385,18 @@ class MonitorTool:
     async def permission_prompt(self, arguments: dict[str, Any]) -> PermissionRequest | None:
         if self._validate(arguments) or arguments.get("action", "start") != "start":
             return None
+        working_dir = arguments.get("working_dir", self._working_dir)
+        risk = assess_command(arguments["command"], str(working_dir))
         return PermissionRequest(
-            prompt=f"Start shell monitor: {sanitize_bash_summary(arguments['description'])}",
-            level=classify_command_risk(arguments["command"]),
-            details=(
-                f"Working directory: {arguments.get('working_dir', self._working_dir)}\n"
-                f"Timeout: {arguments.get('timeout_ms', DEFAULT_TIMEOUT_MS)}ms"
+            prompt=approval_text(arguments["command"]),
+            level=risk.level,
+            details=command_details(
+                risk,
+                sanitize_bash_summary(arguments["description"]),
+                working_dir,
+                f"Runs as a monitor for up to {arguments.get('timeout_ms', DEFAULT_TIMEOUT_MS)}ms",
             ),
+            protected=risk.protected,
         )
 
     async def execute(self, call_id: str, arguments: dict[str, Any]) -> ToolResult:

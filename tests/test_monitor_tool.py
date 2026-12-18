@@ -99,7 +99,7 @@ async def test_permission_prompt_follows_command_risk_and_skips_list_and_stop():
     for command in ["cat file", "python app.py", "pip install foo", "rm -rf target"]:
         prompt = await tool.permission_prompt({"command": command, "description": "Watch a job"})
         assert prompt.level == classify_command_risk(command)
-        assert "Watch a job" in prompt.prompt
+        assert prompt.prompt == command
     assert await tool.permission_prompt({"action": "list"}) is None
     assert await tool.permission_prompt({"action": "stop", "id": "monitor_owned"}) is None
 

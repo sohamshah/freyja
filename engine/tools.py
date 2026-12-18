@@ -167,14 +167,10 @@ class ToolRegistry:
                 "reject a request that lists it."
             )
 
-        # Both permission members must be present together or absent together
+        # A tool that builds its own prompt must say it needs permission. A
+        # tool that only says so gets the registry's prompt (_check_permission).
         declares_permission_required = getattr(tool, "requires_permission", False)
         implements_permission_prompt = callable(getattr(tool, "permission_prompt", None))
-        if declares_permission_required and not implements_permission_prompt:
-            raise ValueError(
-                f"Tool '{name}' sets requires_permission=True but does not "
-                f"implement permission_prompt(). Both are required."
-            )
         if implements_permission_prompt and not declares_permission_required:
             raise ValueError(
                 f"Tool '{name}' implements permission_prompt() but does not "
@@ -374,7 +370,9 @@ class ToolRegistry:
         """
         permission_prompt_fn = getattr(tool, "permission_prompt", None)
         if not callable(permission_prompt_fn):
-            return None
+            if not getattr(tool, "requires_permission", False):
+                return None
+            permission_prompt_fn = functools.partial(_declared_permission_request, call.name, tool)
         try:
             request = await permission_prompt_fn(call.arguments or {})
         except Exception as exc:  # noqa: BLE001
@@ -490,6 +488,16 @@ class ToolRegistry:
 
     def __contains__(self, name: str) -> bool:
         return name in self._tools
+
+
+async def _declared_permission_request(name: str, tool: Any, arguments: dict[str, Any]) -> Any:
+    """The prompt for a tool that says it needs permission and builds no
+    prompt of its own: its name and its arguments, word for word, at its
+    ``permission_level`` (MEDIUM when it names none)."""
+    from engine.permissions import PermissionLevel, PermissionRequest, approval_arguments
+
+    level = getattr(tool, "permission_level", None) or PermissionLevel.MEDIUM
+    return PermissionRequest(prompt=f"{name} {approval_arguments(arguments)}", level=level)
 
 
 def _denied(call_id: str, reason: str, *, is_error: bool = False) -> ToolResult:
