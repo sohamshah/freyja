@@ -432,7 +432,10 @@ If the injected block is absent, scan {home}/projects/*/working_memory.json
 and take the newer mtime of each dir's raw_messages.jsonl and
 action_ledger.jsonl as that session's last work.
 
-Use bash (ls, cat, jq if available, python3) and read efficiently. Each
+Use plain read commands in bash (ls, cat, find, jq) and read
+efficiently. This run approves medium-risk steps only: inline
+`python3 -c`, network commands and secret files wait for an approval
+that nobody gives at 6 am. Each
 working_memory.json has an `overview` ({{summary, actionsCompleted}}) and
 an entity graph (workstreams / decisions / findings / open_threads /
 artifact_notes). open_threads with status "open" are decision candidates.
@@ -603,6 +606,14 @@ vetoing what the recency block surfaces.
 # ─── Job creation ──────────────────────────────────────────────────────
 
 
+# The briefer reads every session's log, and those logs hold text from
+# web pages and from people other than the owner. At yolo an instruction
+# planted there ran with every tool. At medium, reads, file writes and
+# scripts run; inline interpreter code, the network and secret files ask,
+# and with nobody to answer at 6 am they are denied.
+BRIEFER_TIER = "medium"
+
+
 async def ensure_briefer_job(state: Any) -> str | None:
     """Create the briefer scheduled job if it doesn't exist. Idempotent
     via the ``briefer`` tag. Returns the job id (existing or new), or
@@ -645,15 +656,18 @@ async def _maybe_refresh_prompt(scheduler: Any, job: Any) -> None:
     code. The prompt is frozen onto the JobRecord at creation, so a code
     change to ``briefer_prompt()`` would otherwise never reach the
     already-existing job. Patch only when it actually differs (so this is
-    a no-op on every boot after the upgrade lands)."""
+    a no-op on every boot after the upgrade lands). A briefer made at
+    yolo or high drops to BRIEFER_TIER the same way."""
     try:
         desired = briefer_prompt()
-        if getattr(job, "prompt", "") == desired:
+        prompt = None if getattr(job, "prompt", "") == desired else desired
+        tier = BRIEFER_TIER if getattr(job, "permission_snapshot", None) in ("yolo", "high") else None
+        if prompt is None and tier is None:
             return
         from bridge.scheduler.models import JobPatch
 
-        await scheduler.update_job(job.id, JobPatch(prompt=desired))
-        logger.info("briefer prompt refreshed to current code version (%s)", job.id)
+        await scheduler.update_job(job.id, JobPatch(prompt=prompt, permission_snapshot=tier))
+        logger.info("briefer prompt or tier refreshed to current code version (%s)", job.id)
     except Exception:  # noqa: BLE001
         logger.debug("briefer prompt refresh failed", exc_info=True)
 
@@ -683,13 +697,11 @@ async def _create_briefer_job(state: Any, scheduler: Any) -> str | None:
             schedule=CronSchedule(expression="0 6 * * *", timezone=tz),
             prompt=briefer_prompt(),
             execution=NewSession(),
-            # Deliberately yolo, not the boot-time state tier: at boot the
-            # tier still holds its 'low' default (settings land later via
-            # IPC), and a scheduled fire can't answer permission prompts —
-            # each gated tool call would stall to the auto-deny timeout
-            # and the briefing would take an hour or fail. The briefer is
-            # read-heavy and writes only under FREYJA_HOME/briefing.
-            permission_snapshot="yolo",
+            # Not the boot-time state tier: at boot the tier still holds
+            # its 'low' default (settings land later via IPC), and a
+            # scheduled fire can't answer permission prompts. See
+            # BRIEFER_TIER for why it is not yolo.
+            permission_snapshot=BRIEFER_TIER,
             memory=MemorySpec(enabled=True),
             artifact=str(briefing_root()),
             sinks=[NoopSinkSpec()],

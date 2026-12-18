@@ -86,6 +86,8 @@ def test_ensure_briefer_job_creates_once(home):
     assert spec.artifact == str(briefing.briefing_root())
     assert spec.memory.enabled is True
     assert spec.schedule.expression == "0 6 * * *"
+    # Never yolo: it reads logs that hold other people's text.
+    assert spec.permission_snapshot == "medium"
     # Pointer mirrored for the renderer.
     ptr = json.loads(briefing.briefer_pointer_path().read_text())
     assert ptr["job_id"] == "sched_test_briefer"
@@ -300,3 +302,13 @@ def test_render_recency_block_reads_gateway_sessions_from_their_dir(home):
     assert "dir freyja-slack-T1-channel-C2-1792.5" in block
     tail = block.split("# Also worked on")[1]
     assert 'session-older · "Drafted the launch post."' in tail   # untitled → summary
+
+
+def test_a_briefer_made_at_yolo_drops_to_medium(home):
+    existing = SimpleNamespace(id="sched_existing", tags=[briefing.BRIEFER_TAG],
+                               prompt=briefing.briefer_prompt(), permission_snapshot="yolo")
+    sched = FakeScheduler(existing=[existing])
+    asyncio.run(briefing.ensure_briefer_job(SimpleNamespace(scheduler=sched)))
+    assert len(sched.updated) == 1
+    patch = sched.updated[0][1]
+    assert patch.permission_snapshot == "medium" and patch.prompt is None
