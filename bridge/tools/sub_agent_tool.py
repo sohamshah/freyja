@@ -320,6 +320,15 @@ class SubAgentSpec:
     parent_discarded: Callable[[], bool] | None = None
 
 
+def _rebind_meta_tools(registry: ToolRegistry) -> None:
+    """Bind ``tool_search`` and ``call_tool`` in ``registry`` to it."""
+    from bridge.tools.tool_search_tool import CallToolTool, ToolSearchTool
+
+    for name, cls in (("tool_search", ToolSearchTool), ("call_tool", CallToolTool)):
+        if name in registry:
+            registry.rebind(cls(registry))
+
+
 class SubAgentTool:
     """Tool definition that launches a new child runner per invocation."""
 
@@ -1189,7 +1198,12 @@ Parameters:
             # on Haiku 4.5) is a 400; take the model's closest level.
             from bridge.freyja_bridge import _nearest_reasoning_level
             thinking_effort = _nearest_reasoning_level(child_model, thinking_effort)
-        child_registry = ToolRegistry()
+        # The parent's handler, so the child asks the owner the same way and
+        # at the same tier as the parent. A registry with no handler denies
+        # every tool that needs approval.
+        child_registry = ToolRegistry(
+            permission_handler=getattr(self._spec.parent_registry, "permission_handler", None),
+        )
         for name in sorted(allowed):
             tool = parent_tools.get(name)
             if tool is not None:
@@ -1314,6 +1328,12 @@ Parameters:
             for name in child_registry.list_names():
                 if name not in tool_allowlist:
                     child_registry.unregister(name)
+
+        # tool_search and call_tool came from the parent and run tools from
+        # the parent's registry: a child could start a sub_agent through
+        # call_tool (no depth limit) or run any tool its type or filter left
+        # out. Bind both to the child's own registry.
+        _rebind_meta_tools(child_registry)
 
         if fork_context is not None:
             # Everything above may have added tools to the child registry

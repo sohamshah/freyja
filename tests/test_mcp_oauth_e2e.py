@@ -126,6 +126,13 @@ def _text(result) -> str:
     return json.dumps(content, default=str)
 
 
+class _Approve:
+    def request_permission(self, **_kw):
+        from engine.permissions import HumanResponse
+
+        return HumanResponse(approved=True, response="allow")
+
+
 async def test_oauth_lifecycle_add_login_call_logout_reauth(tmp_path, oauth_stack):
     fake, fixture = oauth_stack
     fake.reset_hits()
@@ -133,7 +140,9 @@ async def test_oauth_lifecycle_add_login_call_logout_reauth(tmp_path, oauth_stac
     path = tmp_path / "mcp.json"
     path.write_text(json.dumps({"version": 1, "servers": {}}), encoding="utf-8")
     manager = _manager(path, tmp_path)
-    registry = ToolRegistry()
+    # The owner approves: this test is about OAuth, and a registry with no
+    # handler denies every tool that asks.
+    registry = ToolRegistry(permission_handler=_Approve())
     manager.register_into(registry)
     token_root = tmp_path / "tokens"
     try:

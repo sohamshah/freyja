@@ -164,8 +164,8 @@ def build_desktop_registry(
         Register WriteFileTool, EditFileTool, EditJsonTool. If False, only
         read-only file operations are available.
     permission_handler:
-        Optional HumanInteractionHandler subclass. If None, no prompting
-        happens — all tools run in permissive mode.
+        The HumanInteractionHandler that asks the owner. If None, every
+        tool call that needs approval is denied.
     excluded:
         Tool names to skip after the default set has been assembled.
     """

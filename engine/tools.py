@@ -208,6 +208,16 @@ class ToolRegistry:
             return True
         return False
 
+    def rebind(self, tool: Tool) -> None:
+        """Swap in ``tool`` for the registered tool of the same name, keeping
+        its place and its schema visibility (both are part of the cached
+        request prefix)."""
+        name = tool.definition.name
+        if name not in self._tools:
+            raise KeyError(name)
+        self._tools[name] = tool
+        self._catalog[name].tool = tool
+
     def get(self, name: str) -> Tool | None:
         """Get a tool by name."""
         return self._tools.get(name)
@@ -315,30 +325,9 @@ class ToolRegistry:
                 is_error=True,
             )
 
-        # Permission check
-        permission_prompt_fn = getattr(tool, "permission_prompt", None)
-        if callable(permission_prompt_fn) and self._permission_handler is not None:
-            permission_request = await permission_prompt_fn(call.arguments or {})
-            if permission_request is not None:
-                async with self._permission_lock:
-                    permission_result = self._permission_handler.request_permission(
-                        action=permission_request.prompt,
-                        level=permission_request.level,
-                        details=permission_request.details,
-                    )
-                    if asyncio.iscoroutine(permission_result):
-                        user_response = await permission_result
-                    else:
-                        user_response = permission_result
-                if not user_response.approved:
-                    return ToolResult(
-                        call_id=call.id,
-                        content=json.dumps({
-                            "denied": True,
-                            "reason": f"User rejected: {permission_request.prompt}",
-                        }),
-                        is_error=False,
-                    )
+        denied = await self._check_permission(tool, call)
+        if denied is not None:
+            return denied
 
         try:
             if timeout:
@@ -375,6 +364,64 @@ class ToolRegistry:
                 content=f"Error executing tool: {error_text}",
                 is_error=True,
             )
+
+    async def _check_permission(self, tool: Tool, call: ToolCall) -> ToolResult | None:
+        """Ask the owner when ``tool`` needs approval for this call.
+
+        Returns None when the call may run, or the result to return instead.
+        Every failure denies: a registry with no handler, a prompt that
+        cannot be built, a handler that raises.
+        """
+        permission_prompt_fn = getattr(tool, "permission_prompt", None)
+        if not callable(permission_prompt_fn):
+            return None
+        try:
+            request = await permission_prompt_fn(call.arguments or {})
+        except Exception as exc:  # noqa: BLE001
+            logger.error("permission prompt for %s failed: %s", call.name, exc)
+            return _denied(
+                call.id,
+                f"{call.name} did not run: its approval request could not be built ({exc}).",
+            )
+        if request is None:
+            return None
+        if self._permission_handler is None:
+            level = getattr(request.level, "value", request.level)
+            return _denied(
+                call.id,
+                f"{call.name} did not run: it needs the owner's approval ({level}), "
+                "and this session has no way to ask for it.",
+                is_error=True,
+            )
+        try:
+            async with self._permission_lock:
+                permission_result = self._permission_handler.request_permission(
+                    action=request.prompt,
+                    level=request.level,
+                    details=request.details,
+                )
+                if asyncio.iscoroutine(permission_result):
+                    user_response = await permission_result
+                else:
+                    user_response = permission_result
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.error("permission request for %s failed: %s", call.name, exc)
+            return _denied(
+                call.id,
+                f"{call.name} did not run: the approval request failed ({exc}).",
+                is_error=True,
+            )
+        if not getattr(user_response, "approved", False):
+            return _denied(call.id, f"User rejected: {request.prompt}")
+        return None
+
+    @property
+    def permission_handler(self) -> "HumanInteractionHandler | None":
+        """The handler that asks the owner. Child registries take this one,
+        so a sub-agent asks the same way, at the same tier, as its parent."""
+        return self._permission_handler
 
     async def execute_parallel(
         self,
@@ -441,6 +488,14 @@ class ToolRegistry:
 
     def __contains__(self, name: str) -> bool:
         return name in self._tools
+
+
+def _denied(call_id: str, reason: str, *, is_error: bool = False) -> ToolResult:
+    return ToolResult(
+        call_id=call_id,
+        content=json.dumps({"denied": True, "reason": reason}),
+        is_error=is_error,
+    )
 
 
 # ============================================================================

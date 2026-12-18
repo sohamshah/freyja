@@ -570,7 +570,9 @@ click/type/scroll tools until the memo arrives.
         )
 
         child_tools = build_computer_tools(tool_spec)
-        child_registry = ToolRegistry()
+        child_registry = ToolRegistry(
+            permission_handler=getattr(self._sub_spec.parent_registry, "permission_handler", None),
+        )
         for tool in child_tools:
             child_registry.register(tool)
 

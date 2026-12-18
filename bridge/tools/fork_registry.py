@@ -137,7 +137,7 @@ def build_read_only_fork_registry(
     second output path.
     """
     allowed = READ_ONLY_TOOLS | also_allow
-    mirror = ToolRegistry()
+    mirror = ToolRegistry(permission_handler=getattr(parent, "permission_handler", None))
     for name, entry in parent._catalog.items():  # noqa: SLF001
         tool = entry.tool if name in allowed else RefusedTool(entry.tool)
         mirror._tools[name] = tool  # noqa: SLF001
