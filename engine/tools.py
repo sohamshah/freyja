@@ -395,10 +395,12 @@ class ToolRegistry:
             )
         try:
             async with self._permission_lock:
+                extra = {"protected": True} if getattr(request, "protected", False) else {}
                 permission_result = self._permission_handler.request_permission(
                     action=request.prompt,
                     level=request.level,
                     details=request.details,
+                    **extra,
                 )
                 if asyncio.iscoroutine(permission_result):
                     user_response = await permission_result

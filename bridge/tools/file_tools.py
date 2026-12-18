@@ -16,6 +16,87 @@ from pathlib import Path
 from typing import Any
 
 from bridge.tools.base import ToolDefinition, ToolResult, ToolTier
+from bridge.tools.protected_paths import is_under, protected_path_reason, resolve_path
+from engine.permissions import (
+    PermissionLevel,
+    PermissionRequest,
+    approval_arguments,
+    approval_text,
+)
+
+# Directories a write may reach without asking, besides the workspace and
+# the session's project output directory.
+_TEMP_ROOTS = ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders")
+# Freyja's own data folders that agents write as part of their work: session
+# project outputs, scheduled jobs' notes, the morning briefing. None holds
+# settings or anything that runs.
+_FREYJA_DATA_DIRS = ("projects", "schedules/memory", "briefing")
+
+
+class _AsksBeforeWriting:
+    """Permission prompt shared by the tools that write files.
+
+    A write inside the session workspace, its project output directory or a
+    temp directory runs without asking. A write anywhere else is HIGH. A
+    write to a protected path (shell startup files, LaunchAgents, ~/.ssh,
+    git hooks, Freyja's settings and control files) is DANGEROUS and asks at
+    every tier. Paths are checked after ``~``, ``..`` and symlinks resolve.
+    """
+
+    requires_permission = True
+
+    def __init__(
+        self,
+        workspace: str | os.PathLike[str] | None = None,
+        project_output_dir: str | os.PathLike[str] | None = None,
+    ) -> None:
+        freyja_home = Path(os.environ.get("FREYJA_HOME") or "~/.freyja").expanduser()
+        roots = [
+            workspace or os.getcwd(),
+            *_TEMP_ROOTS,
+            *(freyja_home / name for name in _FREYJA_DATA_DIRS),
+        ]
+        if project_output_dir is not None:
+            roots.append(project_output_dir)
+        import tempfile
+
+        roots.append(tempfile.gettempdir())
+        self._write_roots = tuple(resolve_path(root) for root in roots)
+
+    def _content_preview(self, arguments: dict[str, Any]) -> str:
+        change = {k: v for k, v in arguments.items() if k not in ("path", "base")}
+        return f"Change: {approval_arguments(change, 800)}" if change else ""
+
+    async def permission_prompt(self, arguments: dict[str, Any]) -> PermissionRequest | None:
+        path_str = str(arguments.get("path") or "")
+        if not path_str:
+            return None
+        name = self.definition.name  # type: ignore[attr-defined]
+        target = resolve_path(path_str)
+        shown = approval_text(str(target), 600)
+        preview = self._content_preview(arguments)
+        protected = protected_path_reason(path_str)
+        if protected:
+            return PermissionRequest(
+                prompt=f"{name} {shown}",
+                level=PermissionLevel.DANGEROUS,
+                details=(
+                    f"This file is {protected}. A change here can run code later "
+                    "or change what Freyja may do, so it always asks."
+                    + (f"\n\n{preview}" if preview else "")
+                ),
+                protected=True,
+            )
+        if is_under(target, self._write_roots):
+            return None
+        return PermissionRequest(
+            prompt=f"{name} {shown}",
+            level=PermissionLevel.HIGH,
+            details=(
+                "Outside the session workspace."
+                + (f"\n\n{preview}" if preview else "")
+            ),
+        )
 
 
 class ReadFileTool:
@@ -142,12 +223,18 @@ Returns the file contents with line numbers for easy reference.""",
             )
 
 
-class WriteFileTool:
+class WriteFileTool(_AsksBeforeWriting):
     """
     Write content to a file (creates or overwrites).
 
     Use with caution - this will overwrite existing files.
     """
+
+    def _content_preview(self, arguments: dict[str, Any]) -> str:
+        content = arguments.get("content")
+        if not isinstance(content, str):
+            return ""
+        return f"Content ({len(content)} characters):\n{approval_text(content, 800)}"
 
     @property
     def definition(self) -> ToolDefinition:
@@ -243,7 +330,7 @@ parameter must contain the actual file content - do not omit it.""",
             )
 
 
-class EditFileTool:
+class EditFileTool(_AsksBeforeWriting):
     """
     Make targeted edits to an existing file.
 
@@ -811,7 +898,7 @@ Use glob tool for pattern-based file finding.""",
             )
 
 
-class EditJsonTool:
+class EditJsonTool(_AsksBeforeWriting):
     """
     JSON-aware file editor that operates on the parsed structure.
 

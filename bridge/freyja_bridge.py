@@ -4264,8 +4264,14 @@ class DesktopPermissionHandler:
         reason: str | None = None,
         level: Any = None,
         details: str | None = None,
+        protected: bool = False,
     ) -> Any:
-        """Return either a coroutine (async awaited) or a HumanResponse."""
+        """Return either a coroutine (async awaited) or a HumanResponse.
+
+        ``protected`` marks a write to a protected path (shell startup files,
+        LaunchAgents, git hooks, Freyja's settings and control files). A
+        desktop session asks for it at every tier, yolo included.
+        """
         from engine.permissions import HumanResponse, PermissionLevel
 
         level_name = getattr(level, "value", str(level or "medium"))
@@ -4283,6 +4289,8 @@ class DesktopPermissionHandler:
             untrusted = True
         if untrusted:
             auto_approve = auto_approve & {PermissionLevel.LOW}
+        if protected and not _is_gateway_session_id(self.session_id):
+            auto_approve = set()
         if resolved_level in auto_approve:
             return HumanResponse(approved=True, response="auto-approved")
         current_call = CURRENT_TOOL_CALL.get()
@@ -4306,6 +4314,7 @@ class DesktopPermissionHandler:
                     "details": details or "",
                     "timeoutSec": timeout_sec,
                     "untrusted": untrusted,
+                    "protected": bool(protected),
                     **(
                         {"toolName": current_call[0], "arguments": current_call[1]}
                         if current_call is not None

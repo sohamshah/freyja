@@ -45,7 +45,6 @@ PROTECTED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("git configuration", r"\.git/config" + _E),
         ("git configuration", _B + r"\.gitconfig" + _E),
         ("git configuration", r"\.config/git" + _E),
-        ("git configuration", r"hookspath|fsmonitor"),
         (
             "Freyja's settings or control files",
             r"\.freyja/(?:\.env|settings[\w.-]*\.json|mcp\.json|gateway\.yaml|control|plugins|agents)" + r"(?![\w-])",
@@ -76,6 +75,12 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     )
 )
 
+# Config keys that make git run a command. Only shell text is checked for
+# them; as a file name they mean nothing.
+_COMMAND_ONLY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("git configuration", re.compile(r"hookspath|fsmonitor")),
+)
+
 # Directory and file names that, both mentioned in one shell command, may
 # reach a protected file after a `cd` (`cd ~/.freyja && echo … >> control/x`).
 _SPLIT_PAIRS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
@@ -95,7 +100,7 @@ _SPLIT_PAIRS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
 def protected_in_text(text: str) -> str | None:
     """What protected path ``text`` names, or None."""
     lowered = text.lower()
-    for label, pattern in PROTECTED_PATTERNS:
+    for label, pattern in PROTECTED_PATTERNS + _COMMAND_ONLY_PATTERNS:
         if pattern.search(lowered):
             return label
     for label, first, second in _SPLIT_PAIRS:
@@ -111,3 +116,51 @@ def secret_in_text(text: str) -> str | None:
         if pattern.search(lowered):
             return label
     return None
+
+
+# Entries of FREYJA_HOME that change what Freyja may do.
+_FREYJA_CONTROL = frozenset({
+    ".env", "settings.json", "mcp.json", "gateway.yaml", "control", "plugins", "agents",
+})
+
+
+def resolve_path(path: str | os.PathLike[str]) -> Path:
+    """``path`` as the file tools open it: ``~`` expanded, relative to the
+    current directory, with ``..`` and every symlink resolved."""
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    return Path(os.path.realpath(candidate))
+
+
+def protected_path_reason(path: str | os.PathLike[str]) -> str | None:
+    """What protected file ``path`` is, or None.
+
+    Checks the path as written and as resolved, so neither a symlink to
+    ``~/.zshrc`` nor a symlinked ``~/.zshrc`` gets past it.
+    """
+    written = Path(path).expanduser()
+    if not written.is_absolute():
+        written = Path.cwd() / written
+    resolved = resolve_path(path)
+    for candidate in (os.path.normpath(written), str(resolved)):
+        lowered = candidate.lower()
+        for label, pattern in PROTECTED_PATTERNS:
+            if pattern.search(lowered):
+                return label
+    home = Path(os.path.realpath(
+        Path(os.environ.get("FREYJA_HOME") or "~/.freyja").expanduser()
+    ))
+    for candidate in (Path(os.path.normpath(written)), resolved):
+        try:
+            first = candidate.relative_to(home).parts[0].lower()
+        except (ValueError, IndexError):
+            continue
+        if first in _FREYJA_CONTROL or (first.startswith("settings") and first.endswith(".json")):
+            return "Freyja's settings or control files"
+    return None
+
+
+def is_under(path: Path, roots: tuple[Path, ...]) -> bool:
+    """True when resolved ``path`` is one of ``roots`` or inside one."""
+    return any(path == root or root in path.parents for root in roots)

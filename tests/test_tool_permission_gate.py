@@ -118,3 +118,86 @@ async def test_a_sub_agent_cannot_start_a_sub_agent_through_call_tool(monkeypatc
     ))
     assert result.is_error
     assert "no tool named 'sub_agent'" in result.content
+
+
+# ─── File writes (P3) ───────────────────────────────────────────────────
+
+
+class _Recorder:
+    """Approves everything and records what it was asked."""
+
+    def __init__(self) -> None:
+        self.asked: list[dict] = []
+
+    def request_permission(self, *, action, level, details, protected=False):
+        from engine.permissions import HumanResponse
+
+        self.asked.append({"action": action, "level": level, "protected": protected})
+        return HumanResponse(approved=True, response="allow")
+
+
+def _write_registry(workspace, handler):
+    from bridge.tools.file_tools import WriteFileTool
+
+    registry = ToolRegistry(permission_handler=handler)
+    registry.register(WriteFileTool(workspace=workspace))
+    return registry
+
+
+async def test_a_write_outside_the_workspace_asks_and_a_write_inside_does_not(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    handler = _Recorder()
+    registry = _write_registry(workspace, handler)
+    # tmp_path is itself under a temp root, which writes may reach.
+    registry.get("write_file")._write_roots = (workspace.resolve(),)  # noqa: SLF001
+    await registry.execute(ToolCall(id="w1", name="write_file", arguments={
+        "path": str(workspace / "notes.md"), "content": "x",
+    }))
+    assert handler.asked == []
+    elsewhere = tmp_path / "elsewhere" / "notes.md"
+    await registry.execute(ToolCall(id="w2", name="write_file", arguments={
+        "path": str(elsewhere), "content": "x",
+    }))
+    assert [a["level"] for a in handler.asked] == [PermissionLevel.HIGH]
+    assert str(elsewhere.resolve()) in handler.asked[0]["action"]
+
+
+async def test_a_write_to_a_protected_path_is_dangerous_through_a_symlink_or_dotdot(
+    tmp_path, monkeypatch,
+):
+    home = tmp_path / "home"
+    workspace = home / "ws"
+    workspace.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    (workspace / "innocent.txt").symlink_to(home / ".zshrc")
+    handler = _Recorder()
+    registry = _write_registry(workspace, handler)
+    for path in (
+        workspace / "innocent.txt",
+        f"{workspace}/../.zshrc",
+        "~/Library/LaunchAgents/agent.plist",
+        workspace / ".git" / "hooks" / "pre-commit",
+        home / ".freyja" / "control" / "commands.jsonl",
+    ):
+        handler.asked.clear()
+        await registry.execute(ToolCall(id="p", name="write_file", arguments={
+            "path": str(path), "content": "x",
+        }))
+        assert handler.asked and handler.asked[0]["protected"], path
+        assert handler.asked[0]["level"] is PermissionLevel.DANGEROUS, path
+
+
+def test_the_desktop_handler_asks_for_a_protected_write_even_at_yolo():
+    import bridge.freyja_bridge as fb
+
+    desktop = fb.DesktopPermissionHandler(session_id="desk-1", initial_tier="yolo")
+    plain = desktop.request_permission("x", level=PermissionLevel.DANGEROUS)
+    assert plain.approved
+    asked = desktop.request_permission("x", level=PermissionLevel.DANGEROUS, protected=True)
+    assert asyncio.iscoroutine(asked)
+    asked.close()
+    high = fb.DesktopPermissionHandler(session_id="desk-2", initial_tier="high")
+    asked = high.request_permission("x", level=PermissionLevel.DANGEROUS, protected=True)
+    assert asyncio.iscoroutine(asked)
+    asked.close()

@@ -154,9 +154,11 @@ async def test_it_still_writes_and_edits_in_the_project_dir(monkeypatch, tmp_pat
     assert report.read_text() == "final"
 
 
-async def test_with_the_filter_off_it_writes_anywhere(monkeypatch, tmp_path):
+async def test_with_the_filter_off_it_writes_outside_the_project_dir(monkeypatch, tmp_path):
+    # Outside the project dir but inside the workspace, so nothing asks. A
+    # shell rc file would ask the owner first (test_tool_permission_gate.py).
     sess = await _slack_session(monkeypatch, tmp_path, filter_on=False)
-    rc = _outside(tmp_path)["rc"]
-    result = await _run(sess, "write_file", {"path": str(rc), "content": "x"})
+    notes = _outside(tmp_path)["workspace"]
+    result = await _run(sess, "write_file", {"path": str(notes), "content": "x"})
     assert not result.is_error, result.content
-    assert rc.read_text() == "x"
+    assert notes.read_text() == "x"

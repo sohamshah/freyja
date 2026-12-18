@@ -194,7 +194,8 @@ command keeps running, and a memo arrives when it exits.""",
         summary = sanitize_bash_summary(arguments.get("summary"))
         working_dir = arguments.get("working_dir", self._working_dir)
         timeout = arguments.get("timeout", self._timeout)
-        risk_level = assess_command(command, str(working_dir)).level
+        risk = assess_command(command, str(working_dir))
+        risk_level = risk.level
         # Use summary for the user-facing prompt when available,
         # fall back to the raw command otherwise
         display_text = summary or command
@@ -202,6 +203,7 @@ command keeps running, and a memo arrives when it exits.""",
             prompt=f"Execute command: {display_text}",
             level=risk_level,
             details=f"Working directory: {working_dir}\nTimeout: {timeout}s",
+            protected=risk.protected,
         )
 
     async def execute(self, call_id: str, arguments: dict[str, Any]) -> ToolResult:

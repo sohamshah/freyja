@@ -183,9 +183,10 @@ def build_desktop_registry(
 
     # Mutating file tools — behind a flag
     if include_file_write:
-        tools.append(WriteFileTool())
-        tools.append(EditFileTool())
-        tools.append(EditJsonTool())
+        write_roots = {"workspace": workspace_path, "project_output_dir": project_output_dir}
+        tools.append(WriteFileTool(**write_roots))
+        tools.append(EditFileTool(**write_roots))
+        tools.append(EditJsonTool(**write_roots))
 
     # Memory (writes to MEMORY.md + structured JSONL). Two tool entries:
     # `record_user_preference` keeps existing transcripts working;
