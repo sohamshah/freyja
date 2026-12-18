@@ -293,3 +293,22 @@ async def test_the_file_tools_never_write_freyjas_control_folder(tmp_path, monke
     }))
     assert result.is_error
     assert not commands.exists()
+
+
+# ─── Browser script (P12) ───────────────────────────────────────────────
+
+
+async def test_browser_execute_js_asks_and_shows_the_script_and_tab(monkeypatch):
+    import bridge.tools.browser_tools as bt
+
+    async def tabs(_port):
+        return [{"type": "page", "url": "https://mail.example.invalid/inbox"}]
+
+    monkeypatch.setattr(bt, "_list_tabs", tabs)
+    tool, handler = bt.BrowserExecuteJsTool(), _Recorder()
+    registry = ToolRegistry(permission_handler=handler)
+    registry.register(tool)
+    request = await tool.permission_prompt({"code": "document.cookie"})
+    assert request.level is PermissionLevel.HIGH
+    assert request.prompt == "document.cookie"
+    assert "https://mail.example.invalid/inbox" in request.details

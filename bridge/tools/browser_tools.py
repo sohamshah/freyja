@@ -37,6 +37,7 @@ from bridge.tools.base import (
     ToolResult,
     ToolTier,
 )
+from engine.permissions import PermissionLevel, PermissionRequest, approval_text
 
 logger = logging.getLogger(__name__)
 
@@ -253,6 +254,32 @@ open -a "Google Chrome" --args --remote-debugging-port=9222
                 },
                 "required": ["code"],
             },
+        )
+
+    # The script runs in a signed-in browser tab, with that site's cookies
+    # and everything the page can reach.
+    requires_permission = True
+
+    async def permission_prompt(self, arguments: dict[str, Any]) -> PermissionRequest | None:
+        code = str(arguments.get("code") or "")
+        tab_url_filter = arguments.get("tab_url_filter")
+        try:
+            port = int(arguments.get("cdp_port", CDP_DEFAULT_PORT))
+            tab = _pick_tab(await asyncio.wait_for(_list_tabs(port), CDP_CONNECT_TIMEOUT), tab_url_filter)
+            where = f"Tab: {approval_text(str(tab.get('url') or '?'), 400)}"
+        except Exception:  # noqa: BLE001
+            where = (
+                f"Tab: the first tab whose URL contains {approval_text(str(tab_url_filter), 200)!r}"
+                if tab_url_filter
+                else "Tab: the browser's first tab"
+            )
+        return PermissionRequest(
+            prompt=approval_text(code),
+            level=PermissionLevel.HIGH,
+            details=(
+                f"{where}\nRuns this script in your browser, signed in as you, "
+                "with access to everything that page can see and do."
+            ),
         )
 
     async def execute(self, call_id: str, arguments: dict[str, Any]) -> ToolResult:
