@@ -456,6 +456,43 @@ def _events_file_held_elsewhere(sid: str) -> bool:
         return _gateway_holds(sid)  # emit() also runs on worker threads
 
 
+# Event fields that can carry a key a tool printed or a command held, by
+# event type: tool output previews (Freyja's tools are redacted at the
+# registry already; Codex and Claude Code results are not), the model's
+# tool arguments (a token in a clone URL), log and error text, and file
+# diffs. emit() redacts them before any sink sees the event: the renderer,
+# the debug log, the session's events file and the Slack listeners
+# (security review K4). Streaming text deltas are not redacted: a key
+# split across deltas would not match anyway.
+_REDACTED_EVENT_FIELDS: dict[str, tuple[str, ...]] = {
+    "tool_result": ("preview",),
+    "tool_input_end": ("arguments",),
+    "log": ("message",),
+    "error": ("message",),
+    "system_event": ("message", "details"),
+    "file_change_set": ("changeSet",),
+}
+
+
+def _redact_event(event: dict[str, Any]) -> dict[str, Any]:
+    fields = _REDACTED_EVENT_FIELDS.get(event.get("type"))  # type: ignore[arg-type]
+    if not fields:
+        return event
+    from engine.redact import redact_value
+
+    out = event
+    for name in fields:
+        value = event.get(name)
+        if value is None:
+            continue
+        clean = redact_value(value)
+        if clean is not value:
+            if out is event:
+                out = dict(event)
+            out[name] = clean
+    return out
+
+
 def emit(event: dict[str, Any]) -> None:
     """Emit a single JSON line to stdout and flush immediately.
 
@@ -469,6 +506,10 @@ def emit(event: dict[str, Any]) -> None:
         view of a Slack session shows only the raw user/assistant
         transcript and none of the engine's activity stream.
     """
+    try:
+        event = _redact_event(event)
+    except Exception:  # noqa: BLE001
+        pass
     try:
         line = json.dumps(event, ensure_ascii=False, default=str) + "\n"
         with _EMIT_LOCK:
@@ -19460,10 +19501,14 @@ def _setup_headless_logging() -> None:
     launcher shim) appends to ~/.freyja/logs/daemon.log. With no handler,
     info lines such as the scheduler's ownership changes were dropped and
     warnings arrived bare: no time, level or logger."""
+    from engine.redact import RedactingLogFilter
+
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(
         logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     )
+    # daemon.log is a file on disk: no key a log line quotes (K4).
+    handler.addFilter(RedactingLogFilter())
     root = logging.getLogger()
     root.addHandler(handler)
     root.setLevel(logging.INFO)

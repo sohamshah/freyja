@@ -265,6 +265,13 @@ class SessionInbox:
         operator's own input, which is the one thing nobody can fetch back
         later (a lost memo's result is still in the sub-agent registry).
         When the queue is all operator input it is allowed to grow."""
+        if msg.kind not in OPERATOR_KINDS and msg.content:
+            # A background command's or monitor's output, or a sub-agent's
+            # report, reaches the model here without passing the tool
+            # registry's redaction (security review K4).
+            from engine.redact import redact_sensitive_text
+
+            msg.content = redact_sensitive_text(msg.content)
         dropped: Optional[InboxMessage] = None
         if len(self.unread) >= self.max_unread:
             for i, old in enumerate(self.unread):

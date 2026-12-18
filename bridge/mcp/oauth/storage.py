@@ -338,10 +338,19 @@ class FreyjaTokenStorage:
 
     # -- tokens ------------------------------------------------------------
 
+    def _register_secrets(self, data: dict | None) -> None:
+        """Tool output that quotes these tokens is redacted (engine/redact.py):
+        an MCP token has no fixed shape and never sits in the environment."""
+        from engine.redact import register_secret
+
+        for value in iter_secret_values(data):
+            register_secret(value, f"mcp_oauth_{self.server_name}")
+
     async def get_tokens(self) -> "OAuthToken | None":
         data = read_json(self.tokens_path())
         if data is None:
             return None
+        self._register_secrets(data)
         from mcp.shared.auth import OAuthToken
 
         # We record an absolute wall-clock ``expires_at`` alongside the SDK's
@@ -398,6 +407,7 @@ class FreyjaTokenStorage:
                 payload["expires_at"] = time.time() + int(expires_in)
             except (TypeError, ValueError):
                 pass
+        self._register_secrets(payload)
         write_json(self.tokens_path(), payload)
         logger.debug("mcp oauth '%s': tokens saved", self.server_name)
 

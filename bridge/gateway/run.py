@@ -488,8 +488,12 @@ def _setup_logging() -> None:
         "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    from engine.redact import RedactingLogFilter
+
     for h in handlers:
         h.setFormatter(fmt)
+        # gateway.log is a file on disk: no key a log line quotes (K4).
+        h.addFilter(RedactingLogFilter())
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     # Replace any existing handlers so re-running doesn't double-log.

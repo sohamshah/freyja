@@ -350,6 +350,11 @@ class ToolRegistry:
                 result = await tool.execute(call.id, call.arguments)
 
             logger.debug(f"Tool {call.name} executed successfully")
+            # Keys a tool printed never reach the bridge's event preview,
+            # the transcript or the provider (security review K4).
+            from engine.redact import redact_tool_content
+
+            result.content = redact_tool_content(result.content)
             return result
 
         except asyncio.TimeoutError:
@@ -361,10 +366,13 @@ class ToolRegistry:
                 is_error=True,
             )
         except Exception as e:
-            logger.error(f"Tool {call.name} failed: {e}")
+            from engine.redact import redact_sensitive_text
+
+            error_text = redact_sensitive_text(str(e))
+            logger.error(f"Tool {call.name} failed: {error_text}")
             return ToolResult(
                 call_id=call.id,
-                content=f"Error executing tool: {e}",
+                content=f"Error executing tool: {error_text}",
                 is_error=True,
             )
 
