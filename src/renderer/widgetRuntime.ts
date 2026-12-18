@@ -55,9 +55,9 @@ export function buildWidgetHtml(opts: WidgetBuildOptions): string {
   const needsMath = /\$\$|\\\(|\\\[|class=["']?[^"']*\beqn\b/.test(opts.code)
   const mathHead = needsMath
     ? [
-        `<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">`,
-        `<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>`,
-        `<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js" onload="window.__freyjaRenderMath&&window.__freyjaRenderMath()"></script>`,
+        `<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.css">`,
+        `<script defer src="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.js"></script>`,
+        `<script defer src="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/contrib/auto-render.min.js" onload="window.__freyjaRenderMath&&window.__freyjaRenderMath()"></script>`,
       ].join('\n')
     : ''
   const theme = opts.theme === 'light' ? 'light' : 'dark'

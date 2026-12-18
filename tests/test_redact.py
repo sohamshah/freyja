@@ -17,7 +17,7 @@ def test_redacts_leaked_shapes_and_env_values(monkeypatch):
         "gsk_" + "e" * 52,
         "xai-" + "f" * 80,
         "fw_" + "g" * 24,
-        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",  # gitleaks:allow (a fake test JWT)
         "plainvalue-with-no-prefix-123",
         "mcp-oauth-opaque-access-token-0001",
     ]
