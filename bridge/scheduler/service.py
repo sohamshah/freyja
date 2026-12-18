@@ -57,6 +57,7 @@ from bridge.scheduler.models import (
     JobPatch,
     JobRecord,
     NewSession,
+    NoopSinkSpec,
     OnceSchedule,
     PersistentJobSession,
     RetryPolicy,
@@ -1547,6 +1548,7 @@ class SchedulerService:
                 self._recompute_next_fire(job, force=True)
             if patch.execution is not None:
                 job.execution = patch.execution
+            if patch.execution is not None or patch.sinks is not None:
                 _check_tool_filter(job)
             save_job(job)
         touch_wake()
@@ -2059,6 +2061,29 @@ def _check_tool_filter(job: JobRecord) -> None:
             f"this job was made with the {tool_filter.title()} tool filter "
             "on, so it runs only in a new session, its own job session or the "
             "session it was made in"
+        )
+    # Its output goes only back to the chat or session it was made in
+    # (slack:current), or stays in its own session. A file or webhook
+    # output would write or send anywhere, which the filter keeps the
+    # session from.
+    creator = job.creator
+    for sink in job.sinks or []:
+        if isinstance(sink, (SessionSinkSpec, NoopSinkSpec)):
+            continue
+        if isinstance(sink, DesktopSinkSpec) and sink.session_id == creator.session_id:
+            continue
+        if (
+            isinstance(sink, SlackSinkSpec)
+            and sink.chat_id
+            and sink.chat_id == (creator.chat_id or "")
+            and (sink.workspace_id or "") == (creator.workspace_id or "")
+        ):
+            continue
+        raise ValueError(
+            f"this job was made with the {tool_filter.title()} tool filter on, "
+            "so its output goes only to the chat it was made in "
+            "(\"slack:current\") or stays in its session; "
+            f"a {getattr(sink, 'kind', 'other')} output is refused"
         )
 
 

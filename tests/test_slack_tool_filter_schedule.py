@@ -116,3 +116,16 @@ async def test_with_the_filter_off_a_job_runs_with_every_tool(bridge):
     _result, job = await _schedule(sess)
     assert job.tool_filter is None
     assert "bash" in _tools(await _run_session(bridge, job))
+
+
+async def test_a_job_made_under_the_filter_sends_its_output_only_back_to_its_chat(bridge, tmp_path):
+    """A file or webhook output would write or send anywhere, which the
+    filter keeps the session from. slack:current and the session stay."""
+    sess = await _slack_session(bridge)
+    for refused in (f"file:{tmp_path}/out.md", "webhook:https://example.invalid/hook"):
+        result, job = await _schedule(sess, sinks=[refused])
+        assert result.is_error and job is None, refused
+        assert "slack:current" in result.content
+    for allowed in ("slack:current", "session"):
+        result, job = await _schedule(sess, sinks=[allowed])
+        assert not result.is_error, result.content

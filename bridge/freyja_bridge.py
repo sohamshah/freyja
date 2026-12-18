@@ -6064,6 +6064,14 @@ class _BridgeSession:
             # Writes stay in the session's project output dir. An absolute
             # path reached gateway.yaml, job files and shell rc files.
             confine_writes(registry, self.path_resolver, self.tool_filter)
+            # Reads and attachments stay in the same dir plus the files
+            # people sent in the chat. They reached the whole home folder.
+            from bridge.gateway.capabilities import confine_attachments, confine_reads
+            from bridge.gateway.pid import freyja_home as _fh
+
+            _incoming = lambda: [_fh() / "projects" / "slack-cache"]  # noqa: E731
+            confine_reads(registry, self.path_resolver, self.tool_filter, _incoming)
+            confine_attachments(registry, self.path_resolver, self.tool_filter, _incoming)
             # Memory only lists and shows: every later session reads it.
             read_only_memory(registry, self.tool_filter)
             # No MCP tool is on the list, so a server that connects

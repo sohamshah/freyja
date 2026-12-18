@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -167,6 +168,130 @@ def confine_writes(registry: Any, resolver: Any, platform: str) -> None:
         if tool is not None:
             registry.unregister(name)
             registry.register(_ProjectDirWriteTool(tool, resolver, platform))
+
+
+def _inside(path: Path, roots: list[Path]) -> bool:
+    for root in roots:
+        try:
+            if path.is_relative_to(Path(root).expanduser().resolve()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+class _ProjectDirReadTool:
+    """A read tool that reads only inside a session's project output dir
+    and the folders in ``extra_roots`` (the Slack download cache). A
+    relative path is taken inside the project dir."""
+
+    def __init__(self, tool: Any, resolver: Any, platform: str, extra_roots: Any) -> None:
+        self._tool = tool
+        self._resolver = resolver
+        self._platform = platform
+        self._extra_roots = extra_roots
+
+    @property
+    def definition(self) -> Any:
+        return self._tool.definition
+
+    async def execute(self, call_id: str, arguments: dict[str, Any]) -> Any:
+        from bridge.tools.base import ToolResult
+
+        name = self._tool.definition.name
+        project_dir = Path(self._resolver.project_dir)
+        roots = [project_dir, *self._extra_roots()]
+        raw = str(arguments.get("path") or "").strip()
+        try:
+            given = Path(raw).expanduser() if raw else project_dir
+            path = given.resolve() if given.is_absolute() else (project_dir / given).resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            return ToolResult(call_id=call_id, content=f"Error: {exc}", is_error=True)
+        pattern = str(arguments.get("pattern") or "") if name == "glob" else ""
+        if not _inside(path, roots) or (
+            pattern and (Path(pattern).is_absolute() or ".." in Path(pattern).parts)
+        ):
+            return ToolResult(
+                call_id=call_id,
+                content=(
+                    f"Error: with the {self._platform.title()} tool filter on, {name} "
+                    f"reads only inside this session's project output directory, "
+                    f"{project_dir}, and the files people sent in this chat. "
+                    f"{raw or pattern} is outside them."
+                ),
+                is_error=True,
+            )
+        return await self._tool.execute(call_id, {**arguments, "path": str(path)})
+
+
+def confine_reads(registry: Any, resolver: Any, platform: str, extra_roots: Any) -> None:
+    """Make read_file, list_directory, glob and grep in a filtered
+    session's ``registry`` read only inside ``resolver.project_dir`` and
+    ``extra_roots()``. Before, they read the whole workspace, which is the
+    owner's home folder by default: ``~/.ssh``, ``.env`` files, other
+    sessions' logs. A sub-agent copies these tool objects."""
+    for name in ("read_file", "list_directory", "glob", "grep"):
+        tool = registry.get(name)
+        if tool is not None:
+            registry.unregister(name)
+            registry.register(_ProjectDirReadTool(tool, resolver, platform, extra_roots))
+
+
+class _ConfinedAttachmentTool:
+    """send_attachment that sends only files from the same folders the
+    read tools may read. It posted any file on the Mac to the chat."""
+
+    def __init__(self, tool: Any, resolver: Any, platform: str, extra_roots: Any) -> None:
+        self._tool = tool
+        self._resolver = resolver
+        self._platform = platform
+        self._extra_roots = extra_roots
+
+    @property
+    def definition(self) -> Any:
+        return self._tool.definition
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") or name == "_tool":
+            raise AttributeError(name)
+        return getattr(self._tool, name)
+
+    async def execute(self, call_id: str, arguments: dict[str, Any]) -> Any:
+        from bridge.tools.base import ToolResult
+
+        project_dir = Path(self._resolver.project_dir)
+        roots = [project_dir, *self._extra_roots()]
+        raw = arguments.get("paths")
+        items = raw if isinstance(raw, list) else [raw]
+        outside: list[str] = []
+        for item in items:
+            try:
+                given = Path(str(item or "")).expanduser()
+                path = given.resolve() if given.is_absolute() else (project_dir / given).resolve()
+            except (OSError, RuntimeError, ValueError):
+                outside.append(str(item))
+                continue
+            if not _inside(path, roots):
+                outside.append(str(item))
+        if outside:
+            return ToolResult(
+                call_id=call_id,
+                content=(
+                    f"Error: with the {self._platform.title()} tool filter on, "
+                    f"send_attachment sends only files in this session's project "
+                    f"output directory, {project_dir}, or files people sent in this "
+                    f"chat. Nothing was sent. Outside them: {', '.join(outside)[:400]}"
+                ),
+                is_error=True,
+            )
+        return await self._tool.execute(call_id, arguments)
+
+
+def confine_attachments(registry: Any, resolver: Any, platform: str, extra_roots: Any) -> None:
+    tool = registry.get("send_attachment")
+    if tool is not None:
+        registry.unregister("send_attachment")
+        registry.register(_ConfinedAttachmentTool(tool, resolver, platform, extra_roots))
 
 
 class _ReadOnlyMemoryTool:

@@ -898,3 +898,9 @@ Protected paths. A write to a protected path (shell startup files, LaunchAgents,
 
 Who "*" admits. `"*"` lets in full members of the workspace only (`config.wildcard_member_ok`): the adapter asks `users.info` once an hour per user and refuses guests, Slack Connect users, deleted users, bots and app users. Explicit ids and the owner need no lookup. The Home tab status view and the "what the operator is looking at" context are the owner's only.
 
+The tool filter. `slack.enable_tool_filter` stays off by default: with the owner check and the approval cards above, the filter is an extra wall for a shared workspace, not the main one. When it is on, the read tools (`read_file`, `list_directory`, `glob`, `grep`) and `send_attachment` reach only the session's project output folder and the files people sent in the chat (`~/.freyja/projects/slack-cache`), as the write tools already did. A job made under the filter sends its output only back to the chat or session it was made in (`slack:current`), or keeps it in its own session; a file or webhook output is refused.
+
+Slash commands for jobs. Only the owner makes, runs or resumes a job with `/freyja schedule`, `/freyja remind` or `/freyja loop`, and only the owner uses `/freyja daemon`. Anyone else on the allowlist can list, show, pause or remove the jobs they made, and sees no other job.
+
+The morning briefer. The briefer job reads every session's log, and those logs hold other people's text, so it runs at `medium`, not `yolo`. Inline interpreter code, network commands and secret files wait for an approval, and at 6 am nobody gives one, so they are denied.
+

@@ -31,6 +31,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from bridge.gateway.pid import (
@@ -54,6 +55,24 @@ from bridge.gateway.setup.env_writer import read_env
 from bridge.gateway.stream_consumer import SlackStreamConsumer
 
 logger = logging.getLogger("freyja.gateway")
+
+
+# The /freyja schedule verbs anyone on the allowlist may use, on jobs they
+# made. Making, running and resuming a job, and the daemon, are the owner's.
+_SCHEDULE_VERBS_FOR_OTHERS = frozenset({
+    "list", "get", "show", "runs", "pause", "stop", "remove", "delete", "rm",
+})
+
+
+def _made_by(job: Any, workspace_id: str | None, user_id: str | None) -> bool:
+    """Whether ``job`` was made from Slack by this user in this workspace."""
+    made = getattr(job, "creator", None)
+    return bool(
+        user_id
+        and getattr(made, "surface", "") == "slack"
+        and getattr(made, "user_id", None) == user_id
+        and (getattr(made, "workspace_id", None) or "") == (workspace_id or "")
+    )
 
 
 def _scheduler_help_card() -> str:
@@ -2489,6 +2508,20 @@ class GatewayDaemon:
         except Exception:  # noqa: BLE001
             pass
 
+        # Only the owner makes jobs, runs them or changes the daemon. A job
+        # runs in a session of its own at the owner's tier, so a job made
+        # by anyone else would run their prompt with the owner's tools.
+        # Anyone else sees and stops only the jobs they made.
+        owner = sender_is_owner(src)
+        if not owner:
+            verb = rest.partition(" ")[0].lower() if head == "schedule" else ""
+            if head != "schedule" or verb not in _SCHEDULE_VERBS_FOR_OTHERS:
+                return (
+                    "_Only Freyja's owner can make, run or resume jobs from Slack. "
+                    "You can list, show, pause or remove jobs you made: "
+                    "`/freyja schedule list`._"
+                )
+
         try:
             if head == "daemon":
                 return await self._scheduler_daemon_subcommand(rest)
@@ -2502,7 +2535,7 @@ class GatewayDaemon:
                 )
             # ``schedule …`` head
             return await self._scheduler_schedule_subcommand(
-                rest, service=service, creator=creator,
+                rest, service=service, creator=creator, owner=owner,
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("scheduler slash handler crashed")
@@ -2514,8 +2547,10 @@ class GatewayDaemon:
         *,
         service: Any,
         creator: Any,
+        owner: bool = True,
     ) -> str:
-        """Dispatch the second word of ``/freyja schedule X …``."""
+        """Dispatch the second word of ``/freyja schedule X …``. Anyone but
+        the owner sees and acts on only the jobs they made."""
         from bridge.scheduler.models import JobFilter
         from bridge.scheduler.scheduling import cadence_label
         from bridge.scheduler.service import build_execution, build_sinks
@@ -2525,6 +2560,22 @@ class GatewayDaemon:
         verb, _, body = rest.partition(" ")
         verb = verb.lower()
         body = body.strip()
+
+        if not owner:
+            real_list_jobs = service.list_jobs
+
+            async def _their_jobs(_filter: Any = None) -> list[Any]:
+                return [
+                    j for j in await real_list_jobs(_filter)
+                    if _made_by(j, creator.workspace_id, creator.user_id)
+                ]
+
+            service = SimpleNamespace(
+                list_jobs=_their_jobs,
+                pause_job=service.pause_job,
+                remove_job=service.remove_job,
+                get_runs=service.get_runs,
+            )
 
         if verb in ("add", "create", "new"):
             return await self._scheduler_create_recurring(
