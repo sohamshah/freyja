@@ -38,6 +38,7 @@ import { startArtifactServer, type ArtifactServer } from './artifactServer.js'
 import { startInputProxy, type InputProxy } from './inputProxy.js'
 import { IPC, type AppInfo, type BridgeCommand } from '../shared/events.js'
 import { configureAppPages, handle, trustWebContents } from './ipcGuard.js'
+import { installPermissionHandlers, installWindowGuards } from './windowGuards.js'
 import { externalUrlAction, isRiskyToOpen, settingsPatchProblem, tierRank } from './linkPolicy.js'
 import { isBinaryType, isStreamableType, mimeTypeForPath } from '../shared/mime.js'
 import {
@@ -170,14 +171,17 @@ const DEV_URL = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5179'
 // ROOT here is the app root (package.json sits there).
 const ROOT = path.resolve(__dirname, '..')
 
-// The only pages that may call the preload API (src/main/ipcGuard.ts).
-configureAppPages({
+// The only pages that may call the preload API (src/main/ipcGuard.ts), and
+// the only pages a window may show (src/main/windowGuards.ts).
+const APP_PAGES = {
   files: {
     main: path.join(ROOT, 'dist-renderer', 'index.html'),
     island: path.join(ROOT, 'dist-renderer', 'island.html'),
   },
   devOrigin: isDev ? new URL(DEV_URL).origin : null,
-})
+}
+configureAppPages(APP_PAGES)
+installWindowGuards(APP_PAGES)
 
 // Freyja is self-contained: engine/ and bridge/ live inside the app root.
 // When packaged, the asar archive is at Resources/app.asar/, and Python
@@ -365,8 +369,10 @@ function createWindow() {
       preload: path.resolve(ROOT, 'dist-preload', 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
-      webSecurity: !isDev,
+      // The preload needs only contextBridge, ipcRenderer and webFrame,
+      // which a sandboxed preload has.
+      sandbox: true,
+      webSecurity: true,
     },
   })
 
@@ -407,10 +413,8 @@ function createWindow() {
     })
   }
 
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url).catch(() => {})
-    return { action: 'deny' }
-  })
+  // Links that try to open a window are handled by installWindowGuards:
+  // web links go to the browser, nothing else leaves the app.
 
   mainWindow.on('closed', () => {
     mainWindow = null
@@ -1708,6 +1712,7 @@ const SCREENSHOT_BURST = process.env.FREYJA_SCREENSHOT_BURST === '1'
 
 app.whenReady().then(async () => {
   desktopLog('app ready')
+  installPermissionHandlers()
   setupIpc()
   // This launch's key for the commands the gateway takes only from the app.
   try {

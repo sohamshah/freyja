@@ -78,7 +78,7 @@ export class IslandWindow {
         preload: this.opts.preload,
         contextIsolation: true,
         nodeIntegration: false,
-        sandbox: false,
+        sandbox: true,
         backgroundThrottling: false,
       },
     })
