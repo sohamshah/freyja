@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = { version = "0.29", features = ["extension-module", "abi3-py311"] }
-enigo = { version = "0.2", features = ["serde"] }
+enigo = { version = "0.6", features = ["serde"] }
 core-foundation = "0.10"
 core-graphics = "0.24"
 objc2 = "0.5"
