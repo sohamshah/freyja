@@ -142,6 +142,10 @@ class FakeAuthorizationServer:
 
         self.resource_always_401 = False
         """When True the resource rejects even valid bearers (audience/scope bug simulation)."""
+        self.asm_overrides: dict[str, Any] = {}
+        """Fields merged into the AS metadata document (a server that lies about itself)."""
+        self.token_redirect_to: str | None = None
+        """When set, ``POST /token`` answers 307 to this URL instead of issuing tokens."""
 
         self._lock = threading.RLock()
         self._httpd: ThreadingHTTPServer | None = None
@@ -285,7 +289,10 @@ class FakeAuthorizationServer:
                 self._handle_authorize(handler, query)
             elif path == "/token" and method == "POST":
                 self.hits["token"] += 1
-                self._handle_token(handler, body)
+                if self.token_redirect_to:
+                    self._send(handler, 307, b"", {"Location": self.token_redirect_to})
+                else:
+                    self._handle_token(handler, body)
             elif path == RESOURCE_PATH:
                 self.hits["resource"] += 1
                 self._handle_resource(handler, method, body)
@@ -337,6 +344,7 @@ class FakeAuthorizationServer:
         }
         if self.advertise_iss_supported:
             doc["authorization_response_iss_parameter_supported"] = True
+        doc.update(self.asm_overrides)
         return doc
 
     # -- registration --------------------------------------------------------

@@ -4,7 +4,7 @@
 # depend on the user having Python installed.
 #
 # Prerequisites:
-#   uv sync   (installs all deps + maturin)
+#   uv sync --locked   (installs all deps + maturin, exactly as uv.lock pins)
 #
 # Strategy:
 #   1. Use the project's existing .venv (already has all deps)
@@ -25,7 +25,16 @@ VENV_DIR=".venv"
 PYTHON="$VENV_DIR/bin/python"
 
 if [ ! -f "$PYTHON" ]; then
-    echo "error: no .venv found. Run 'uv sync' first."
+    echo "error: no .venv found. Run 'uv sync --locked' first."
+    exit 1
+fi
+
+# The bundle is a copy of .venv, so .venv must hold exactly the versions
+# uv.lock pins. Those carry the security fixes; an older or re-resolved
+# venv would ship known-vulnerable packages. (--inexact: freyja_native,
+# which this script installs below, is not in the lock.)
+if command -v uv &>/dev/null && ! uv sync --locked --inexact --check --quiet 2>/dev/null; then
+    echo "error: .venv does not match uv.lock. Run 'uv sync --locked' first."
     exit 1
 fi
 
@@ -85,7 +94,7 @@ if [ -f "$NATIVE_DIR/Cargo.toml" ]; then
         echo "  ERROR: maturin not found. Run 'uv sync' first."
         exit 1
     fi
-    (cd "$NATIVE_DIR" && $MATURIN develop --release 2>&1 | tail -3)
+    (cd "$NATIVE_DIR" && $MATURIN develop --release --locked 2>&1 | tail -3)
     NATIVE_PKG=$("$PYTHON" -c "import freyja_native; import os; print(os.path.dirname(freyja_native.__file__))")
     if [ -d "$NATIVE_PKG" ]; then
         # Target doesn't exist yet (stripped above), so cp -R creates it cleanly

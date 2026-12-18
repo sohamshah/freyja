@@ -793,12 +793,17 @@ async def probe_http_server(
         "Content-Type": "application/json",
         **base_headers,
     }
+    # Redirects are followed only within the URL's origin, as the SDK's
+    # transports do, so a redirect cannot carry the configured headers (often
+    # an API key) to another host.
+    from mcp.shared._httpx_utils import request_within_origin, stream_within_origin
+
     try:
-        async with httpx_mod.AsyncClient(
-            timeout=httpx_mod.Timeout(timeout_s), follow_redirects=True
-        ) as client:
+        async with httpx_mod.AsyncClient(timeout=httpx_mod.Timeout(timeout_s)) as client:
             try:
-                response = await client.post(url, json=_initialize_body(), headers=post_headers)
+                response = await request_within_origin(
+                    client, "POST", url, json=_initialize_body(), headers=post_headers
+                )
             except Exception as exc:  # noqa: BLE001
                 probe.error = f"{type(exc).__name__}: {exc}".strip(": ")
                 return probe
@@ -817,7 +822,7 @@ async def probe_http_server(
             if status in (404, 405):
                 get_headers = {"Accept": "text/event-stream", **base_headers}
                 try:
-                    async with client.stream("GET", url, headers=get_headers) as sse:
+                    async with stream_within_origin(client, "GET", url, headers=get_headers) as sse:
                         probe.sse_status = int(sse.status_code)
                         ctype = str(sse.headers.get("content-type") or "").lower()
                         if sse.status_code == 200 and "text/event-stream" in ctype:

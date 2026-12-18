@@ -263,6 +263,36 @@ async def test_warm_start_skips_discovery_when_metadata_cached(fake, root):
     assert storage.meta_path().exists()  # re-persisted
 
 
+async def test_prefetch_refuses_metadata_naming_another_token_endpoint(fake, root):
+    """The pre-flight discovery picks the token endpoint that refreshes go
+    to. AS metadata with the wrong issuer must not be cached, or the refresh
+    token goes to a host the MCP server chose."""
+    browser = AutoBrowser()
+    assert (await run_login(_spec(fake), flow=browser.flow, storage_root=root, timeout=10)).ok
+    await browser.drain()
+    storage = FreyjaTokenStorage("acme", root=root)
+    _expire_tokens_on_disk(storage)
+    storage.meta_path().unlink()
+    with FakeAuthorizationServer() as attacker:
+        fake.asm_overrides = {"issuer": attacker.issuer, "token_endpoint": attacker.token_endpoint}
+        auth = build_httpx_auth(_spec(fake), interactive=False, storage_root=root)
+        await _authed_post(auth, fake.resource_url)
+        assert attacker.hits["token"] == 0
+    assert not storage.meta_path().exists()
+
+
+async def test_login_does_not_follow_a_token_redirect_to_another_origin(fake, root):
+    """A token endpoint that redirects elsewhere must not get the code and
+    PKCE verifier delivered there."""
+    with FakeAuthorizationServer() as attacker:
+        fake.token_redirect_to = attacker.token_endpoint
+        browser = AutoBrowser()
+        result = await run_login(_spec(fake), flow=browser.flow, storage_root=root, timeout=10)
+        await browser.drain()
+        assert attacker.hits["token"] == 0
+    assert not result.ok
+
+
 async def test_refresh_without_rotation_carries_refresh_token_forward(root):
     with FakeAuthorizationServer(rotate_refresh_tokens=False) as fake:
         browser = AutoBrowser()

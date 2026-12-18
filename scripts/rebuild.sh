@@ -184,7 +184,10 @@ fi
 
 # ───── 1. build (the running Freyja is untouched) ────────────────────
 step "Syncing Python deps (uv)"
-run_step uv sync --quiet
+# --locked: install exactly what uv.lock pins (the versions with security
+# fixes) and fail if pyproject.toml has changed without a lock refresh,
+# instead of silently resolving new versions into the shipped bundle.
+run_step uv sync --locked --quiet
 
 # The Python bundle copies the interpreter, the stdlib, site-packages and
 # the native crate, then signs 49 binaries: ~12 s. Its content depends

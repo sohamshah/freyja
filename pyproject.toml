@@ -21,8 +21,10 @@ dependencies = [
     "pyyaml>=6.0",
     # Web search tool
     "parallel-web>=0.4.1",
-    # Image manipulation for cursor overlay on screenshots
-    "pillow>=10.0",
+    # Image manipulation for cursor overlay on screenshots. Opens every
+    # session image, so stay on a release with no known decoder advisories
+    # (13.0 fixes the JPEG, FlashPix and TIFF heap overflows).
+    "pillow>=13.0",
     # The Rust pyo3 extension (freyja_native) is built via maturin
     "maturin>=1.5",
     "websockets>=16.0",
@@ -30,8 +32,10 @@ dependencies = [
     "slack-bolt>=1.30",
     "slack-sdk>=3.45",
     # aiohttp for downloading Slack file attachments (carries auth header).
-    "aiohttp>=3.9",
-    "mcp>=2.0",
+    "aiohttp>=3.14.4",
+    # 2.2.0 fixes the OAuth client sending credentials to an authorization
+    # server the MCP server picks, and cross-origin redirects with headers.
+    "mcp>=2.2.0",
 ]
 
 [project.scripts]
@@ -45,6 +49,23 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "ruff>=0.5",
+]
+
+[tool.uv]
+# Security floors for packages we do not depend on directly. They come in
+# through the SDKs above and ship in the app's Python bundle, which is a
+# copy of the venv that `uv sync` builds from uv.lock. Raise a floor here
+# when an advisory names a fixed version; scripts/rebuild.sh syncs with
+# --locked, so the bundle always matches the lock.
+constraint-dependencies = [
+    "anyio>=4.14.2",        # TLS host name check (IDNA 2003 encoding)
+    "certifi>=2026.10.18",  # drops emSign roots with leaked intermediate keys
+    "cryptography>=50.0.0", # PKCS#7 oracle, path-building DoS, bundled OpenSSL
+    "multidict>=6.9.1",
+    "opentelemetry-api>=1.45.2",
+    "pyasn1>=0.6.5",        # decoder DoS (google-auth)
+    "pyjwt>=2.15.0",        # key-confusion and empty-key bypasses (mcp[crypto])
+    "urllib3>=2.8.0",       # proxy TLS, redirect header leaks, decompression bombs
 ]
 
 [build-system]

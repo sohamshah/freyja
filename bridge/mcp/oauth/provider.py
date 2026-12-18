@@ -690,8 +690,13 @@ class FreyjaOAuthClientProvider(OAuthClientProvider):
 
         Mirrors the SDK's 401-branch discovery but runs before the first
         request instead of inside the httpx auth_flow generator. Uses the
-        SDK's own URL builders and response handlers so we track whatever
-        the pinned SDK version expects.
+        SDK's own URL builders, response handlers and checks so we track
+        whatever the pinned SDK version expects. The checks matter: the
+        metadata cached here picks the token endpoint that later refreshes
+        send the refresh token and client secret to. So the PRM resource must
+        name this server and the ASM issuer must be the expected one, exactly
+        as in the SDK's own discovery. A mismatch raises OAuthFlowError and
+        nothing is cached.
         """
         from mcp.client.auth.utils import (
             build_oauth_authorization_server_metadata_discovery_urls,
@@ -699,6 +704,8 @@ class FreyjaOAuthClientProvider(OAuthClientProvider):
             create_oauth_metadata_request,
             handle_auth_metadata_response,
             handle_protected_resource_response,
+            issuers_match,
+            validate_metadata_issuer,
         )
 
         server_url = self.context.server_url
@@ -712,10 +719,14 @@ class FreyjaOAuthClientProvider(OAuthClientProvider):
                     continue
                 prm = await handle_protected_resource_response(resp)
                 if prm:
+                    await self._validate_resource_match(prm)
                     self.context.protected_resource_metadata = prm
-                    if prm.authorization_servers:
-                        self.context.auth_server_url = str(prm.authorization_servers[0])
+                    self.context.auth_server_url = self._select_authorization_server(
+                        [str(u) for u in prm.authorization_servers]
+                    )
                     break
+
+            expected_issuer = self._expected_issuer()
 
             for url in build_oauth_authorization_server_metadata_discovery_urls(
                 self.context.auth_server_url, server_url
@@ -730,6 +741,13 @@ class FreyjaOAuthClientProvider(OAuthClientProvider):
                 if not ok:
                     break
                 if asm:
+                    # On the legacy no-PRM path a root issuer written with
+                    # its trailing slash names the same origin (SDK rule).
+                    if self.context.auth_server_url is None and issuers_match(
+                        str(asm.issuer), expected_issuer
+                    ):
+                        expected_issuer = str(asm.issuer)
+                    validate_metadata_issuer(asm, expected_issuer)
                     self.context.oauth_metadata = asm
                     storage = self._freyja_storage()
                     if storage is not None:

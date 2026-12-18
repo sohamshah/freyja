@@ -69,6 +69,7 @@ from bridge.mcp.oauth.gates import (
 )
 from bridge.mcp.oauth.storage import FreyjaTokenStorage
 from mcp.client.auth.exceptions import OAuthFlowError
+from mcp.shared._httpx_utils import request_within_origin
 from mcp.shared.auth import AuthorizationCodeResult
 
 logger = logging.getLogger(__name__)
@@ -441,10 +442,17 @@ async def run_login(
             )
             if auth is None:  # pragma: no cover — guarded above
                 return LoginResult(ok=False, server_name=spec.name, error="not an OAuth server")
+            # Redirects are followed only within the server's origin, the
+            # rule the SDK's own transports use. A client that follows every
+            # redirect would also follow them for the OAuth flow's requests,
+            # so a token endpoint could send the code and client secret to
+            # another host.
             async with httpx2.AsyncClient(
-                auth=auth, timeout=httpx2.Timeout(probe_timeout_s), follow_redirects=True
+                auth=auth, timeout=httpx2.Timeout(probe_timeout_s)
             ) as client:
-                response = await client.post(
+                response = await request_within_origin(
+                    client,
+                    "POST",
                     spec.url,
                     json=_probe_request_body(),
                     headers={

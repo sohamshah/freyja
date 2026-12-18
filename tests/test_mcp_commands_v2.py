@@ -135,8 +135,9 @@ class StubHttp:
 
     def __init__(self, post_status: int, *, www_auth: str | None = None,
                  get_status: int | None = None, get_ctype: str = "text/event-stream",
-                 post_body: bytes = b"") -> None:
+                 post_body: bytes = b"", location: str | None = None) -> None:
         self.post_status = post_status
+        self.location = location
         self.www_auth = www_auth
         self.get_status = get_status
         self.get_ctype = get_ctype
@@ -158,6 +159,8 @@ class StubHttp:
                 self.send_response(stub.post_status)
                 if stub.www_auth:
                     self.send_header("WWW-Authenticate", stub.www_auth)
+                if stub.location:
+                    self.send_header("Location", stub.location)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -322,6 +325,18 @@ async def test_probe_classifies_open_oauth_bearer_sse_and_unreachable():
     finally:
         for s in (open_srv, oauth_srv, bearer_srv, sse_srv, sse_oauth, not_mcp):
             s.stop()
+
+
+async def test_probe_does_not_carry_headers_to_another_origin():
+    other = StubHttp(200)
+    redirecting = StubHttp(307, location=other.url)
+    try:
+        p = await probe_http_server(redirecting.url, {"X-Api-Key": "k"}, timeout_s=3)
+        assert other.requests == []
+        assert p.status == 307 and p.transport is None
+    finally:
+        other.stop()
+        redirecting.stop()
 
 
 async def test_add_open_http_server_connects_when_enabled(tmp_path, normal_server):

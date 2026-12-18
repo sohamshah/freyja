@@ -1023,8 +1023,9 @@ class McpConnection:
 
     def _build_http_client(self, headers: dict[str, str], auth: Any) -> Any:
         """httpx AsyncClient from the SDK's own httpx module with the MCP
-        defaults (follow redirects, long read timeout for SSE bodies) plus
-        the status-recording hook."""
+        defaults (long read timeout for SSE bodies) plus the status-recording
+        hook. The SDK follows redirects itself, only within the endpoint's
+        origin, whatever the client's own setting."""
         from mcp.shared._httpx_utils import create_mcp_http_client
 
         httpx_mod = sdk_httpx()
@@ -1111,7 +1112,6 @@ class McpConnection:
 
         def _factory(headers: Any = None, timeout: Any = None, auth: Any = None) -> Any:
             kwargs: dict[str, Any] = {
-                "follow_redirects": True,
                 "timeout": (
                     timeout if timeout is not None
                     else httpx_mod.Timeout(30.0, read=read_timeout)
