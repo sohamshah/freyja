@@ -24,7 +24,13 @@ import weakref
 from typing import Any
 
 from bridge.decisions.provider import TypeSafeProvider
-from bridge.tools.base import ToolDefinition, ToolResult, ToolTier
+from bridge.tools.base import (
+    PermissionLevel,
+    PermissionRequest,
+    ToolDefinition,
+    ToolResult,
+    ToolTier,
+)
 from bridge.tools.computer_tools import ComputerToolSpec
 from bridge.tools.computer_use_tool import _SCREEN_DRIVERS
 from bridge.tools.jev_operator.handoff import (
@@ -113,7 +119,7 @@ class JevComputerUseTool:
 Choose the lightest route that works, in this order:
   1. No UI needed: bash, osascript, `open`, an API.
   2. `jev_computer_use` (this tool): native apps with labelled controls (Finder,
-     System Settings, Calculator, Notes, Mail, TextEdit), and web pages in Arc
+     Calculator, Notes, Mail, TextEdit), and web pages in Arc
      or Chrome, which it reads and drives through the page itself. Clicking and
      typing on a web page is UI work: do not run your own JavaScript in the page
      through osascript instead; a run does that with checks.
@@ -296,6 +302,29 @@ the run stops with status=blocked instead of clicking into the other app.
             },
         )
 
+    # A run clicks and types on its own, so it asks once, with the goal
+    # word for word, before it starts. The computer-control blocklist still
+    # refuses each input to a blocked app (computer_guard).
+    requires_permission = True
+
+    async def permission_prompt(self, arguments: dict[str, Any]) -> PermissionRequest | None:
+        goal = str(arguments.get("goal") or "").strip()
+        if not goal:
+            return None
+        app = str(arguments.get("app") or "").strip()
+        where = app or "the app or page the goal names"
+        details = [f"Goal: {goal}", f"Target: {where}"]
+        items = arguments.get("items")
+        if isinstance(items, list) and items:
+            details.append(f"Runs once for each of {len(items)} items")
+        if arguments.get("allow_irreversible"):
+            details.append("May take irreversible steps (send, buy, delete)")
+        return PermissionRequest(
+            prompt=f"Let Jev click and type in {where}: {goal}",
+            level=PermissionLevel.MEDIUM,
+            details="\n".join(details),
+        )
+
     async def execute(self, call_id: str, arguments: dict[str, Any]) -> ToolResult:
         if not self._enabled:
             return ToolResult(
@@ -314,7 +343,10 @@ the run stops with status=blocked instead of clicking into the other app.
                 is_error=True,
             )
         try:
-            import freyja_native as native  # noqa: PLC0415
+            # Checked against the computer-control blocklist on every input.
+            from bridge.tools.computer_tools import _import_native  # noqa: PLC0415
+
+            native = _import_native()
         except ImportError as exc:
             return ToolResult(call_id=call_id, content=f"jev_computer_use: {exc}", is_error=True)
 

@@ -12506,6 +12506,44 @@ class _BridgeSession:
                 "isError": True,
             }
 
+        # The same gates as a native session: computer control must be on
+        # in Settings, and clicks, keys and text ask at the session's tier
+        # with the target app shown. These calls skipped both.
+        if not self.state.computer_enabled:
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"{tool_name}: computer control is turned off in Freyja's Settings.",
+                    }
+                ],
+                "isError": True,
+            }
+        prompt_fn = getattr(tool, "permission_prompt", None)
+        if callable(prompt_fn):
+            request = await prompt_fn(arguments)
+            if request is not None:
+                from bridge.runtimes.harness_permissions import HarnessAsk, ask
+
+                approved, _response = await ask(
+                    self.permission_handler,
+                    HarnessAsk(
+                        prompt=request.prompt,
+                        level=request.level,
+                        details=request.details or "",
+                    ),
+                )
+                if not approved:
+                    return {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"The user did not allow this in Freyja: {request.prompt}",
+                            }
+                        ],
+                        "isError": True,
+                    }
+
         call_id = f"harness-{int(time.time() * 1000):x}"
         try:
             result = await tool.execute(call_id, arguments)
@@ -18851,6 +18889,17 @@ async def _handle_command(state: _BridgeState, cmd: dict[str, Any]) -> None:
         return
 
     if ctype == "set_computer_enabled":
+        # The Settings blocklist and allowlist come along with the toggle;
+        # the bridge enforces them on every input (computer_guard), on top
+        # of its built-in blocklist.
+        from bridge.tools.computer_guard import set_policy as _set_computer_policy
+
+        blocklist = cmd.get("blocklist")
+        allowlist = cmd.get("allowlist")
+        _set_computer_policy(
+            blocklist=blocklist if isinstance(blocklist, list) else None,
+            allowlist=allowlist if isinstance(allowlist, list) else None,
+        )
         new_value = bool(cmd.get("enabled"))
         if state.computer_enabled == new_value:
             return

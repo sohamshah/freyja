@@ -25,6 +25,8 @@ def _session(cache=None):
         runtime="claude-code",
         computer_cancel=asyncio.Event(),
         _harness_tools_cache=dict(cache or {}),
+        state=SimpleNamespace(computer_enabled=True),
+        permission_handler=None,
     )
     session._build_harness_computer_tools = lambda: _BridgeSession._build_harness_computer_tools(session)
     return session

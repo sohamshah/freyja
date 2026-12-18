@@ -751,8 +751,9 @@ click/type/scroll tools until the memo arrives.
         # Optionally focus the target app before handing off to the model.
         if target_app:
             try:
-                import freyja_native as native  # noqa: PLC0415
+                from bridge.tools.computer_tools import _import_native  # noqa: PLC0415
 
+                native = _import_native()
                 await asyncio.to_thread(native.focus_app, target_app)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("target_app focus failed: %s", exc)

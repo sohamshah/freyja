@@ -818,7 +818,7 @@ export type BridgeCommand =
       sessionId?: string
       guidance?: string
     }
-  | { type: 'set_computer_enabled'; enabled: boolean }
+  | { type: 'set_computer_enabled'; enabled: boolean; blocklist?: string[]; allowlist?: string[] }
   | { type: 'computer.emergency_stop'; reason?: string }
   /** Capture the frontmost window that is not Freyja's. The bridge answers
    *  with an `appshot_captured` event carrying the same requestId. */

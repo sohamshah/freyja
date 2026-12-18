@@ -47,7 +47,11 @@ async def main() -> int:
     args = ap.parse_args()
     _load_env()
 
-    import freyja_native as native
+    import freyja_native
+
+    from bridge.tools.computer_guard import guarded
+
+    native = guarded(freyja_native)
 
     from bridge.decisions.provider import TypeSafeProvider
     from bridge.tools.computer_tools import ComputerToolSpec

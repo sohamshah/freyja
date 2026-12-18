@@ -10,7 +10,15 @@ from __future__ import annotations
 import logging
 from typing import Any, Mapping
 
-from bridge.tools.base import ImageBlock, TextBlock, ToolDefinition, ToolResult, ToolTier
+from bridge.tools.base import (
+    ImageBlock,
+    PermissionLevel,
+    PermissionRequest,
+    TextBlock,
+    ToolDefinition,
+    ToolResult,
+    ToolTier,
+)
 from engine.provider_native import OPENAI_COMPUTER_TOOL_NAME
 
 logger = logging.getLogger(__name__)
@@ -116,11 +124,52 @@ def _text_preview(content: Any) -> str:
     return str(content)
 
 
+def _actions(arguments: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_actions = arguments.get("actions")
+    if raw_actions is None:
+        raw_actions = [arguments.get("action") or arguments]
+    return [_action_to_dict(action) for action in list(raw_actions or [])]
+
+
+def _describe_action(action: dict[str, Any]) -> str:
+    kind = str(action.get("type") or "")
+    at = f"({action.get('x')}, {action.get('y')})"
+    if kind in ("click", "double_click"):
+        return f"{kind} {action.get('button') or 'left'} at {at}"
+    if kind == "type":
+        return f"type: {action.get('text') or ''}"
+    if kind == "keypress":
+        return "keypress " + "+".join(str(k) for k in (action.get("keys") or []))
+    if kind == "scroll":
+        return f"scroll at {at}"
+    return kind
+
+
+# Actions that deliver input to an app; the batch asks before any of them.
+_INPUT_ACTIONS = frozenset({"click", "double_click", "type", "keypress", "drag"})
+
+
 class OpenAIComputerToolAdapter:
     """Execute OpenAI native computer actions through Freyja desktop tools."""
 
+    # The adapter calls the desktop tools' execute() itself, past their own
+    # permission prompts, so the whole batch asks once here, every action
+    # listed word for word.
+    requires_permission = True
+
     def __init__(self, tools: Mapping[str, Any]) -> None:
         self._tools = dict(tools)
+
+    async def permission_prompt(self, arguments: dict[str, Any]) -> PermissionRequest | None:
+        actions = _actions(arguments)
+        if not any(str(a.get("type") or "") in _INPUT_ACTIONS for a in actions):
+            return None
+        lines = [_describe_action(a) for a in actions]
+        return PermissionRequest(
+            prompt=f"Computer actions: {'; '.join(lines)}"[:300],
+            level=PermissionLevel.MEDIUM,
+            details="\n".join(lines),
+        )
 
     @property
     def definition(self) -> ToolDefinition:
@@ -142,10 +191,7 @@ class OpenAIComputerToolAdapter:
         )
 
     async def execute(self, call_id: str, arguments: dict[str, Any]) -> ToolResult:
-        raw_actions = arguments.get("actions")
-        if raw_actions is None:
-            raw_actions = [arguments.get("action") or arguments]
-        actions = [_action_to_dict(action) for action in list(raw_actions or [])]
+        actions = _actions(arguments)
         if not actions:
             actions = [{"type": "screenshot"}]
 

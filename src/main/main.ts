@@ -687,12 +687,15 @@ function initBridge() {
             autoApprove: settings.permissions.autoApprove,
           })
         }
-        if (settings.computer?.enabled) {
-          await bridge?.sendCommand({
-            type: 'set_computer_enabled',
-            enabled: true,
-          })
-        }
+        // Always sent: the bridge enforces the blocklist and allowlist on
+        // every computer-control input, including harness sessions. The
+        // lists are edited in ~/.freyja/settings.json and apply at launch.
+        await bridge?.sendCommand({
+          type: 'set_computer_enabled',
+          enabled: !!settings.computer?.enabled,
+          blocklist: settings.computer?.blocklist ?? [],
+          allowlist: settings.computer?.allowlist ?? [],
+        })
       } catch {}
     })
     .catch((err) => {
@@ -1446,12 +1449,15 @@ function setupIpc() {
           .catch(() => {})
       }
       // Same for computer control: if the toggle changed, tell the
-      // bridge so it rebuilds each session's tool registry.
-      if (bridge && typeof patch.computer?.enabled === 'boolean') {
+      // bridge so it rebuilds each session's tool registry. The lists ride
+      // along from settings.json; this screen cannot change them.
+      if (bridge && patch.computer) {
         await bridge
           .sendCommand({
             type: 'set_computer_enabled',
-            enabled: patch.computer.enabled,
+            enabled: !!next.computer?.enabled,
+            blocklist: next.computer?.blocklist ?? [],
+            allowlist: next.computer?.allowlist ?? [],
           })
           .catch(() => {})
       }

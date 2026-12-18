@@ -46,6 +46,7 @@ from bridge.tools.appshot_tool import AppshotTool
 from bridge.tools.base import (
     ImageBlock,
     PermissionLevel,
+    PermissionRequest,
     TextBlock,
     ToolDefinition,
     ToolResult,
@@ -257,10 +258,42 @@ async def _fire(cb: ComputerEventCb, event: dict[str, Any]) -> None:
 def _import_native() -> Any:
     """Import the native module lazily so the bridge can still start
     when computer control is disabled (e.g. the Rust wheel isn't built
-    yet). Returns the module or raises ImportError."""
+    yet). Returns the module, wrapped so every input call is checked
+    against the computer-control blocklist first (computer_guard), or
+    raises ImportError."""
     import freyja_native as native  # noqa: PLC0415
 
-    return native
+    from bridge.tools.computer_guard import guarded  # noqa: PLC0415
+
+    return guarded(native)
+
+
+async def _input_target(spec: "ComputerToolSpec", point: tuple[int, int] | None) -> str:
+    """The app (and window) an input would reach, for its permission prompt.
+    `point` is in API space; None means the keyboard (the frontmost app)."""
+    from bridge.tools.computer_guard import describe_target  # noqa: PLC0415
+
+    try:
+        native = _import_native()
+    except ImportError:
+        return "the frontmost app"
+    native_point = None
+    if point is not None:
+        try:
+            if await _ensure_dims(spec, native) is None:
+                native_point = _api_to_native(spec, *point)
+        except Exception:  # noqa: BLE001
+            native_point = None
+    try:
+        return await asyncio.to_thread(describe_target, native, native_point)
+    except Exception:  # noqa: BLE001
+        return "the frontmost app"
+
+
+# Clicks, keys and text ask first: MEDIUM, so the default tier (low) shows
+# each one with its target app before it runs. Whatever the tier, an input
+# aimed at a blocked app is refused by computer_guard.
+_INPUT_LEVEL = PermissionLevel.MEDIUM
 
 
 def _b64(data: bytes) -> str:
@@ -1667,8 +1700,24 @@ action depending on the policy.
 class ClickTool:
     """Click at screen coordinates, with a 200ms pre-action highlight."""
 
+    requires_permission = True
+
     def __init__(self, spec: ComputerToolSpec) -> None:
         self._spec = spec
+
+    async def permission_prompt(self, arguments: dict[str, Any]) -> PermissionRequest | None:
+        x, y = int(arguments.get("x", 0)), int(arguments.get("y", 0))
+        button = str(arguments.get("button") or "left")
+        kind = f"{'Double-click' if arguments.get('double') else 'Click'} ({button})"
+        modifiers = list(arguments.get("modifiers") or [])
+        if modifiers:
+            kind += " with " + "+".join(str(m) for m in modifiers)
+        target = await _input_target(self._spec, (x, y))
+        return PermissionRequest(
+            prompt=f"{kind} at ({x}, {y}) in {target}",
+            level=_INPUT_LEVEL,
+            details=str(arguments.get("description") or ""),
+        )
 
     @property
     def definition(self) -> ToolDefinition:
@@ -1902,8 +1951,23 @@ drawn since no click is involved.
 class TypeTextTool:
     """Type a string of text."""
 
+    requires_permission = True
+
     def __init__(self, spec: ComputerToolSpec) -> None:
         self._spec = spec
+
+    async def permission_prompt(self, arguments: dict[str, Any]) -> PermissionRequest | None:
+        text = str(arguments.get("text", ""))
+        if not text:
+            return None
+        target = await _input_target(self._spec, None)
+        preview = text[:80].replace("\n", "⏎")
+        return PermissionRequest(
+            prompt=f"Type into {target}: {preview}{'…' if len(text) > 80 else ''}",
+            level=_INPUT_LEVEL,
+            # Word for word: the prompt line is cut, this is not.
+            details=f"Text ({len(text)} characters, newlines press Enter):\n{text}",
+        )
 
     @property
     def definition(self) -> ToolDefinition:
@@ -2000,8 +2064,19 @@ see what landed in the field.
 class PressKeyTool:
     """Press a named key (with optional modifiers)."""
 
+    requires_permission = True
+
     def __init__(self, spec: ComputerToolSpec) -> None:
         self._spec = spec
+
+    async def permission_prompt(self, arguments: dict[str, Any]) -> PermissionRequest | None:
+        key = str(arguments.get("key", ""))
+        if not key:
+            return None
+        modifiers = [str(m) for m in (arguments.get("modifiers") or [])]
+        combo = "+".join([*modifiers, key])
+        target = await _input_target(self._spec, None)
+        return PermissionRequest(prompt=f"Press {combo} in {target}", level=_INPUT_LEVEL)
 
     @property
     def definition(self) -> ToolDefinition:
@@ -2105,8 +2180,17 @@ tab in most apps, `press_key("escape")` dismisses dialogs.
 class KeyDownTool:
     """Press a key down without releasing — for hold-key workflows."""
 
+    requires_permission = True
+
     def __init__(self, spec: ComputerToolSpec) -> None:
         self._spec = spec
+
+    async def permission_prompt(self, arguments: dict[str, Any]) -> PermissionRequest | None:
+        key = str(arguments.get("key", ""))
+        if not key:
+            return None
+        target = await _input_target(self._spec, None)
+        return PermissionRequest(prompt=f"Hold down {key} in {target}", level=_INPUT_LEVEL)
 
     @property
     def definition(self) -> ToolDefinition:
