@@ -11,7 +11,7 @@ dependencies = [
     # anthropic >=0.87: APIStatusError.type (read by the mid-stream SSE
     # error dispatch in engine/anthropic_provider._convert_api_error).
     "anthropic>=0.87",
-    "openai>=1.30",
+    "openai>=3.69.1",
     "google-genai>=2.0",
     "httpx>=0.25",
     # Tokenizer for context-window estimation
