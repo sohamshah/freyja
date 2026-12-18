@@ -1882,6 +1882,8 @@ export const IPC = {
   requestDemoBurst: 'harness:demo-burst',
   restartBridge: 'harness:restart-bridge',
   openExternal: 'shell:open-external',
+  /** Open a file in its default app; a file the OS would run is revealed in Finder instead. */
+  openPath: 'shell:open-path',
   appInfo: 'app:info',
   sessionList: 'session:list',
   sessionLoad: 'session:load',

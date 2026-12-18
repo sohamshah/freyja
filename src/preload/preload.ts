@@ -62,8 +62,13 @@ const api = {
   async restartBridge(): Promise<{ ok: boolean; error?: string }> {
     return ipcRenderer.invoke(IPC.restartBridge)
   },
-  async openExternal(url: string): Promise<{ ok: boolean }> {
+  /** Web, mail and System Settings links only; main refuses other schemes. */
+  async openExternal(url: string): Promise<{ ok: boolean; error?: string }> {
     return ipcRenderer.invoke(IPC.openExternal, url)
+  },
+  /** Open a file in its default app. A file the OS would run is revealed in Finder. */
+  async openPath(filePath: string): Promise<{ ok: boolean; revealed?: boolean; error?: string }> {
+    return ipcRenderer.invoke(IPC.openPath, filePath)
   },
   async getAppInfo(): Promise<AppInfo> {
     return ipcRenderer.invoke(IPC.appInfo)

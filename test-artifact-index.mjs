@@ -13,7 +13,7 @@ import crypto from 'node:crypto'
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'freyja-index-test-'))
 process.env.FREYJA_HOME = HOME
 
-const { query, stats, ingest, revisions, recordUserEdit, rowForPath, _resetForTests } =
+const { query, stats, ingest, revisions, recordUserEdit, rowForPath, resolveArtifactPath, _resetForTests } =
   await import('./src/main/artifactIndex.ts')
 const notes = await import('./src/main/artifactNotes.ts')
 
@@ -319,6 +319,24 @@ console.log('\nnotes route to the session that last touched the artifact')
   })
   check('unknown artifact has no target', orphan.targetSessionId, '')
   check('and still records a filename', orphan.artifactFilename, 'not-indexed.md')
+}
+
+console.log('\nthe preview and editor reach indexed artifacts only')
+{
+  // artifact:read / artifact:write used to accept any file under home.
+  await ingest(true)
+  check('an indexed artifact resolves to its real path', await resolveArtifactPath(report.path), fs.realpathSync(report.path))
+  const stray = path.join(HOME, 'not-an-artifact.txt')
+  fs.writeFileSync(stray, 'private')
+  check('a file no session wrote is refused', await resolveArtifactPath(stray), null)
+  check('a relative path is refused', await resolveArtifactPath('projects/session-alpha/report.md'), null)
+  // A recorded artifact swapped for a symlink to another file must not lead there.
+  const swapped = artifact(alphaDir, 'swapped.md', 'before\n')
+  fs.appendFileSync(path.join(alphaDir, 'manifest.jsonl'), JSON.stringify(swapped) + '\n')
+  await ingest(true)
+  fs.unlinkSync(swapped.path)
+  fs.symlinkSync(stray, swapped.path)
+  check('an artifact replaced by a symlink is refused', await resolveArtifactPath(swapped.path), null)
 }
 
 console.log('\nempty world')

@@ -3,7 +3,6 @@ import {
   BrowserWindow,
   dialog,
   globalShortcut,
-  ipcMain,
   nativeImage,
   shell,
   nativeTheme,
@@ -38,6 +37,8 @@ import { startCaptureProxy, type CaptureProxy } from './captureProxy.js'
 import { startArtifactServer, type ArtifactServer } from './artifactServer.js'
 import { startInputProxy, type InputProxy } from './inputProxy.js'
 import { IPC, type AppInfo, type BridgeCommand } from '../shared/events.js'
+import { configureAppPages, handle, trustWebContents } from './ipcGuard.js'
+import { externalUrlAction, isRiskyToOpen, tierRank } from './linkPolicy.js'
 import { isBinaryType, isStreamableType, mimeTypeForPath } from '../shared/mime.js'
 import {
   deleteSession as persistDeleteSession,
@@ -77,6 +78,7 @@ import {
   query as artifactIndexQuery,
   revisions as artifactIndexRevisions,
   recordUserEdit as artifactIndexRecordUserEdit,
+  resolveArtifactPath,
   stats as artifactIndexStats,
 } from './artifactIndex.js'
 import {
@@ -168,6 +170,15 @@ const DEV_URL = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5179'
 // ROOT here is the app root (package.json sits there).
 const ROOT = path.resolve(__dirname, '..')
 
+// The only pages that may call the preload API (src/main/ipcGuard.ts).
+configureAppPages({
+  files: {
+    main: path.join(ROOT, 'dist-renderer', 'index.html'),
+    island: path.join(ROOT, 'dist-renderer', 'island.html'),
+  },
+  devOrigin: isDev ? new URL(DEV_URL).origin : null,
+})
+
 // Freyja is self-contained: engine/ and bridge/ live inside the app root.
 // When packaged, the asar archive is at Resources/app.asar/, and Python
 // can't exec scripts from inside it. The bridge is also copied to
@@ -184,39 +195,6 @@ const HARNESS_ROOT = app.isPackaged
 const FREYJA_HOME =
   process.env.FREYJA_HOME ?? path.join(os.homedir(), '.freyja')
 const SKILLS_ROOT = path.join(FREYJA_HOME, 'skills')
-
-/**
- * Resolve a path and confirm it really is inside the user's home directory.
- *
- * A bare `resolved.startsWith(home)` is not a containment check: it also
- * accepts a sibling whose name merely begins with the home path (`/Users/sam`
- * vs `/Users/sam-backup`), and it compares the un-followed path, so a symlink
- * inside home pointing anywhere on disk passes. Returns the REAL path when it
- * is genuinely contained, and null otherwise.
- */
-function resolveUnderHome(filePath: string): string | null {
-  try {
-    const home = fs.realpathSync(os.homedir())
-    const resolved = path.resolve(filePath)
-    // realpath only works on something that exists; fall back to the lexical
-    // path so a write to a not-yet-created file still resolves.
-    let real: string
-    try {
-      real = fs.realpathSync(resolved)
-    } catch {
-      real = path.resolve(path.dirname(resolved)) + path.sep + path.basename(resolved)
-      try {
-        real = fs.realpathSync(path.dirname(resolved)) + path.sep + path.basename(resolved)
-      } catch {
-        /* parent doesn't exist either — the lexical path is all we have */
-      }
-    }
-    if (real === home) return real
-    return real.startsWith(home + path.sep) ? real : null
-  } catch {
-    return null
-  }
-}
 
 /** Sanitize an operator-supplied skill name so it cannot escape SKILLS_ROOT.
  *  Mirrors the Python guard in confirmation.promote (C6 fix). Returns null
@@ -392,6 +370,7 @@ function createWindow() {
     },
   })
 
+  trustWebContents(mainWindow.webContents, 'main')
   desktopLog('window created')
   // Show the window on its first paint (ready-to-show), so it never
   // flashes empty. If that event has not come after a few seconds, show the
@@ -620,6 +599,7 @@ function ensureIsland(enabled: boolean, notchWidth: number | null = null): void 
     preload: path.resolve(ROOT, 'dist-preload', 'island-preload.cjs'),
     load: islandLoadTarget(),
     notchWidth,
+    onCreated: (contents) => trustWebContents(contents, 'island'),
     // Taking the keyboard activated the app: keep the main window behind the app the person was in.
     keepBack: () => {
       if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) mainWindow.blur()
@@ -715,7 +695,7 @@ function initBridge() {
 }
 
 function setupIpc() {
-  ipcMain.handle(IPC.appInfo, (): AppInfo => {
+  handle(IPC.appInfo, (): AppInfo => {
     return {
       version: app.getVersion(),
       electronVersion: process.versions.electron || '',
@@ -725,7 +705,7 @@ function setupIpc() {
     }
   })
 
-  ipcMain.handle(IPC.getMode, () => {
+  handle(IPC.getMode, () => {
     // The renderer calls this on mount. Flush any buffered events
     // (especially the `ready` event with the model list) that fired
     // before the renderer's event listener was registered.
@@ -740,24 +720,24 @@ function setupIpc() {
   })
 
   // ── Island ────────────────────────────────────────────────────
-  ipcMain.handle(IPC.islandDigest, (_event, digest: IslandDigest) => {
+  handle(IPC.islandDigest, (_event, digest: IslandDigest) => {
     island?.setDigest(digest)
     return { ok: true }
   })
-  ipcMain.handle(IPC.islandAction, (_event, action: IslandAction) => {
+  handle(IPC.islandAction, (_event, action: IslandAction) => {
     performIslandAction(action)
     return { ok: true }
-  })
-  ipcMain.handle(IPC.islandPalette, (_event, index: IslandPaletteIndex) => {
+  }, { from: ['island'] })
+  handle(IPC.islandPalette, (_event, index: IslandPaletteIndex) => {
     island?.setPalette(index)
     return { ok: true }
   })
-  ipcMain.handle(IPC.islandControl, (_event, control: IslandControl) => {
+  handle(IPC.islandControl, (_event, control: IslandControl) => {
     island?.control(control)
     return { ok: true }
-  })
+  }, { from: ['island'] })
 
-  ipcMain.handle(IPC.sendCommand, async (_event, cmd: BridgeCommand) => {
+  handle(IPC.sendCommand, async (_event, cmd: BridgeCommand) => {
     // Gateway-routed sessions live inside the daemon (Slack today,
     // plus any sub-agents the daemon spawned beneath them). We route
     // the command to the daemon's control-channel file so its loop
@@ -825,12 +805,12 @@ function setupIpc() {
     }
   })
 
-  ipcMain.handle(IPC.requestDemoBurst, async () => {
+  handle(IPC.requestDemoBurst, async () => {
     bridge?.triggerDemoBurst()
     return { ok: true }
   })
 
-  ipcMain.handle(IPC.restartBridge, async () => {
+  handle(IPC.restartBridge, async () => {
     // Kill + respawn the Python bridge subprocess so code changes
     // under bridge/ and engine/ pick up without needing a
     // full app quit/relaunch. The renderer's `ready` handler
@@ -845,20 +825,49 @@ function setupIpc() {
     }
   })
 
-  ipcMain.handle(IPC.openExternal, async (_event, url: string) => {
-    await shell.openExternal(url)
+  // Web and mail links go to the OS; so do the System Settings privacy
+  // panes the computer-use wizard opens. Any other scheme is refused: the OS
+  // runs some of them on one click (an app, a .command file, an smb mount).
+  // Files open through openPath below.
+  handle(IPC.openExternal, async (_event, url: unknown) => {
+    const decision = externalUrlAction(url, { mailto: true, systemSettings: true })
+    if (decision.action !== 'open') {
+      console.warn(`[main] openExternal refused: ${decision.action === 'deny' ? decision.reason : 'not a link'}`)
+      return { ok: false, error: decision.action === 'deny' ? decision.reason : 'not a link' }
+    }
+    await shell.openExternal(decision.url)
     return { ok: true }
   })
 
-  // Read an artifact file from disk. Sandboxed: only allows paths under
-  // ~/.freyja project/session artifacts or the user's home directory — NOT
-  // arbitrary filesystem access. Returns text for text files, base64 for
-  // binary (images, etc).
-  ipcMain.handle(IPC.artifactRead, async (_event, filePath: string) => {
+  // Open a file on disk in its default app. A file the OS would run (an
+  // app, a script, an installer, anything with an execute bit) is shown in
+  // Finder instead, so one click on an agent-written path never runs code.
+  handle(IPC.openPath, async (_event, filePath: unknown) => {
+    if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
+      return { ok: false, error: 'not an absolute path' }
+    }
+    let real: string
+    let st: fs.Stats
     try {
-      const resolved = resolveUnderHome(filePath)
-      // Permissive but sanity-checked — artifacts can live in ~/.freyja
-      // or anywhere under the user's home (since agents write to workspace).
+      real = fs.realpathSync(filePath)
+      st = fs.statSync(real)
+    } catch {
+      return { ok: false, error: 'not found' }
+    }
+    if (isRiskyToOpen(real, st)) {
+      shell.showItemInFolder(real)
+      return { ok: true, revealed: true }
+    }
+    const err = await shell.openPath(real)
+    return err ? { ok: false, error: err } : { ok: true }
+  })
+
+  // Read an artifact file from disk. Only indexed artifacts, by real path
+  // (resolveArtifactPath): never any file under home. Returns text for text
+  // files, base64 for binary (images, etc).
+  handle(IPC.artifactRead, async (_event, filePath: string) => {
+    try {
+      const resolved = await resolveArtifactPath(filePath)
       if (!resolved) {
         return {
           ok: false,
@@ -866,7 +875,7 @@ function setupIpc() {
           binary: null,
           mimeType: '',
           size: 0,
-          error: 'Path outside user home directory',
+          error: 'Not an artifact Freyja knows about',
         }
       }
       const stat = fs.statSync(resolved)
@@ -954,7 +963,7 @@ function setupIpc() {
   // forever. `expectedSha256` is the optimistic-concurrency guard: the browser
   // sends the hash it read, and a mismatch means the file moved underneath the
   // editor (an agent wrote to it mid-edit) so we refuse rather than clobber.
-  ipcMain.handle(
+  handle(
     IPC.artifactWrite,
     async (
       _event,
@@ -963,9 +972,9 @@ function setupIpc() {
       expectedSha256?: string | null,
     ) => {
       try {
-        const resolved = resolveUnderHome(filePath)
+        const resolved = await resolveArtifactPath(filePath)
         if (!resolved) {
-          return { ok: false, error: 'Path outside user home directory' }
+          return { ok: false, error: 'Not an artifact Freyja knows about' }
         }
         if (expectedSha256) {
           // Hash the DECODED string, matching artifactRead. Hashing raw bytes
@@ -1005,7 +1014,7 @@ function setupIpc() {
   )
 
   // ── Global artifact index ─────────────────────────────────────
-  ipcMain.handle(IPC.artifactIndexQuery, async (_event, q) => {
+  handle(IPC.artifactIndexQuery, async (_event, q) => {
     try {
       const result = await artifactIndexQuery(q ?? {})
       // Note badges are cheap to join here and save the renderer a second
@@ -1040,18 +1049,19 @@ function setupIpc() {
   // Resolve an artifact to a URL on the local preview origin. Null when the
   // server didn't start or the path isn't under the home directory — callers
   // fall back to a static, script-free preview.
-  ipcMain.handle(IPC.artifactServeUrl, async (_event, filePath: string) => {
+  handle(IPC.artifactServeUrl, async (_event, filePath: string) => {
     try {
       if (!artifactServer) return { ok: false, error: 'preview server unavailable' }
-      const served = artifactServer.serve(String(filePath || ''))
-      if (!served) return { ok: false, error: 'Path outside user home directory' }
+      const resolved = await resolveArtifactPath(filePath)
+      const served = resolved ? artifactServer.serve(resolved) : null
+      if (!served) return { ok: false, error: 'Not an artifact Freyja knows about' }
       return { ok: true, url: served.url }
     } catch (err) {
       return { ok: false, error: String(err) }
     }
   })
 
-  ipcMain.handle(IPC.artifactIndexStats, async () => {
+  handle(IPC.artifactIndexStats, async () => {
     try {
       await artifactIndexIngest()
       return { ok: true, stats: artifactIndexStats() }
@@ -1060,7 +1070,7 @@ function setupIpc() {
     }
   })
 
-  ipcMain.handle(IPC.artifactIndexRevisions, async (_event, filePath: string) => {
+  handle(IPC.artifactIndexRevisions, async (_event, filePath: string) => {
     try {
       return { ok: true, rows: await artifactIndexRevisions(String(filePath || '')) }
     } catch (err) {
@@ -1069,7 +1079,7 @@ function setupIpc() {
   })
 
   // ── Artifact notes ────────────────────────────────────────────
-  ipcMain.handle(IPC.artifactNoteList, async (_event, filePath?: string) => {
+  handle(IPC.artifactNoteList, async (_event, filePath?: string) => {
     try {
       return { ok: true, notes: listArtifactNotes(filePath || undefined) }
     } catch (err) {
@@ -1077,7 +1087,7 @@ function setupIpc() {
     }
   })
 
-  ipcMain.handle(
+  handle(
     IPC.artifactNoteCreate,
     async (
       _event,
@@ -1148,7 +1158,7 @@ function setupIpc() {
     },
   )
 
-  ipcMain.handle(IPC.artifactNoteResolve, async (_event, id: string) => {
+  handle(IPC.artifactNoteResolve, async (_event, id: string) => {
     try {
       const note = await resolveArtifactNote(String(id || ''))
       return note ? { ok: true, note } : { ok: false, error: 'Note not found' }
@@ -1157,7 +1167,7 @@ function setupIpc() {
     }
   })
 
-  ipcMain.handle(IPC.sessionList, async () => {
+  handle(IPC.sessionList, async () => {
     try {
       return { ok: true, sessions: persistListSessions() }
     } catch (err) {
@@ -1165,7 +1175,7 @@ function setupIpc() {
     }
   })
 
-  ipcMain.handle(IPC.sessionLoad, async (_event, id: string) => {
+  handle(IPC.sessionLoad, async (_event, id: string) => {
     try {
       return { ok: true, session: persistLoadSession(id) }
     } catch (err) {
@@ -1173,7 +1183,7 @@ function setupIpc() {
     }
   })
 
-  ipcMain.handle(IPC.sessionSave, async (_event, payload: PersistedSession) => {
+  handle(IPC.sessionSave, async (_event, payload: PersistedSession) => {
     try {
       const start = Date.now()
       const bytes = await persistSaveSession(payload)
@@ -1187,7 +1197,7 @@ function setupIpc() {
     }
   })
 
-  ipcMain.handle(IPC.sessionIndexSave, async (_event, payload: PersistedSessionMeta[]) => {
+  handle(IPC.sessionIndexSave, async (_event, payload: PersistedSessionMeta[]) => {
     try {
       const start = Date.now()
       const bytes = await persistSaveSessionIndex(payload)
@@ -1201,7 +1211,7 @@ function setupIpc() {
     }
   })
 
-  ipcMain.handle(IPC.sessionDelete, async (_event, id: string) => {
+  handle(IPC.sessionDelete, async (_event, id: string) => {
     try {
       return { ok: persistDeleteSession(id) }
     } catch (err) {
@@ -1209,7 +1219,7 @@ function setupIpc() {
     }
   })
 
-  ipcMain.handle(IPC.sessionHide, async (_event, id: string) => {
+  handle(IPC.sessionHide, async (_event, id: string) => {
     try {
       persistHideSession(id)
       return { ok: true }
@@ -1221,7 +1231,7 @@ function setupIpc() {
   // Sidebar search over every session file, not just the loaded ones. The
   // files are read on a worker; its per-file cache sits next to the
   // artifact index, outside the sessions dir that other readers list.
-  ipcMain.handle(IPC.sessionSearch, async (_event, query: unknown) => {
+  handle(IPC.sessionSearch, async (_event, query: unknown) => {
     try {
       if (!sessionSearcher) {
         const dir = persistSessionsDirectory()
@@ -1250,7 +1260,7 @@ function setupIpc() {
   // across past sessions. Every row on disk is returned — the dashboard's
   // "all" window is only honest if nothing is trimmed here — and the
   // reader is incremental, so a refresh only parses what was appended.
-  ipcMain.handle(IPC.compactionMetrics, async () => {
+  handle(IPC.compactionMetrics, async () => {
     try {
       const rows = await readCompactionTelemetry()
       return { ok: true, rows }
@@ -1260,31 +1270,31 @@ function setupIpc() {
   })
 
   // Per-session action ledger — what the agent did (effects/observations).
-  ipcMain.handle(IPC.getActionLedger, async (_event, id: string) => {
+  handle(IPC.getActionLedger, async (_event, id: string) => {
     return persistReadActionLedger(id)
   })
 
   // Per-turn tokens, cache use and cost — the receipt's turn table.
-  ipcMain.handle(IPC.getTurnLedger, async (_event, id: string) => {
+  handle(IPC.getTurnLedger, async (_event, id: string) => {
     return persistReadTurnLedger(id)
   })
 
   // Morning briefing — daily synthesis written by the briefer job.
-  ipcMain.handle(IPC.getBriefing, async (_event, date?: string) => {
+  handle(IPC.getBriefing, async (_event, date?: string) => {
     return persistReadBriefing(date)
   })
 
   // Per-session working memory — the agent's grounded workstreams (one doc).
-  ipcMain.handle(IPC.getWorkingMemory, async (_event, id: string) => {
+  handle(IPC.getWorkingMemory, async (_event, id: string) => {
     return persistReadWorkingMemory(id)
   })
 
   // Per-session recall — search the verbatim pre-compaction transcript archive.
-  ipcMain.handle(IPC.getRecall, async (_event, id: string, query?: string) => {
+  handle(IPC.getRecall, async (_event, id: string, query?: string) => {
     return persistReadRecall(id, query)
   })
 
-  ipcMain.handle(IPC.sessionExport, async (_event, id: string) => {
+  handle(IPC.sessionExport, async (_event, id: string) => {
     // Show a save dialog on the main process, then write the full
     // session JSON + a condensed .trace.txt sibling so the exported
     // bundle is easy to both reload and eyeball. Returns the final
@@ -1311,7 +1321,7 @@ function setupIpc() {
     }
   })
 
-  ipcMain.handle(IPC.sessionDownload, async (_event, id: string) => {
+  handle(IPC.sessionDownload, async (_event, id: string) => {
     // One file with the whole session. Main writes it: it reads the raw
     // transcript and the full tool outputs from disk, and streams the result.
     try {
@@ -1336,7 +1346,7 @@ function setupIpc() {
     }
   })
 
-  ipcMain.handle(IPC.settingsGet, async () => {
+  handle(IPC.settingsGet, async () => {
     try {
       return { ok: true, settings: loadSettings() }
     } catch (err) {
@@ -1344,7 +1354,7 @@ function setupIpc() {
     }
   })
 
-  ipcMain.handle(IPC.settingsUpdate, async (_event, patch: Partial<DesktopSettings>) => {
+  handle(IPC.settingsUpdate, async (_event, patch: Partial<DesktopSettings>) => {
     try {
       const next = saveSettings(patch)
       // Appearance lands on the window right away; the renderer sees the
@@ -1399,41 +1409,43 @@ function setupIpc() {
     }
   })
 
-  ipcMain.handle(IPC.gatewayStatus, async () => handleGatewayStatus())
-  ipcMain.handle(IPC.gatewayInstall, async () => handleGatewayInstall())
-  ipcMain.handle(IPC.gatewayUninstall, async () => handleGatewayUninstall())
-  ipcMain.handle(IPC.gatewayStart, async () => handleGatewayStart())
-  ipcMain.handle(IPC.gatewayStop, async () => handleGatewayStop())
+  handle(IPC.gatewayStatus, async () => handleGatewayStatus())
+  handle(IPC.gatewayInstall, async () => handleGatewayInstall())
+  handle(IPC.gatewayUninstall, async () => handleGatewayUninstall())
+  handle(IPC.gatewayStart, async () => handleGatewayStart())
+  handle(IPC.gatewayStop, async () => handleGatewayStop())
 
-  ipcMain.handle(IPC.slackManifest, async () => handleSlackManifest())
-  ipcMain.handle(IPC.slackCopyManifest, async () => handleSlackCopyManifest())
-  ipcMain.handle(
+  handle(IPC.slackManifest, async () => handleSlackManifest())
+  handle(IPC.slackCopyManifest, async () => handleSlackCopyManifest())
+  handle(
     IPC.slackVerifyTokens,
     async (_e, botToken: string, appToken: string) =>
       handleSlackVerifyTokens(botToken, appToken),
   )
-  ipcMain.handle(
+  handle(
     IPC.slackSaveTokens,
     async (_e, botToken: string, appToken: string) =>
       handleSlackSaveTokens(botToken, appToken),
   )
-  ipcMain.handle(
+  handle(
     IPC.slackSetAllowlist,
     async (_e, teamId: string, userIds: string[], enforce: boolean) =>
       handleSlackSetAllowlist(teamId, userIds, enforce),
   )
-  ipcMain.handle(IPC.slackGetConfig, async () => handleSlackGetConfig())
-  ipcMain.handle(IPC.jevClassify, async (_e, query: string) => classifyPaletteQuery(String(query ?? '')))
-  ipcMain.handle(IPC.palettePrs, async (_e, scope: string, repo?: string) => listPalettePrs(String(scope ?? 'review-requested'), repo ? String(repo) : undefined))
-  ipcMain.handle(IPC.paletteClipboard, async () => readPaletteClipboard())
-  ipcMain.handle(IPC.paletteReveal, async (_e, filePath: string) => {
+  handle(IPC.slackGetConfig, async () => handleSlackGetConfig())
+  handle(IPC.jevClassify, async (_e, query: string) => classifyPaletteQuery(String(query ?? '')), {
+    from: ['main', 'island'],
+  })
+  handle(IPC.palettePrs, async (_e, scope: string, repo?: string) => listPalettePrs(String(scope ?? 'review-requested'), repo ? String(repo) : undefined))
+  handle(IPC.paletteClipboard, async () => readPaletteClipboard())
+  handle(IPC.paletteReveal, async (_e, filePath: string) => {
     shell.showItemInFolder(String(filePath ?? ''))
   })
-  ipcMain.handle(IPC.paletteOpenExternal, async (_e, url: string) => {
-    const u = String(url ?? '')
-    if (/^https?:\/\//.test(u)) await shell.openExternal(u)
+  handle(IPC.paletteOpenExternal, async (_e, url: unknown) => {
+    const decision = externalUrlAction(url)
+    if (decision.action === 'open') await shell.openExternal(decision.url)
   })
-  ipcMain.handle(IPC.llmKeysProbe, async () => handleLlmKeysProbe())
+  handle(IPC.llmKeysProbe, async () => handleLlmKeysProbe())
 
   // ── Skill-learning surface ───────────────────────────────────────
   // Read-only queries (rollup, list candidates, list rejected) shell
@@ -1441,19 +1453,19 @@ function setupIpc() {
   // bridge subprocess directly. File reads/writes (skill:save,
   // skill:readFile, skill:open) operate on FREYJA_HOME/skills using
   // Node fs — no Python round-trip needed for those.
-  ipcMain.handle(IPC.skillRollup, async (_e, skillName: string) => {
+  handle(IPC.skillRollup, async (_e, skillName: string) => {
     const norm = sanitizeSkillName(skillName)
     if (!norm) return { ok: false, error: 'invalid_skill_name' }
     const res = await runSkillHelper(['rollup', norm])
     if (!res.ok) return { ok: false, error: res.error ?? 'helper_failed' }
     return res.payload ?? { ok: false, error: 'helper_empty' }
   })
-  ipcMain.handle(IPC.skillListCandidates, async () => {
+  handle(IPC.skillListCandidates, async () => {
     const res = await runSkillHelper(['list-candidates'])
     if (!res.ok) return { ok: false, error: res.error ?? 'helper_failed' }
     return res.payload ?? { ok: false, error: 'helper_empty' }
   })
-  ipcMain.handle(IPC.skillListRejected, async (_e, limit?: number) => {
+  handle(IPC.skillListRejected, async (_e, limit?: number) => {
     const args = typeof limit === 'number' && limit > 0
       ? ['list-rejected', String(limit)]
       : ['list-rejected']
@@ -1461,7 +1473,7 @@ function setupIpc() {
     if (!res.ok) return { ok: false, error: res.error ?? 'helper_failed' }
     return res.payload ?? { ok: false, error: 'helper_empty' }
   })
-  ipcMain.handle(IPC.skillListPromoted, async (_e, limit?: number) => {
+  handle(IPC.skillListPromoted, async (_e, limit?: number) => {
     const args = typeof limit === 'number' && limit > 0
       ? ['list-promoted', String(limit)]
       : ['list-promoted']
@@ -1469,7 +1481,7 @@ function setupIpc() {
     if (!res.ok) return { ok: false, error: res.error ?? 'helper_failed' }
     return res.payload ?? { ok: false, error: 'helper_empty' }
   })
-  ipcMain.handle(IPC.skillCandidateDiff, async (_e, candidateId: string) => {
+  handle(IPC.skillCandidateDiff, async (_e, candidateId: string) => {
     if (typeof candidateId !== 'string' || !candidateId) {
       return { ok: false, error: 'invalid_candidate_id' }
     }
@@ -1477,7 +1489,7 @@ function setupIpc() {
     if (!res.ok) return { ok: false, error: res.error ?? 'helper_failed' }
     return res.payload ?? { ok: false, error: 'helper_empty' }
   })
-  ipcMain.handle(IPC.skillReadFile, async (_e, skillName: string) => {
+  handle(IPC.skillReadFile, async (_e, skillName: string) => {
     const norm = sanitizeSkillName(skillName)
     if (!norm) return { ok: false, error: 'invalid_skill_name' }
     const skillPath = path.join(SKILLS_ROOT, norm, 'SKILL.md')
@@ -1488,7 +1500,7 @@ function setupIpc() {
       return { ok: false, error: err?.message ?? String(err) }
     }
   })
-  ipcMain.handle(
+  handle(
     IPC.skillSave,
     async (_e, skillName: string, body: string) => {
       const norm = sanitizeSkillName(skillName)
@@ -1517,7 +1529,7 @@ function setupIpc() {
       }
     },
   )
-  ipcMain.handle(IPC.skillOpen, async (_e, skillName: string) => {
+  handle(IPC.skillOpen, async (_e, skillName: string) => {
     const norm = sanitizeSkillName(skillName)
     if (!norm) return { ok: false, error: 'invalid_skill_name' }
     const skillPath = path.join(SKILLS_ROOT, norm, 'SKILL.md')
@@ -1536,7 +1548,7 @@ function setupIpc() {
   // only, no recursive walk. Hard-capped at 40 results and 1000 entries
   // scanned so a huge dir (e.g. `~/node_modules`) doesn't stall the
   // ipc loop.
-  ipcMain.handle(IPC.fsCompletePath, async (_e, rawPrefix: string) => {
+  handle(IPC.fsCompletePath, async (_e, rawPrefix: string) => {
     if (typeof rawPrefix !== 'string' || rawPrefix.length === 0) {
       return { ok: true, matches: [] }
     }

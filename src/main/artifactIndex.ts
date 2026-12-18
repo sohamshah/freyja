@@ -932,6 +932,45 @@ export async function recordUserEdit(
   invalidated = true
 }
 
+/**
+ * The real path of `filePath` when it is an indexed artifact, else null.
+ *
+ * This is the root the preview and editor IPC may touch: files some session
+ * wrote, as their manifests record them. It is never "anything under home".
+ * The check runs on the real path, so a symlink that points out of the
+ * index is refused. A miss rescans changed manifests once, so a file an
+ * agent wrote a moment ago is found.
+ */
+export async function resolveArtifactPath(filePath: unknown): Promise<string | null> {
+  if (typeof filePath !== 'string' || !filePath || !path.isAbsolute(filePath)) return null
+  const lexical = path.resolve(filePath)
+  let real: string
+  try {
+    real = fs.realpathSync(lexical)
+    if (!fs.statSync(real).isFile()) return null
+  } catch {
+    return null
+  }
+  const indexed = (): boolean => {
+    if (rowForPath(real)) return true
+    // A manifest may record a path through a symlinked parent (/var for
+    // /private/var). Accept that, but never a path whose last part is itself
+    // a symlink: that is how a recorded file would be pointed elsewhere.
+    if (lexical !== real && rowForPath(lexical)) {
+      try {
+        return !fs.lstatSync(lexical).isSymbolicLink()
+      } catch {
+        return false
+      }
+    }
+    return false
+  }
+  if (indexed()) return real
+  invalidated = true
+  await ingest()
+  return indexed() ? real : null
+}
+
 /** Reset in-memory state. Exercised by the index test script. */
 export function _resetForTests(): void {
   cache = null

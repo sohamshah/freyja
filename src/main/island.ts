@@ -1,4 +1,4 @@
-import { app, BrowserWindow, screen, type Display } from 'electron'
+import { app, BrowserWindow, screen, type Display, type WebContents } from 'electron'
 import { IPC } from '../shared/events.js'
 import type { IslandControl, IslandDigest, IslandGeometry, IslandPaletteIndex } from '../shared/island.js'
 
@@ -23,6 +23,8 @@ export interface IslandWindowOptions {
   notchWidth?: number | null
   /** Called when taking the keyboard also activated the app: the caller sends the app's other windows back. */
   keepBack?: () => void
+  /** Called with each new window's contents, before its page loads. */
+  onCreated?: (contents: WebContents) => void
 }
 
 /**
@@ -82,6 +84,7 @@ export class IslandWindow {
     })
     this.win = win
     this.pageReady = false
+    this.opts.onCreated?.(win.webContents)
     win.setAlwaysOnTop(true, 'screen-saver', 1)
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
     try {
