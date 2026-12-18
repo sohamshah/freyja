@@ -39,6 +39,7 @@ import { startInputProxy, type InputProxy } from './inputProxy.js'
 import { IPC, type AppInfo, type BridgeCommand } from '../shared/events.js'
 import { configureAppPages, handle, trustWebContents } from './ipcGuard.js'
 import { installPermissionHandlers, installWindowGuards } from './windowGuards.js'
+import { handleWidgetScheme, registerWidgetScheme, serveWidget } from './widgetServer.js'
 import { externalUrlAction, isRiskyToOpen, settingsPatchProblem, tierRank } from './linkPolicy.js'
 import { isBinaryType, isStreamableType, mimeTypeForPath } from '../shared/mime.js'
 import {
@@ -182,6 +183,7 @@ const APP_PAGES = {
 }
 configureAppPages(APP_PAGES)
 installWindowGuards(APP_PAGES)
+registerWidgetScheme()
 
 // Freyja is self-contained: engine/ and bridge/ live inside the app root.
 // When packaged, the asar archive is at Resources/app.asar/, and Python
@@ -909,6 +911,11 @@ function setupIpc() {
     }
     const err = await shell.openPath(real)
     return err ? { ok: false, error: err } : { ok: true }
+  })
+
+  handle(IPC.widgetServe, async (_event, html: unknown) => {
+    const url = serveWidget(html)
+    return url ? { ok: true, url } : { ok: false, error: 'widget too large' }
   })
 
   // Read an artifact file from disk. Only indexed artifacts, by real path
@@ -1713,6 +1720,7 @@ const SCREENSHOT_BURST = process.env.FREYJA_SCREENSHOT_BURST === '1'
 app.whenReady().then(async () => {
   desktopLog('app ready')
   installPermissionHandlers()
+  handleWidgetScheme()
   setupIpc()
   // This launch's key for the commands the gateway takes only from the app.
   try {

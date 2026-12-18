@@ -1884,6 +1884,8 @@ export const IPC = {
   openExternal: 'shell:open-external',
   /** Open a file in its default app; a file the OS would run is revealed in Finder instead. */
   openPath: 'shell:open-path',
+  /** Store a widget document in main and get the freyja-widget: URL that serves it. */
+  widgetServe: 'widget:serve',
   appInfo: 'app:info',
   sessionList: 'session:list',
   sessionLoad: 'session:load',

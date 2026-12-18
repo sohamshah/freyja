@@ -66,6 +66,10 @@ const api = {
   async openExternal(url: string): Promise<{ ok: boolean; error?: string }> {
     return ipcRenderer.invoke(IPC.openExternal, url)
   },
+  /** Serve a widget document on its own scheme, under the widget policy. */
+  async widgetServe(html: string): Promise<{ ok: boolean; url?: string; error?: string }> {
+    return ipcRenderer.invoke(IPC.widgetServe, html)
+  },
   /** Open a file in its default app. A file the OS would run is revealed in Finder. */
   async openPath(filePath: string): Promise<{ ok: boolean; revealed?: boolean; error?: string }> {
     return ipcRenderer.invoke(IPC.openPath, filePath)

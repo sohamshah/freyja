@@ -572,7 +572,8 @@ export interface HarnessActions {
    *  message becomes a follow-up the bridge slides into that turn at its
    *  next step; `force` (Ctrl+Enter) cuts the current step short so it
    *  lands now. Otherwise it starts a turn as usual. */
-  sendMessage(content: string, opts?: { force?: boolean; afterTurn?: boolean }): Promise<void>
+  /** keepComposer: send only `content`, leaving the draft and queued files where they are. */
+  sendMessage(content: string, opts?: { force?: boolean; afterTurn?: boolean; keepComposer?: boolean }): Promise<void>
   /** Upgrade a pending follow-up to inject-now. */
   injectFollowupNow(sessionId: string, clientId: string): Promise<void>
   /** Ask to take a pending follow-up back. Its text (and attachments)
@@ -4992,7 +4993,8 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
 
   async sendMessage(content, opts) {
     const state = useHarness.getState()
-    if (!content.trim() && state.pendingAttachments.length === 0) return
+    const keepComposer = !!opts?.keepComposer
+    if (!content.trim() && (keepComposer || state.pendingAttachments.length === 0)) return
     const id = nextId('msg')
     const sessionId = state.activeSessionId
     const afterTurn = !!opts?.afterTurn
@@ -5003,7 +5005,7 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
     const followup = state.isStreaming
     const parts: MessagePart[] = []
     if (content.trim()) parts.push({ type: 'text', text: content })
-    const attachments = state.pendingAttachments
+    const attachments = keepComposer ? [] : state.pendingAttachments
     const messageAttachments =
       attachments.length > 0
         ? attachments.map((a) => ({
@@ -5044,8 +5046,7 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
             },
           ],
         },
-        inputDraft: '',
-        pendingAttachments: [],
+        ...(keepComposer ? {} : { inputDraft: '', pendingAttachments: [] }),
       }))
     } else {
       const bubble = {
@@ -5064,8 +5065,7 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
       }
       set((prev) => ({
         messages: [...prev.messages, bubble],
-        inputDraft: '',
-        pendingAttachments: [],
+        ...(keepComposer ? {} : { inputDraft: '', pendingAttachments: [] }),
       }))
     }
     // Free the blob: URLs that backed the composer tray previews —

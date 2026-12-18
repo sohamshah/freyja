@@ -18,10 +18,16 @@
  *   iframe → parent: { type: 'ui/message', text: string }  from sendPrompt / elicit submit
  *   iframe → parent: { type: 'ui/open-link', url: string } from anchor / openLink()
  *
+ * The parent never acts on a message alone: ui/message and ui/open-link
+ * each show a strip, and only the owner's click there sends the text or
+ * opens the link.
+ *
  * Identity-check `event.source === iframe.contentWindow` on every
  * inbound message — the iframe has opaque origin (sandbox without
  * `allow-same-origin`), so origin-checking is useless.
  */
+
+import { widgetContentSecurityPolicy } from '@shared/csp'
 
 export interface WidgetBuildOptions {
   /** Snake_case identifier used as the iframe aria-label + html title. */
@@ -65,6 +71,9 @@ export function buildWidgetHtml(opts: WidgetBuildOptions): string {
     `<html lang="en" data-theme="${theme}" style="color-scheme: ${theme}; background: transparent;">`,
     '<head>',
     '<meta charset="utf-8" />',
+    // First in <head>, so it covers everything the agent wrote below it. The
+    // main process also sends it as a header (src/main/widgetServer.ts).
+    `<meta http-equiv="Content-Security-Policy" content="${widgetContentSecurityPolicy()}" />`,
     `<meta name="color-scheme" content="${theme}" />`,
     `<title>${safeTitle}</title>`,
     '<meta name="viewport" content="width=device-width, initial-scale=1" />',

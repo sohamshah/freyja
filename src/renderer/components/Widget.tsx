@@ -7,12 +7,18 @@ import { getEffectiveTheme, useEffectiveTheme } from '../lib/theme'
  *  default so the widget content floats directly in the message
  *  stream, matching Claude Desktop's "Imagine" rendering style.
  *
- *  The iframe is sandboxed with `allow-scripts` (no `allow-same-origin`,
- *  so it gets an opaque origin and can't touch the parent's storage
- *  or DOM) + `allow-popups` (so `openLink` can surface a confirm).
- *  All cross-frame messaging is via `postMessage`. We identity-check
- *  `event.source === iframe.contentWindow` on every inbound message —
- *  origin checks are useless under opaque origin.
+ *  The document is served by the main process on its own scheme
+ *  (src/main/widgetServer.ts) under the widget content policy, and the
+ *  iframe is sandboxed with `allow-scripts` only: no `allow-same-origin`
+ *  (an opaque origin, so no reach into the parent's storage or DOM) and
+ *  no `allow-popups`. All cross-frame messaging is via `postMessage`. We
+ *  identity-check `event.source === iframe.contentWindow` on every
+ *  inbound message — origin checks are useless under opaque origin.
+ *
+ *  A widget can ask, never act: a `ui/message` shows the text in a strip
+ *  and is sent only when the owner clicks send, as text alone (the draft
+ *  and queued files stay in the composer). A `ui/open-link` shows a strip
+ *  too, and the link opens through the main process's link gate.
  *
  *  The iframe's height is owned by the iframe itself: it reports its
  *  content height via `ui/resize` and we mirror it on the
@@ -44,6 +50,7 @@ export function Widget({
   const [iframeHeight, setIframeHeight] = useState<number>(80)
   const [ready, setReady] = useState(false)
   const [linkConfirm, setLinkConfirm] = useState<string | null>(null)
+  const [promptConfirm, setPromptConfirm] = useState<string | null>(null)
   const sendMessage = useHarness((s) => s.sendMessage)
 
   // Build the srcdoc only once per (code, kind, title) tuple. Mounting
@@ -55,6 +62,33 @@ export function Widget({
     // later is sent as `ui/theme` (below) so the widget keeps its state.
     return buildWidgetHtml({ title, code, kind, loadingMessages, theme: getEffectiveTheme() })
   }, [isStreaming, title, code, kind, loadingMessages])
+
+  // The main process serves the document on its own scheme, so the widget
+  // gets the widget policy instead of inheriting the app page's strict one.
+  // Outside the app (tests) there is no server, and srcdoc stands in.
+  const [frameUrl, setFrameUrl] = useState<string | null>(null)
+  const [serveFailed, setServeFailed] = useState(false)
+  const api = (window as any).harness
+  const canServe = typeof api?.widgetServe === 'function'
+  useEffect(() => {
+    setFrameUrl(null)
+    setServeFailed(false)
+    if (!srcdoc || !canServe) return
+    let cancelled = false
+    api
+      .widgetServe(srcdoc)
+      .then((r: { ok: boolean; url?: string }) => {
+        if (cancelled) return
+        if (r?.ok && r.url) setFrameUrl(r.url)
+        else setServeFailed(true)
+      })
+      .catch(() => {
+        if (!cancelled) setServeFailed(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [srcdoc, canServe])
 
   // Re-skin a mounted widget when the shell flips between dark and light.
   const theme = useEffectiveTheme()
@@ -99,8 +133,9 @@ export function Widget({
           break
         }
         case 'ui/message': {
-          const text = String((data as { text?: unknown }).text ?? '').trim()
-          if (text) void sendMessage(text)
+          // Never sent on the widget's word alone: the owner clicks send.
+          const text = String((data as { text?: unknown }).text ?? '').trim().slice(0, 4000)
+          if (text) setPromptConfirm(text)
           break
         }
         case 'ui/open-link': {
@@ -114,7 +149,7 @@ export function Widget({
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [sendMessage])
+  }, [])
 
   const containerClass = chromeless
     ? 'my-2 animate-fade-in'
@@ -137,17 +172,17 @@ export function Widget({
         </header>
       )}
 
-      {srcdoc ? (
+      {serveFailed ? (
+        <div className="my-2 font-mono text-[10.5px] text-fg-3">widget could not be shown</div>
+      ) : srcdoc && (frameUrl || !canServe) ? (
         <iframe
           ref={iframeRef}
           title={title}
-          srcDoc={srcdoc}
-          /* allow-scripts: JS inside the widget can run.
-             allow-popups: openLink() can spawn a confirm dialog.
-             Deliberately NO allow-same-origin — the iframe gets an
-             opaque origin which blocks access to the parent's
-             cookies, storage, and DOM. */
-          sandbox="allow-scripts allow-popups"
+          {...(frameUrl ? { src: frameUrl } : { srcDoc: srcdoc })}
+          /* allow-scripts only. No allow-same-origin: the frame gets an
+             opaque origin, so it cannot reach the parent's storage or DOM.
+             No allow-popups: links go through the strip below. */
+          sandbox="allow-scripts"
           style={{
             display: 'block',
             width: '100%',
@@ -165,16 +200,27 @@ export function Widget({
         <ChromelessLoader label={loadingMessages[loadingIdx] || 'Composing widget…'} />
       )}
 
+      {promptConfirm && (
+        <ConfirmStrip
+          lead="send to chat →"
+          text={promptConfirm}
+          action="send"
+          onCancel={() => setPromptConfirm(null)}
+          onConfirm={() => {
+            void sendMessage(promptConfirm, { keepComposer: true })
+            setPromptConfirm(null)
+          }}
+        />
+      )}
       {linkConfirm && (
-        <LinkConfirm
-          url={linkConfirm}
+        <ConfirmStrip
+          lead="open link →"
+          text={linkConfirm}
+          action="open"
           onCancel={() => setLinkConfirm(null)}
-          onOpen={() => {
-            try {
-              window.open(linkConfirm, '_blank', 'noopener,noreferrer')
-            } catch {
-              // pop-up blocked or shell denied — silently swallow
-            }
+          onConfirm={() => {
+            // The main process opens web and mail links only.
+            void (window as any).harness?.openExternal?.(linkConfirm)
             setLinkConfirm(null)
           }}
         />
@@ -207,27 +253,28 @@ function ChromelessLoader({ label }: { label: string }) {
   )
 }
 
-/** Inline confirm strip when widget code calls `openLink(url)` or
- *  the user clicks an `<a href>` inside the widget. Agent-generated
- *  content can include arbitrary URLs — the operator needs a beat
- *  to consent before we hand them off to the OS browser.
- *
- *  TODO(v2): route through Electron's shell.openExternal via preload
- *  IPC for proper OS-level handoff. window.open is the fallback. */
-function LinkConfirm({
-  url,
-  onOpen,
+/** Inline confirm strip for what a widget asks: a message to send
+ *  (`sendPrompt`, a form submit) or a link to open (`openLink`, an
+ *  `<a href>`). Agent-written content can say anything, so the owner
+ *  reads it and clicks before it goes anywhere. */
+function ConfirmStrip({
+  lead,
+  text,
+  action,
+  onConfirm,
   onCancel,
 }: {
-  url: string
-  onOpen: () => void
+  lead: string
+  text: string
+  action: string
+  onConfirm: () => void
   onCancel: () => void
 }) {
   return (
     <div className="mt-2 flex items-center justify-between gap-3 rounded-md border border-white/[0.06] bg-black/[0.18] px-3 py-2 font-mono text-[11px]">
-      <div className="min-w-0 flex-1 truncate text-fg-2">
-        <span className="text-fg-3">open link →</span>{' '}
-        <span className="text-fg-1">{url}</span>
+      <div className="line-clamp-3 min-w-0 flex-1 break-words text-fg-2" title={text}>
+        <span className="text-fg-3">{lead}</span>{' '}
+        <span className="text-fg-1">{text}</span>
       </div>
       <div className="flex shrink-0 items-center gap-2">
         <button
@@ -239,10 +286,10 @@ function LinkConfirm({
         </button>
         <button
           type="button"
-          onClick={onOpen}
+          onClick={onConfirm}
           className="rounded border border-accent/[0.30] bg-accent/[0.10] px-2 py-0.5 text-[10px] uppercase tracking-[0.18em] text-accent transition hover:bg-accent/[0.18]"
         >
-          open
+          {action}
         </button>
       </div>
     </div>
