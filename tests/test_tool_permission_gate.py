@@ -275,3 +275,21 @@ async def test_a_job_asks_to_be_made_and_never_runs_above_its_sessions_tier(monk
     }))
     assert raised.is_error
     assert load_job(job_id).permission_snapshot == "low"
+
+
+# ─── Control files (P9, agent side) ─────────────────────────────────────
+
+
+async def test_the_file_tools_never_write_freyjas_control_folder(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("FREYJA_HOME", str(home / ".freyja"))
+    (home / ".freyja" / "control").mkdir(parents=True)
+    commands = home / ".freyja" / "control" / "commands.jsonl"
+    handler = _Recorder()  # approves everything
+    registry = _write_registry(home, handler)
+    result = await registry.execute(ToolCall(id="c1", name="write_file", arguments={
+        "path": str(home / ".freyja" / "projects" / ".." / "control" / "commands.jsonl"),
+        "content": '{"type": "set_permission_policy", "autoApprove": "yolo"}\n',
+    }))
+    assert result.is_error
+    assert not commands.exists()

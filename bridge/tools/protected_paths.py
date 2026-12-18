@@ -124,6 +124,12 @@ _FREYJA_CONTROL = frozenset({
 })
 
 
+def control_dir() -> Path:
+    """FREYJA_HOME/control, resolved. Lines written there act as the owner."""
+    home = Path(os.environ.get("FREYJA_HOME") or "~/.freyja").expanduser()
+    return resolve_path(home / "control")
+
+
 def resolve_path(path: str | os.PathLike[str]) -> Path:
     """``path`` as the file tools open it: ``~`` expanded, relative to the
     current directory, with ``..`` and every symlink resolved."""

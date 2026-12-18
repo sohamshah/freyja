@@ -16,7 +16,12 @@ from pathlib import Path
 from typing import Any
 
 from bridge.tools.base import ToolDefinition, ToolResult, ToolTier
-from bridge.tools.protected_paths import is_under, protected_path_reason, resolve_path
+from bridge.tools.protected_paths import (
+    control_dir,
+    is_under,
+    protected_path_reason,
+    resolve_path,
+)
 from engine.permissions import (
     PermissionLevel,
     PermissionRequest,
@@ -62,6 +67,27 @@ class _AsksBeforeWriting:
 
         roots.append(tempfile.gettempdir())
         self._write_roots = tuple(resolve_path(root) for root in roots)
+
+    def _refusal(self, call_id: str, arguments: dict[str, Any]) -> ToolResult | None:
+        """Refuse a write to Freyja's control files, approved or not.
+
+        A line in ~/.freyja/control/ acts as the owner: it can set a session
+        to yolo, approve a pending prompt or send a message as the operator.
+        No tool call has a reason to write there.
+        """
+        path_str = str(arguments.get("path") or "")
+        if not path_str:
+            return None
+        if not is_under(resolve_path(path_str), (control_dir(),)):
+            return None
+        return ToolResult(
+            call_id=call_id,
+            content=(
+                f"Error: {resolve_path(path_str)} is in Freyja's control folder, which "
+                "acts as the owner. The file tools never write there."
+            ),
+            is_error=True,
+        )
 
     def _content_preview(self, arguments: dict[str, Any]) -> str:
         change = {k: v for k, v in arguments.items() if k not in ("path", "base")}
@@ -274,6 +300,9 @@ parameter must contain the actual file content - do not omit it.""",
 
     async def execute(self, call_id: str, arguments: dict[str, Any]) -> ToolResult:
         """Execute file write asynchronously."""
+        refused = self._refusal(call_id, arguments)
+        if refused is not None:
+            return refused
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             None,
@@ -432,6 +461,9 @@ Choose the mode that minimizes tokens - prefer line-based or anchor-based over s
 
     async def execute(self, call_id: str, arguments: dict[str, Any]) -> ToolResult:
         """Execute file edit asynchronously."""
+        refused = self._refusal(call_id, arguments)
+        if refused is not None:
+            return refused
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             None,
@@ -978,6 +1010,9 @@ Unlike text-based editing, this tool:
 
     async def execute(self, call_id: str, arguments: dict[str, Any]) -> ToolResult:
         """Execute JSON edit asynchronously."""
+        refused = self._refusal(call_id, arguments)
+        if refused is not None:
+            return refused
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             None,
