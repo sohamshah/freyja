@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -23,6 +24,13 @@ import os from 'node:os'
 const HOME = os.homedir()
 const CONTROL_DIR = path.join(HOME, '.freyja', 'control')
 const COMMANDS_FILE = path.join(CONTROL_DIR, 'commands.jsonl')
+// A new random key each launch, readable by the owner only. The gateway
+// acts on an approval, a raised tier or a skill promotion only when the
+// command carries an HMAC under this key (bridge/gateway/control_auth.py):
+// any process that runs as the owner can append to the commands file.
+const KEY_FILE = path.join(CONTROL_DIR, 'desktop-auth.key')
+const SIGNED_TYPES = new Set(['permission_response', 'set_permission_policy', 'skill_candidate_resolve'])
+let launchKey: Buffer | null = null
 
 export type ControlCommand =
   | {
@@ -89,10 +97,43 @@ function ensureDir(): void {
   }
 }
 
+/** Make this launch's key and write it, 0600, where the gateway reads it.
+ *  Called once at startup; sendControlCommand makes it if that did not. */
+export function initControlAuth(): Buffer {
+  if (launchKey) return launchKey
+  ensureDir()
+  const key = crypto.randomBytes(32)
+  const tmp = `${KEY_FILE}.${process.pid}.tmp`
+  fs.writeFileSync(tmp, key.toString('hex') + '\n', { mode: 0o600 })
+  fs.chmodSync(tmp, 0o600)
+  fs.renameSync(tmp, KEY_FILE)
+  launchKey = key
+  return key
+}
+
+/** Remove this launch's key at quit, so no stale key outlives the app. */
+export function dropControlAuth(): void {
+  if (!launchKey) return
+  launchKey = null
+  try {
+    fs.unlinkSync(KEY_FILE)
+  } catch {}
+}
+
+/** ``cmd`` with ``signed`` (the command plus a time and a nonce, as JSON)
+ *  and ``auth`` (HMAC-SHA256 of that string under this launch's key). */
+function signCommand(cmd: ControlCommand): Record<string, unknown> {
+  const payload = { ...cmd, ts: Date.now() / 1000, nonce: crypto.randomBytes(16).toString('hex') }
+  const signed = JSON.stringify(payload)
+  const auth = crypto.createHmac('sha256', initControlAuth()).update(signed, 'utf8').digest('hex')
+  return { ...cmd, signed, auth }
+}
+
 export function sendControlCommand(cmd: ControlCommand): { ok: boolean; error?: string } {
   ensureDir()
   try {
-    const line = JSON.stringify(cmd) + '\n'
+    const out = SIGNED_TYPES.has(cmd.type) ? signCommand(cmd) : cmd
+    const line = JSON.stringify(out) + '\n'
     // Append atomically — open with O_APPEND so concurrent writers
     // (we don't have any today, but defensive against future renderer
     // background workers) interleave at line boundaries rather than

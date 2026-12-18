@@ -72,6 +72,7 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("Kubernetes credentials", r"\.kube/config" + _E),
         ("the Keychain", r"library/keychains"),
         ("Slack tokens", r"slack_tokens\.json"),
+        ("the desktop app's control key", r"desktop-auth\.key"),
     )
 )
 

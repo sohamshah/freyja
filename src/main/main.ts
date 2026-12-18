@@ -70,7 +70,7 @@ import { IslandWindow, hotkeyGlyphs } from './island.js'
 import type { IslandAction, IslandControl, IslandDigest, IslandPaletteIndex } from '../shared/island.js'
 import { GatewayLogTailer } from './gatewayLogTail.js'
 import { SchedulerDaemonLogTailer } from './schedulerDaemonLogTail.js'
-import { sendControlCommand } from './controlChannel.js'
+import { dropControlAuth, initControlAuth, sendControlCommand } from './controlChannel.js'
 import { readCompactionTelemetry } from './telemetryReader.js'
 import { createSessionSearcher, type SessionSearcher } from './sessionSearch.js'
 import {
@@ -1709,6 +1709,12 @@ const SCREENSHOT_BURST = process.env.FREYJA_SCREENSHOT_BURST === '1'
 app.whenReady().then(async () => {
   desktopLog('app ready')
   setupIpc()
+  // This launch's key for the commands the gateway takes only from the app.
+  try {
+    initControlAuth()
+  } catch (err) {
+    desktopLog(`control key not written: ${String((err as Error)?.message ?? err)}`)
+  }
   // Nothing that reads the sessions folder may run before createWindow:
   // the folder holds gigabytes, and this thread is also the one that shows
   // the window. A rename migration that parsed every session file here
@@ -1944,6 +1950,7 @@ app.on('will-quit', (event) => {
 
 app.on('before-quit', () => {
   desktopLog('quitting')
+  dropControlAuth()
   try {
     globalShortcut.unregisterAll()
   } catch {}

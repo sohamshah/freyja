@@ -57,6 +57,9 @@ from bridge.gateway.stream_consumer import SlackStreamConsumer
 logger = logging.getLogger("freyja.gateway")
 
 
+_TIER_RANK = {"none": 0, "low": 1, "medium": 2, "high": 3, "yolo": 4}
+
+
 # The /freyja schedule verbs anyone on the allowlist may use, on jobs they
 # made. Making, running and resuming a job, and the daemon, are the owner's.
 _SCHEDULE_VERBS_FOR_OTHERS = frozenset({
@@ -3636,6 +3639,18 @@ class GatewayDaemon:
             "action": "promote" | "discard",
             "edits": { name?, description?, body? } | null }
         """
+        if str(cmd.get("action") or "") == "promote":
+            # Installing a skill acts for the owner: only the app may ask.
+            from bridge.gateway.control_auth import verified
+
+            signed = verified(cmd)
+            if signed is None:
+                logger.warning(
+                    "control: refused an unsigned skill_candidate_resolve promote "
+                    "(the desktop app signs it; see control_auth.py)"
+                )
+                return
+            cmd = signed
         candidate_id = str(cmd.get("candidateId") or "")
         action = str(cmd.get("action") or "")
         edits = cmd.get("edits") if isinstance(cmd.get("edits"), dict) else None
@@ -3729,9 +3744,14 @@ class GatewayDaemon:
             "sessionId": "freyja:slack:...",
             "autoApprove": "low" | "medium" | "high" | "yolo" | "none" }
         """
+        from bridge.gateway.control_auth import verified
+
+        signed = verified(cmd)
+        if signed is not None:
+            cmd = signed
         session_id = str(cmd.get("sessionId") or "")
         tier = str(cmd.get("autoApprove") or "").strip().lower()
-        if not session_id or not tier or self.state is None:
+        if not session_id or tier not in _TIER_RANK or self.state is None:
             return
         sessions = getattr(self.state, "sessions", {}) or {}
         sess = sessions.get(session_id)
@@ -3739,6 +3759,15 @@ class GatewayDaemon:
             logger.info(
                 "control: set_permission_policy for unknown session %s — ignoring",
                 session_id,
+            )
+            return
+        current = str(getattr(sess, "permission_tier", "") or "low").strip().lower()
+        if signed is None and _TIER_RANK[tier] > _TIER_RANK.get(current, 1):
+            # Raising a tier acts for the owner: only the app may ask.
+            logger.warning(
+                "control: refused an unsigned set_permission_policy raising %s "
+                "from %s to %s (the desktop app signs it; see control_auth.py)",
+                session_id, current, tier,
             )
             return
         try:
@@ -3769,6 +3798,20 @@ class GatewayDaemon:
         a Slack card (so the card closes), else through the session's
         handler. Idempotent: a response for a settled request is a no-op.
         """
+        if cmd.get("approved"):
+            # An approval acts for the owner: only the app may send one. A
+            # deny needs no proof.
+            from bridge.gateway.control_auth import verified
+
+            signed = verified(cmd)
+            if signed is None:
+                logger.warning(
+                    "control: refused an unsigned permission_response approval for %s "
+                    "(the desktop app signs it; see control_auth.py)",
+                    cmd.get("requestId"),
+                )
+                return
+            cmd = signed
         session_id = str(cmd.get("sessionId") or "")
         request_id = str(cmd.get("requestId") or "")
         approved = bool(cmd.get("approved"))

@@ -34,6 +34,9 @@ commands (``kanban_operator_create`` and the rest). The desktop bridge
 reads ``talk_deliver``, ``artifact_note``, ``scheduler_fire`` and
 ``emergency_stop_done`` (a process confirms the app's emergency stop).
 The dispatch table is a plain dict so adding more is one line each.
+
+An approval, a raised tier and a skill promotion act only when the app
+signed them with its per-launch key (``control_auth.py``).
 """
 
 from __future__ import annotations
