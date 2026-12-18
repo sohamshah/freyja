@@ -27,7 +27,7 @@ dependencies = [
     "pillow>=13.0",
     # The Rust pyo3 extension (freyja_native) is built via maturin
     "maturin>=1.5",
-    "websockets>=16.0",
+    "websockets>=17.4",
     # Slack platform adapter (Socket Mode + Bolt event handlers).
     "slack-bolt>=1.30",
     "slack-sdk>=3.45",
