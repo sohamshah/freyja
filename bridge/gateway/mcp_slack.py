@@ -14,9 +14,11 @@ here so ``bridge/gateway/run.py`` only needs a two-line dispatch.
   when the flow produces it and the outcome when it lands.
 
 * :class:`SlackElicitationBridge` — ``ElicitationBridge`` whose emit posts
-  the server's question (with the requested fields) into the Slack thread
-  of the gateway session whose turn is running the tool call (fallback:
-  the conversation that last used ``/mcp``). The operator answers with
+  the server's question (with the requested fields) where only the owner
+  reads it: the thread of the gateway session whose turn is running the
+  tool call when that is the owner's own DM, else the owner's DM
+  (fallback: the conversation that last used ``/mcp``). Only the owner may
+  use ``/mcp``, so only the owner answers. The operator answers with
   ``/mcp answer <requestId> key=value ... | decline | cancel`` — as a slash
   command, or as a plain threaded reply (Slack slash commands do not fire
   inside threads; :func:`promote_inline_mcp_answer` upgrades such a reply
@@ -198,22 +200,52 @@ class SlackElicitationBridge(ElicitationBridge):
             targets.append(self.last_source)
         return targets
 
+    @staticmethod
+    async def _owner_destination(adapter: Any, source: Any) -> tuple[str, str | None] | None:
+        """Where the owner alone reads a prompt for ``source``'s session:
+        its own thread when it is the owner's 1:1 DM with Freyja, else the
+        owner's DM. None when the workspace names no owner. A server's
+        prompt can ask for a key or a password, and a shared thread is
+        read, and answered, by others."""
+        config = getattr(adapter, "slack_config", None)
+        team = str(getattr(source, "workspace_id", "") or "")
+        owner = config.owner_for(team) if config is not None else None
+        if not owner:
+            return None
+        if (
+            getattr(source, "chat_type", "") == "dm"
+            and str(getattr(source, "chat_id", "")).startswith("D")
+            and getattr(source, "user_id", None) == owner
+        ):
+            return str(source.chat_id), getattr(source, "thread_id", None)
+        opener = getattr(adapter, "open_dm", None)
+        dm = await opener(owner, team or None) if opener is not None else None
+        return (str(dm), None) if dm else None
+
     async def _post(self, event: dict[str, Any]) -> None:
         targets = self._targets()
         if not targets:
             raise RuntimeError("no gateway conversation to route the elicitation to")
         text = format_elicitation_for_slack(event)
         sent = 0
+        posted_to: set[tuple[str, str | None]] = set()
         for source in targets:
             adapter = self._daemon._adapter_for_platform(source.platform)  # noqa: SLF001
             if adapter is None:
                 continue
             try:
-                await adapter.send(
-                    source.chat_id, text, thread_id=getattr(source, "thread_id", None),
-                )
+                where = await self._owner_destination(adapter, source)
+                if where is None:
+                    logger.warning(
+                        "mcp elicitation: workspace %s names no owner, so the prompt was not posted",
+                        getattr(source, "workspace_id", ""),
+                    )
+                    continue
+                if where not in posted_to:
+                    posted_to.add(where)
+                    await adapter.send(where[0], text, thread_id=where[1])
+                    self.posted.append({"requestId": event.get("requestId"), "chat_id": where[0]})
                 sent += 1
-                self.posted.append({"requestId": event.get("requestId"), "chat_id": source.chat_id})
                 # The session waits on the operator's /mcp answer; the
                 # next inbound message sets it back to processing.
                 setter = getattr(adapter, "set_session_status", None)

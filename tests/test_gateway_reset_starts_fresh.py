@@ -328,8 +328,10 @@ async def test_reset_parses_no_transcript_on_the_gateways_loop(monkeypatch, tmp_
             return None
 
     monkeypatch.setattr(tp, "json", _Json())
+    source = source_from_session_key(KEY)
+    source.sender_trust = "operator"  # /reset is the owner's
     reset = IncomingMessage(
-        source=source_from_session_key(KEY), text="/reset",
+        source=source, text="/reset",
         is_slash_command=True, slash_command_name="reset",
     )
     assert await _gateway(state)._handle_slash_in_gateway(reset, _Adapter())

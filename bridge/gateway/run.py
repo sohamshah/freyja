@@ -59,6 +59,24 @@ logger = logging.getLogger("freyja.gateway")
 
 _TIER_RANK = {"none": 0, "low": 1, "medium": 2, "high": 3, "yolo": 4}
 
+# Slash commands that change a session, the gateway or the Mac, or show
+# the owner's sessions: the owner's only. /freyja schedule, remind, loop
+# and daemon check the caller themselves (_handle_scheduler_subcommand).
+_SLASH_OWNERS = frozenset({
+    "status", "learn-this", "learn_this", "reset", "mode", "model", "goal", "mcp", "plugin",
+})
+_FREYJA_OPEN = frozenset({
+    "", "help", "perms", "permissions", "models", "model", "list",
+    "harnesses", "harness", "schedule", "remind", "loop", "daemon",
+})
+
+
+def _slash_is_owners(cmd: str, args: str) -> bool:
+    """Whether ``/cmd args`` is for the owner only."""
+    if cmd == "freyja":
+        return args.strip().lower().split(" ", 1)[0] not in _FREYJA_OPEN
+    return cmd in _SLASH_OWNERS
+
 
 # The /freyja schedule verbs anyone on the allowlist may use, on jobs they
 # made. Making, running and resuming a job, and the daemon, are the owner's.
@@ -1591,6 +1609,23 @@ class GatewayDaemon:
             message.source.chat_id,
             message.source.thread_id,
         )
+
+        # Commands that change a session, the gateway or the Mac are the
+        # owner's: /model, /mode, /goal, /reset, /learn-this, /mcp,
+        # /plugin, /freyja verbose and /freyja status (it lists the owner's
+        # sessions). Anyone else on the allowlist gets help, the model list,
+        # /perms, /stop and their own jobs.
+        if not sender_is_owner(message.source) and _slash_is_owners(
+            cmd, message.slash_command_args or "",
+        ):
+            await adapter.send(  # type: ignore[attr-defined]
+                message.source.chat_id,
+                f"Only Freyja's owner can use `/{cmd}` here.",
+                thread_id=message.source.thread_id,
+                ephemeral_user_id=message.source.user_id,
+                raw_hint=message.raw,
+            )
+            return True
 
         if cmd == "freyja":
             sub = (message.slash_command_args or "").strip().lower()

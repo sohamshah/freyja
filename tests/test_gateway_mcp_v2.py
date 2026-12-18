@@ -56,6 +56,11 @@ class FakeAdapter:
 
     def __init__(self) -> None:
         self.sent: list[dict] = []
+        # U1 owns W1: server prompts go where only U1 reads them.
+        self.slack_config = types.SimpleNamespace(owner_for=lambda team: "U1" if team == "W1" else None)
+
+    async def open_dm(self, user_id, team_id=None):
+        return f"D-{user_id}"
 
     async def send(self, chat_id, text, *, thread_id=None, ephemeral_user_id=None,
                    raw_hint=None, **_):
@@ -379,8 +384,10 @@ async def test_elicitation_posted_to_running_session_thread_and_answered(tmp_pat
             call = asyncio.create_task(tool.execute("c1", {"msg": "Ship it?"}))
             assert await _wait_until(lambda: bool(adapter.sent), 10)
             post = adapter.sent[-1]
-            assert post["thread_id"] == "T9" and post["chat_id"] == "C1"
-            assert post["ephemeral"] is None  # visible to the thread
+            # The session runs in a shared channel, so the prompt goes to the
+            # owner's DM: a prompt can ask for a key, and others read C1.
+            assert post["chat_id"] == "D-U1" and post["thread_id"] is None
+            assert all(m["chat_id"] != "C1" for m in adapter.sent)
             assert "*hsrv* is asking" in post["text"] and "> Ship it?" in post["text"]
             request_id = bridge.pending()[0]["requestId"]
             assert f"/mcp answer {request_id} confirm=..." in post["text"]
@@ -419,7 +426,7 @@ async def test_elicitation_posted_to_running_session_thread_and_answered(tmp_pat
             adapter.sent.clear()
             call = asyncio.create_task(tool.execute("c3", {"msg": "Fallback?"}))
             assert await _wait_until(lambda: bool(adapter.sent), 10)
-            assert adapter.sent[-1]["thread_id"] == "T-last"
+            assert adapter.sent[-1]["chat_id"] == "D-U1"
             bridge.resolve(bridge.pending()[0]["requestId"], "cancel")
             result = await asyncio.wait_for(call, 20)
 

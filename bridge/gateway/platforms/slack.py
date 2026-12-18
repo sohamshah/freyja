@@ -266,6 +266,44 @@ def _slack_error(exc: BaseException) -> str:
     return str(code or exc)
 
 
+# The largest Slack file the gateway downloads. Slack itself allows 1 GB.
+_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+
+
+def _is_slack_file_url(url: str) -> bool:
+    """Whether ``url`` is an https URL on files.slack.com, the only host
+    the bot token is sent to for a download."""
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and (parts.hostname or "").lower() == "files.slack.com"
+        and port in (None, 443)
+        and not parts.username
+        and not parts.password
+    )
+
+
+async def _read_capped(resp: Any, limit: int) -> bytes | None:
+    """The response body, or None when it is longer than ``limit``."""
+    length = getattr(resp, "content_length", None)
+    if length is not None and length > limit:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in resp.content.iter_chunked(1 << 16):
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 class SlackAdapter:
     """Slack platform adapter. Owns one ``slack-bolt`` AsyncApp +
     Socket Mode handler + N AsyncWebClient instances (one per
@@ -1518,6 +1556,9 @@ class SlackAdapter:
                 ),
             )
         kwargs: dict[str, Any] = {
+            # No link previews: Slack would fetch any URL the reply names.
+            "unfurl_links": False,
+            "unfurl_media": False,
             "channel": chat_id,
             "text": formatted,
             "mrkdwn": True,
@@ -2213,6 +2254,9 @@ class SlackAdapter:
         if client is None:
             return SendResult(ok=False, error=f"no client for chat {chat_id}")
         kwargs: dict[str, Any] = {
+            # No link previews: Slack would fetch any URL the reply names.
+            "unfurl_links": False,
+            "unfurl_media": False,
             "channel": chat_id,
             "blocks": blocks,
             "text": text or "Freyja sent a widget",
@@ -2246,7 +2290,13 @@ class SlackAdapter:
         client = self._get_client(chat_id)
         if client is None:
             return SendResult(ok=False, error=f"no client for chat {chat_id}")
-        kwargs: dict[str, Any] = {"channel": chat_id, "markdown_text": markdown[:12_000]}
+        kwargs: dict[str, Any] = {
+            "channel": chat_id,
+            "markdown_text": markdown[:12_000],
+            # No link previews: Slack would fetch any URL the reply names.
+            "unfurl_links": False,
+            "unfurl_media": False,
+        }
         if thread_id:
             kwargs["thread_ts"] = thread_id
         if metadata:
@@ -3288,6 +3338,9 @@ class SlackAdapter:
             ],
         })
         kwargs: dict[str, Any] = {
+            # No link previews: Slack would fetch any URL the reply names.
+            "unfurl_links": False,
+            "unfurl_media": False,
             "channel": chat_id,
             "text": f"Freyja learned a skill: {name}",
             "blocks": blocks,
@@ -3432,23 +3485,53 @@ class SlackAdapter:
         )
         if not url_private or aiohttp is None:
             return None
+        # The bot token goes only to Slack's own file host, over https.
+        # The URL comes from the event, and a file another app shared can
+        # point anywhere.
+        if not _is_slack_file_url(url_private):
+            logger.warning(
+                "[slack] file %s is not on files.slack.com, so it was not downloaded",
+                file_id,
+            )
+            return None
+        try:
+            declared = int(file_obj.get("size") or 0)
+        except (TypeError, ValueError):
+            declared = 0
+        if declared > _MAX_DOWNLOAD_BYTES:
+            logger.warning(
+                "[slack] file %s is %d bytes, over the %d-byte download limit",
+                file_id, declared, _MAX_DOWNLOAD_BYTES,
+            )
+            return None
         # Cache under ~/.freyja/projects/slack-cache/<file_id>-<name>
         cache_dir = freyja_home() / "projects" / "slack-cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
         safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", file_name)
-        cache_path = cache_dir / f"{file_id}-{safe_name}"
+        safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(file_id))
+        cache_path = cache_dir / f"{safe_id}-{safe_name}"
         try:
             if not cache_path.exists():
                 headers = {"Authorization": f"Bearer {bot_token}"}
                 async with aiohttp.ClientSession() as session:
-                    async with session.get(url_private, headers=headers) as resp:
+                    # No redirects: aiohttp would carry the token to
+                    # whatever host a redirect names.
+                    async with session.get(
+                        url_private, headers=headers, allow_redirects=False,
+                    ) as resp:
                         if resp.status >= 300:
                             logger.warning(
                                 "[slack] file download %s returned %d",
                                 file_id, resp.status,
                             )
                             return None
-                        content = await resp.read()
+                        content = await _read_capped(resp, _MAX_DOWNLOAD_BYTES)
+                        if content is None:
+                            logger.warning(
+                                "[slack] file %s is over the %d-byte download limit",
+                                file_id, _MAX_DOWNLOAD_BYTES,
+                            )
+                            return None
                 cache_path.write_bytes(content)
 
             # Decide attachment shape based on mime type. The bridge
