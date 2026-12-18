@@ -36,6 +36,8 @@ const { execSync } = require('child_process')
 const path = require('path')
 const fs = require('fs')
 
+const { flipFuses } = require('./electron-fuses')
+
 const SIGN_IDENTITY = (process.env.FREYJA_SIGN_IDENTITY || '').trim() || '-'
 
 function sign(target, entitlements, label) {
@@ -122,6 +124,12 @@ exports.default = async function afterPack(context) {
   if (shipped.length) {
     throw new Error(`refusing to package secret-looking files:\n  ${shipped.join('\n  ')}`)
   }
+
+  // ── 0b. Electron fuses, before anything is signed ────────────────
+  //    RunAsNode, NODE_OPTIONS and --inspect off; asar integrity and
+  //    app.asar-only loading on (scripts/electron-fuses.js). A build
+  //    that cannot set them fails rather than ship without them.
+  console.log(`[sign-resources] electron fuses: ${flipFuses(appPath)}`)
 
   // ── 1. Sign our bundled binaries (python3, .so, .dylib) ───────────
   const innerBinaries = []
