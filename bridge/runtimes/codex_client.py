@@ -249,7 +249,10 @@ class CodexClient:
         # inherited the bundle's PYTHONHOME. See bridge/process_env.py.
         from bridge.process_env import child_env
 
-        env = child_env()
+        # The harness authenticates with the user's own provider key and
+        # its MCP servers read the user's tokens, so it keeps those; it
+        # loses the credentials Freyja holds (Slack, proxy tokens).
+        env = child_env(inherit_secrets=True)
         env.update(self._env_overrides)
         env.setdefault("NO_COLOR", "1")
         env.setdefault("TERM", "dumb")

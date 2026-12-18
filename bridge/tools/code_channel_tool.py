@@ -181,8 +181,12 @@ class CodeChannelTool:
             argv.append(base)
         else:
             argv.append(f"{base}...{head}")
+        from bridge.process_env import child_env
+
+        # A repo's diff drivers and textconv run as programs: no keys.
         proc = await asyncio.create_subprocess_exec(
             *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env=child_env(),
         )
         out, err = await proc.communicate()
         if proc.returncode != 0:

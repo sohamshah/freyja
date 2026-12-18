@@ -4632,9 +4632,11 @@ def _git_repo_root(cwd: str) -> str | None:
     short timeout — used to attribute mutating bash commands to exact files."""
     import subprocess
     try:
+        from bridge.process_env import child_env
+
         out = subprocess.run(
             ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=2,
+            capture_output=True, text=True, timeout=2, env=child_env(),
         )
         if out.returncode == 0:
             root = out.stdout.strip()
@@ -4648,9 +4650,12 @@ def _git_porcelain(root: str) -> str:
     """`git status --porcelain` for ``root`` (empty string on any failure)."""
     import subprocess
     try:
+        from bridge.process_env import child_env
+
+        # A repo's config can run programs (core.fsmonitor): no keys.
         out = subprocess.run(
             ["git", "-C", root, "status", "--porcelain"],
-            capture_output=True, text=True, timeout=3,
+            capture_output=True, text=True, timeout=3, env=child_env(),
         )
         return out.stdout if out.returncode == 0 else ""
     except Exception:  # noqa: BLE001

@@ -150,6 +150,7 @@ See [Slack gateway setup](#slack-gateway) below for the guided wizard.
 | `FREYJA_FRAME_DUMP` | `1` | Writes every computer-use frame to disk. Set to `0` to turn it off |
 | `FREYJA_FRAME_DUMP_DIR` | `~/.freyja/last-frames` | Directory for frame dumps. Each session keeps its newest 20 frames, and `latest.jpg` is the last frame of any session. Frames of earlier sessions are not removed |
 | `FREYJA_HEADLESS` | `0` | Run bridge without Electron UI |
+| `FREYJA_TOOL_ENV_PASSTHROUGH` | empty | Names of secret env vars that the agent's tools may see, comma-separated (for example `GITHUB_TOKEN,OPENAI_API_KEY`). By default the bash tool, monitors, MCP servers and other tool processes get no variable whose name holds KEY, TOKEN, SECRET, PASSWORD, CREDENTIAL, AUTH or COOKIE, and no value with a known key shape. Claude Code and Codex sessions keep your own keys but not Freyja's Slack and proxy tokens. MCP servers get only the variables their config names. |
 | `FREYJA_PERMISSION_TIMEOUT_SEC` | `30` | Seconds to wait for permission approvals |
 
 **Minimum viable `.env` to get started:**
