@@ -12,7 +12,7 @@ dependencies = [
     # error dispatch in engine/anthropic_provider._convert_api_error).
     "anthropic>=0.87",
     "openai>=1.30",
-    "google-genai>=2.0",
+    "google-genai>=3.10.0",
     "httpx>=0.25",
     # Tokenizer for context-window estimation
     "tiktoken>=0.12.0",
