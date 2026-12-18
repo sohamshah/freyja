@@ -330,7 +330,6 @@ def test_gateway_source_block_appends_card_for_slack(monkeypatch, tmp_path):
         assert marker not in out
     # The pre-existing gateway context is still there ahead of the card.
     assert out.startswith("You are responding on the **Slack** gateway")
-    assert "This is a private DM with soham." in out
 
 
 def test_gateway_source_block_unchanged_for_non_slack(monkeypatch):

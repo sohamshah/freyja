@@ -74,6 +74,11 @@ class MessageSource:
     thread_id: str | None = None     # Slack thread_ts, Discord thread id
     message_id: str | None = None    # Slack ts of the triggering message
     is_bot: bool = False             # whether the sender is itself a bot
+    # Who sent it, for trust: "operator" (the workspace's owner, see
+    # SlackConfig.owner_for), "member", "external" (Slack Connect),
+    # "bot" or "app" (an app posting under a person's name). "" is
+    # unknown and counts as untrusted.
+    sender_trust: str = ""
 
 
 @dataclass

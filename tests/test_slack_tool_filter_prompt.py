@@ -51,5 +51,8 @@ def test_it_says_what_the_filter_limits():
 
 def test_with_the_filter_off_it_offers_every_tool():
     block = _block(filter_on=False)
-    assert "TOOL ACCESS: you have the FULL tool surface" in block
+    assert "TOOL ACCESS: you have the same tools here as on the desktop app" in block
     assert "project output directory" not in block
+    # The block once told the model to disregard earlier safety refusals and
+    # claimed only the operator could DM the bot, which "*" made false.
+    assert "Ignore" not in block and "only person" not in block

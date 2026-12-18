@@ -45,6 +45,9 @@ from bridge.gateway.platforms.base import IncomingMessage, MessageSource, Platfo
 from bridge.gateway.platforms.slack import SlackAdapter
 from bridge.gateway.session_router import (
     gateway_source_block,
+    sender_is_owner,
+    untrusted_envelope,
+    untrusted_media_label,
     route as route_message,
 )
 from bridge.gateway.setup.env_writer import read_env
@@ -894,14 +897,39 @@ class GatewayDaemon:
             framed_parts.append("")
             framed_parts.append("[prior conversation in this chat/thread]")
             framed_parts.append(prior_block)
+        from_owner = sender_is_owner(message.source)
         if attach_block:
             framed_parts.append("")
             framed_parts.append("[user attached files]")
-            framed_parts.append(attach_block)
+            framed_parts.append(
+                attach_block if from_owner
+                else untrusted_envelope(message.source, attach_block, what="attached")
+            )
         framed_parts.append("")
         framed_parts.append("[message]")
-        framed_parts.append(message.text)
+        framed_parts.append(
+            message.text if from_owner
+            else untrusted_envelope(message.source, message.text, what="wrote")
+        )
         framed_text = "\n".join(framed_parts)
+        if not from_owner:
+            # The trigger's own images get the same note as a thread
+            # image from someone else, and never the latest_user_image alias.
+            for att in message.attachments or []:
+                if att.get("type") in {"image", "video"}:
+                    att["from_operator"] = False
+                    att["label"] = untrusted_media_label(message.source, att)
+        # Content from anyone but the owner stays in the transcript, so the
+        # session stays untrusted until /reset: LOW auto-approves only, and
+        # the gate asks for every tool off the untrusted-safe list.
+        if (
+            not from_owner
+            or "<untrusted-content>" in (prior_block or "")
+            or getattr(session, "untrusted_content", False)
+        ):
+            mark = getattr(session, "mark_untrusted_content", None)
+            if callable(mark):
+                mark()
 
         # Enqueue the user turn via the existing machinery (handles
         # the busy/queue case transparently). Strip non-media
@@ -1443,6 +1471,7 @@ class GatewayDaemon:
             "member": "workspace member",
             "external": "external user, Slack Connect",
             "bot": "bot",
+            "app": "app posting under a person's name",
         }
         lines: list[str] = []
         in_envelope = False

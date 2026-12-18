@@ -15,6 +15,7 @@ The default set lives here as code. v2 will read it from
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -254,3 +255,137 @@ def gateway_filter_enabled(platform: Any) -> bool:
     # Unknown platform: no filter by default. Add per-platform
     # toggles to GatewayConfig as new platforms ship.
     return False
+
+
+# ─── untrusted turns ─────────────────────────────────────────────────
+
+# Tools a session may call without asking while its context holds content
+# from someone other than the owner (another member, a guest, a Slack
+# Connect user, a bot or an app). None of them changes the owner's machine
+# or reaches the owner's private data: web search, skills, the session's
+# own artifacts and widgets. call_tool dispatches through the gated
+# registry, so the tool it names is checked on its own. The read tools
+# are safe only inside the session's own folders (untrusted_read_roots).
+UNTRUSTED_SAFE_TOOLS: frozenset[str] = frozenset({
+    "web_search",
+    "web_research",
+    "twitter_search",
+    "tool_search",
+    "call_tool",
+    "summarize_context",
+    "slack_widget",
+    "list_skills",
+    "search_skills",
+    "load_skill",
+    "artifacts",
+})
+
+_READ_TOOLS: frozenset[str] = frozenset({"read_file", "list_directory", "glob", "grep"})
+
+
+def _read_inside(arguments: dict[str, Any], roots: list[Any]) -> bool:
+    """True when a read tool's path argument is absolute and inside one of
+    ``roots``. A relative or missing path resolves against the workspace,
+    which is the owner's whole home folder, so it is not inside."""
+    from pathlib import Path
+
+    raw = arguments.get("path") or arguments.get("directory") or ""
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        return False
+    try:
+        path = path.resolve()
+    except OSError:
+        return False
+    for root in roots:
+        try:
+            if path.is_relative_to(Path(root).resolve()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+async def _own_request(tool: Any, arguments: dict[str, Any]) -> Any | None:
+    """The approval request the tool itself would make, or None."""
+    fn = getattr(tool, "permission_prompt", None)
+    if callable(fn):
+        try:
+            return await fn(arguments)
+        except Exception:  # noqa: BLE001
+            return None
+    if getattr(tool, "requires_permission", False):
+        from engine.permissions import PermissionLevel, PermissionRequest
+
+        level = getattr(tool, "permission_level", None) or PermissionLevel.MEDIUM
+        return PermissionRequest(prompt="", level=level)
+    return None
+
+
+def gate_untrusted_turns(registry: Any, *, is_untrusted: Any, read_roots: Any) -> None:
+    """Make every tool off ``UNTRUSTED_SAFE_TOOLS`` ask the owner while
+    ``is_untrusted()`` is true, whatever the permission tier.
+
+    The handler already lets only LOW auto-approve in such a session. This
+    covers what that leaves: tools that never ask and steps rated LOW,
+    such as reading ``~/.ssh`` with read_file or ``cat`` in a channel where
+    the reply is public. A tool that would ask above LOW on its own asks
+    once, through its own check. ``read_roots()`` lists the folders the
+    read tools may use without asking."""
+    from engine.permissions import PermissionLevel, approval_arguments
+
+    original = registry.execute
+
+    async def gated_execute(call: Any, **kwargs: Any) -> Any:
+        try:
+            untrusted = bool(is_untrusted())
+        except Exception:  # noqa: BLE001
+            untrusted = True
+        name = getattr(call, "name", "")
+        args = getattr(call, "arguments", None) or {}
+        if (
+            not untrusted
+            or name in UNTRUSTED_SAFE_TOOLS
+            or (name in _READ_TOOLS and isinstance(args, dict) and _read_inside(args, read_roots()))
+        ):
+            return await original(call, **kwargs)
+        tool = registry.get(name)
+        own = await _own_request(tool, args) if tool is not None else None
+        own_level = getattr(own, "level", None)
+        if own is not None and (own_level != PermissionLevel.LOW or getattr(own, "protected", False)):
+            # It asks on its own, and the handler lets only LOW through.
+            return await original(call, **kwargs)
+        from bridge.tools.base import ToolResult
+
+        handler = getattr(registry, "permission_handler", None)
+        if handler is None:
+            return ToolResult(
+                call_id=call.id,
+                content=f"Error: {name} did not run: this conversation holds content "
+                "from people other than the owner, and the session cannot ask the owner.",
+                is_error=True,
+            )
+        answer = handler.request_permission(
+            action=f"{name} {approval_arguments(args)}",
+            level=PermissionLevel.HIGH,
+            details="This conversation holds messages or files from people other than the owner.",
+        )
+        if asyncio.iscoroutine(answer):
+            answer = await answer
+        if not getattr(answer, "approved", False):
+            import json
+
+            return ToolResult(
+                call_id=call.id,
+                content=json.dumps({
+                    "denied": True,
+                    "reason": f"The owner did not approve {name} in a conversation "
+                    "that holds other people's content.",
+                }),
+                is_error=False,
+            )
+        return await original(call, **kwargs)
+
+    registry.execute = gated_execute

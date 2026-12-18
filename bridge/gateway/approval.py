@@ -237,6 +237,11 @@ def card_blocks(
             ":rotating_light: This conversation holds messages or files from "
             "people other than you. Check that you asked for this."
         ))
+    if event.get("protected"):
+        blocks.append(_context(
+            ":lock: This writes to a protected path: shell startup files, "
+            "LaunchAgents, git hooks, or Freyja's own settings."
+        ))
     if prompt and str(event.get("toolName") or ""):
         blocks.append(_context(f"Freyja's description (not checked): {prompt[:300]}"))
     if approvable:

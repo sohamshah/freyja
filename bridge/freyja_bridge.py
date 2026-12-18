@@ -4269,8 +4269,9 @@ class DesktopPermissionHandler:
         """Return either a coroutine (async awaited) or a HumanResponse.
 
         ``protected`` marks a write to a protected path (shell startup files,
-        LaunchAgents, git hooks, Freyja's settings and control files). A
-        desktop session asks for it at every tier, yolo included.
+        LaunchAgents, git hooks, Freyja's settings and control files). Every
+        session asks for it at every tier, yolo included; a gateway session
+        asks the owner through a Slack approval card.
         """
         from engine.permissions import HumanResponse, PermissionLevel
 
@@ -4289,7 +4290,8 @@ class DesktopPermissionHandler:
             untrusted = True
         if untrusted:
             auto_approve = auto_approve & {PermissionLevel.LOW}
-        if protected and not _is_gateway_session_id(self.session_id):
+        if protected:
+            # A gateway session asks too, through the owner's Slack card.
             auto_approve = set()
         if resolved_level in auto_approve:
             return HumanResponse(approved=True, response="auto-approved")
@@ -6074,6 +6076,21 @@ class _BridgeSession:
                 f"session {self.id}: {self.tool_filter} tool filter restricts "
                 f"it to {len(registry._tools)} tools "  # noqa: SLF001
                 f"({sorted(registry._tools.keys())})",  # noqa: SLF001
+            )
+
+        if gw_source is not None:
+            # A turn whose context holds anyone else's content asks for every
+            # tool off the untrusted-safe list (bridge/gateway/capabilities.py).
+            from bridge.gateway.capabilities import gate_untrusted_turns
+            from bridge.gateway.pid import freyja_home as _gw_home
+
+            gate_untrusted_turns(
+                registry,
+                is_untrusted=lambda: self.untrusted_content,
+                read_roots=lambda: [
+                    self.project_output_dir,
+                    _gw_home() / "projects" / "slack-cache",
+                ],
             )
 
         tool_names = sorted(registry._tools.keys())  # noqa: SLF001

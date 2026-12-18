@@ -85,3 +85,12 @@ def test_skill_tools_declare_no_permission_prompt():
             f"{name} grew a permission_prompt — skill actions would now be "
             "auto-approvable by the gateway's yolo tier"
         )
+
+
+def test_a_protected_write_asks_in_a_gateway_session_even_at_yolo():
+    """The owner now answers through a Slack card, so a gateway session no
+    longer skips the protected-path prompt (shell rc files, LaunchAgents)."""
+    handler = DesktopPermissionHandler(GATEWAY_SESSION, initial_tier="yolo")
+    asked = handler.request_permission(action="x", level=PermissionLevel.DANGEROUS, protected=True)
+    assert inspect.iscoroutine(asked)
+    asked.close()

@@ -89,6 +89,7 @@ async def _turn_attachments(monkeypatch, thread: list[dict[str, Any]], attached:
         source=MessageSource(
             platform=Platform.SLACK, workspace_id="T1", chat_type="channel", chat_id="C1",
             user_id=OPERATOR, thread_id="1000.000001", message_id="1000.000099",
+            sender_trust="operator",
         ),
         text="make this one blue",
         attachments=[await _download(_png(f), "") for f in attached],

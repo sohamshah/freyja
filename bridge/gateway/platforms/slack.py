@@ -1128,6 +1128,20 @@ class SlackAdapter:
         # self-explanatory, and leave the routing decision to whoever
         # reads it. See FREYJA_LOG_APP_AUTHORED to force it on.
         app_id = event.get("app_id")
+        app_post = bool(app_id) and not bot_id
+        if app_post and not self.slack_config.accept_app_posts:
+            # An app posting under a person's name carries that person's
+            # id, the owner's included (Freyja's own user-token posts are
+            # among them). It would pass the allowlist as that person, so
+            # it starts no turn unless slack.accept_app_posts is on, and
+            # then only as untrusted content.
+            if app_id not in self._seen_app_authors:
+                self._seen_app_authors.add(app_id)
+                logger.info(
+                    "[slack] dropping messages app_id=%s posts as user=%s "
+                    "(slack.accept_app_posts is off)", app_id, user_id or "?",
+                )
+            return
         if app_id and app_id not in self._seen_app_authors:
             self._seen_app_authors.add(app_id)
             logger.info(
@@ -1308,6 +1322,17 @@ class SlackAdapter:
         user_name = await self._resolve_user_name(user_id, team_id) if user_id else None
 
         chat_type = "dm" if is_dm else ("code" if is_code else "channel")
+        author_team = self._user_team(event, body)
+        if app_post:
+            sender_trust = "app"
+        elif bot_id:
+            sender_trust = "bot"
+        elif author_team is not None and author_team != team_id:
+            sender_trust = "external"
+        elif self.slack_config.is_owner(team_id, user_id):
+            sender_trust = "operator"
+        else:
+            sender_trust = "member"
         source = MessageSource(
             platform=Platform.SLACK,
             workspace_id=team_id or "_unknown",
@@ -1318,6 +1343,7 @@ class SlackAdapter:
             thread_id=thread_for_key,
             message_id=ts,
             is_bot=bool(bot_id),
+            sender_trust=sender_trust,
         )
 
         message = IncomingMessage(
@@ -1408,6 +1434,9 @@ class SlackAdapter:
             user_name=user_name,
             thread_id=None,
             message_id=None,
+            sender_trust=(
+                "operator" if self.slack_config.is_owner(team_id, user_id) else "member"
+            ),
         )
 
         message = IncomingMessage(
@@ -2826,11 +2855,13 @@ class SlackAdapter:
         notices, etc.) so callers can drop them upstream.
 
         Only this app's own bot user is the ``assistant``. Everyone else
-        is a ``user`` with a ``trust`` class: ``operator`` (passes the
-        allowlist, so could have sent the turn itself), ``bot`` (another
-        app), ``external`` (a Slack Connect user from another workspace)
-        or ``member`` (anyone else in ``team_id``, the chat's workspace).
-        The renderer pastes all but the operator as untrusted text."""
+        is a ``user`` with a ``trust`` class: ``operator`` (the workspace's
+        owner, SlackConfig.owner_for), ``bot`` (another app's bot), ``app``
+        (an app posting under a person's name with a user token: it
+        carries that person's id, the owner's included), ``external`` (a
+        Slack Connect user from another workspace) or ``member`` (anyone
+        else in ``team_id``, the chat's workspace, allowlisted or not).
+        The renderer pastes all but the owner as untrusted text."""
         text = str(m.get("text") or "")
         blocks_text = extract_text_from_slack_blocks(m.get("blocks"))
         if blocks_text and len(blocks_text) > len(text):
@@ -2848,10 +2879,12 @@ class SlackAdapter:
             trust = "self"
         elif m.get("bot_id") or m.get("subtype") == "bot_message":
             trust = "bot"
-        elif self.slack_config.user_allowed(author_team, user_id):
-            trust = "operator"
+        elif m.get("app_id"):
+            trust = "app"
         elif team_id and author_team != team_id:
             trust = "external"
+        elif self.slack_config.is_owner(author_team, user_id):
+            trust = "operator"
         else:
             trust = "member"
         out = {
