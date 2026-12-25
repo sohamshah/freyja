@@ -13,12 +13,12 @@ dependencies = [
     "anthropic>=0.87",
     "openai>=1.30",
     "google-genai>=2.0",
-    "httpx>=0.25",
+    "httpx>=0.29.0",
     # Tokenizer for context-window estimation
-    "tiktoken>=0.12.0",
+    "tiktoken>=0.14.0",
     # Config parsing
-    "pydantic>=2.0",
-    "pyyaml>=6.0",
+    "pydantic>=2.14.4",
+    "pyyaml>=6.0.5",
     # Web search tool
     "parallel-web>=0.4.1",
     # Image manipulation for cursor overlay on screenshots. Opens every
@@ -26,16 +26,16 @@ dependencies = [
     # (13.0 fixes the JPEG, FlashPix and TIFF heap overflows).
     "pillow>=13.0",
     # The Rust pyo3 extension (freyja_native) is built via maturin
-    "maturin>=1.5",
+    "maturin>=1.16.0",
     "websockets>=16.0",
     # Slack platform adapter (Socket Mode + Bolt event handlers).
-    "slack-bolt>=1.30",
-    "slack-sdk>=3.45",
+    "slack-bolt>=1.31.2",
+    "slack-sdk>=3.53.0",
     # aiohttp for downloading Slack file attachments (carries auth header).
     "aiohttp>=3.14.4",
     # 2.2.0 fixes the OAuth client sending credentials to an authorization
     # server the MCP server picks, and cross-origin redirects with headers.
-    "mcp>=2.2.0",
+    "mcp>=2.4.0",
 ]
 
 [project.scripts]
@@ -46,9 +46,9 @@ freyja = "bridge.gateway.cli:main"
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0",
-    "pytest-asyncio>=0.23",
-    "ruff>=0.5",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.8",
 ]
 
 [tool.uv]
