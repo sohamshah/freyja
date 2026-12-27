@@ -2857,6 +2857,16 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "description": "Newest Fable (Nov 9, 2026). Anthropic's most capable widely released model, for the hardest reasoning and long agentic runs, at $8/$40 per MTok (cache reads $0.20), 20% under Fable 5.1. Thinking always on, 1M ctx, 128k output. Its thinking blocks are bound to the exact history, so Freyja asks the API to drop stale ones after a compaction instead of failing the turn.",
     },
     {
+        "id": "claude-fable-5-2-fast",
+        "family": "anthropic",
+        "label": "Claude Fable 5.2 (Fast)",
+        "tier": "max",
+        "contextWindow": 1_000_000,
+        "thinking": True,
+        "envVar": "ANTHROPIC_API_KEY",
+        "description": "Fable 5.2 with fast mode: the same weights at up to 2.5x output tokens/sec, priced at 2x standard ($16/$80 per MTok, cache reads $0.40). Fast mode needs fast-mode quota on the org; without it the API answers 429 'rate limit of 0 fast mode input tokens per minute' and Freyja drops the turn to standard speed with a notice. Not available with the Batch API or a Priority Tier commitment, and a fast-mode prompt shares no cache with a standard-mode one, so switching tier mid-session re-reads the whole prompt once.",
+    },
+    {
         "id": "claude-fable-5-1",
         "family": "anthropic",
         "label": "Claude Fable 5.1",
@@ -3398,6 +3408,11 @@ MODEL_REASONING_META: dict[str, dict[str, Any]] = {
     # reasoned anyway — billed, with the UI claiming reasoning was off.
     # Caught 2026-09-29 by tests/test_model_registry_consistency.py.
     "claude-fable-5-2": {
+        "reasoningMode": "required",
+        "reasoningLevels": ["low", "medium", "high", "xhigh", "max"],
+        "reasoningDefault": "high",
+    },
+    "claude-fable-5-2-fast": {
         "reasoningMode": "required",
         "reasoningLevels": ["low", "medium", "high", "xhigh", "max"],
         "reasoningDefault": "high",

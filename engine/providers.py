@@ -558,6 +558,7 @@ class ModelFallbackChain:
 MODEL_REGISTRY: dict[str, dict[str, object]] = {
     # Anthropic models
     "claude-fable-5-2": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
+    "claude-fable-5-2-fast": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
     "claude-fable-5-1": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
     "claude-fable-5": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
     "claude-opus-5-6": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
@@ -805,6 +806,8 @@ MODEL_PRICING_PER_M: dict[str, tuple[float, float, float] | tuple[float, float, 
     # Fable 5.2 (2026-11-09) cuts it to $8/$40, cache reads $0.20 (still
     # 0.025x input), 5m cache writes $10.
     "claude-fable-5-2": (8.0, 40.0, 0.20, 10.0),
+    # Fast mode doubles every rate, the long-context ones included.
+    "claude-fable-5-2-fast": (16.0, 80.0, 0.40, 20.0),
     # Fable 5.1 is the same $10/$50 tier as Fable 5, but cache reads bill at
     # 0.025x input ($0.25/MTok) instead of the usual 0.1x — the only models
     # with that multiplier. Cache write is unchanged at 1.25x ($12.50).
@@ -1135,6 +1138,7 @@ FALLBACK_CHAINS: dict[str, list[str]] = {
     "claude-fable-5": ["claude-opus-5-5", "claude-opus-4-8", "kimi-k3"],
     "claude-opus-5-6": ["claude-opus-5-5", "claude-opus-4-8", "kimi-k3.1-pro"],
     "claude-opus-5-5": ["claude-opus-4-8", "claude-opus-4-7", "kimi-k3"],
+    "claude-fable-5-2-fast": ["claude-fable-5-2", "claude-opus-5-5"],
     "claude-opus-5-5-fast": ["claude-opus-5-5", "claude-opus-4-8"],
     "claude-opus-4-8": ["claude-opus-5-5", "claude-opus-4-7", "kimi-k3"],
     "claude-opus-4-7": ["claude-opus-5-5", "claude-opus-4-8", "kimi-k3"],

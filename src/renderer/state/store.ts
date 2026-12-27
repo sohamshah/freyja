@@ -1477,6 +1477,7 @@ async function downscaleImageForLLM(
 const MODEL_CONTEXT_WINDOWS: Record<string, number> = {
   // Fable 5
   'claude-fable-5-2': 1_000_000,
+  'claude-fable-5-2-fast': 1_000_000,
   'claude-fable-5-1': 1_000_000,
   'claude-fable-5': 1_000_000,
   // Claude 5.6
@@ -1564,6 +1565,7 @@ function contextWindowFor(model: string): number {
 const MODEL_REASONING_FALLBACKS: Record<string, { levels: string[]; defaultLevel: string }> = {
   // Fable tiers: thinking is always on, so there is no 'none' rung.
   'claude-fable-5-2': { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'high' },
+  'claude-fable-5-2-fast': { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'high' },
   'claude-fable-5-1': { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'high' },
   'claude-fable-5': { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'high' },
   // The 5.6 pair: no 'none' rung on either, unlike Sonnet 5.5.

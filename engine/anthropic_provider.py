@@ -174,6 +174,11 @@ THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 # reason. Only 5.5 gets a distinct `-fast` tier id in AVAILABLE_MODELS.
 # Opus 4.8 fast mode ends 2026-11-30 (an error after that, not a fallback).
 FAST_MODE_MODELS = {
+    # Fable 5.2 fast mode is $16/$80 (2x standard) and needs no allowlist:
+    # the docs give it a default fast-mode rate limit in the Start, Build and
+    # Scale tiers. Opus 5.6 has fast mode only on Google Cloud, so it is not
+    # here. Mythos 5.2 is verified-orgs-only and Freyja does not list it.
+    "claude-fable-5-2",
     # Opus 5.5 fast mode is $8/$40 (2x standard).
     "claude-opus-5-5",
     "claude-opus-4-7",

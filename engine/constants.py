@@ -54,6 +54,7 @@ is 50k so 32k is well within reach."""
 MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     # Fable 5 (Mythos-class, GA 2026-06-09); Fable 5.2 GA 2026-11-09
     "claude-fable-5-2": 1_000_000,
+    "claude-fable-5-2-fast": 1_000_000,
     "claude-fable-5-1": 1_000_000,
     "claude-fable-5": 1_000_000,
     # Claude 5.6 (both GA 2026-12-21). Neither has a fast tier.
