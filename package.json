@@ -21,12 +21,12 @@
     "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.20",
     "electron": "^44.13.3",
-    "electron-builder": "^25.1.8",
-    "esbuild": "^0.24.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.25.12",
     "postcss": "^8.4.49",
     "tailwindcss": "^3.4.15",
     "typescript": "^5.7.2",
-    "vite": "^5.4.11"
+    "vite": "^6.4.6"
   },
   "dependencies": {
     "gsap": "^3.15.0",
@@ -83,5 +83,18 @@
         "to": "python-bundle"
       }
     ]
+  },
+  "overrides": {
+    "app-builder-lib": {
+      "minimatch": "^11.0.28",
+      "tar": "^8.2.2"
+    },
+    "@electron/universal": {
+      "minimatch": "^11.0.28"
+    },
+    "node-gyp": {
+      "tar": "^8.2.2"
+    },
+    "semver@^7": "^7.8.6"
   }
 }
