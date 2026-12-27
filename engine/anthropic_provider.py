@@ -370,10 +370,12 @@ def _normalize_stop_details(raw: Any) -> dict[str, Any] | None:
 # Model speed tiers for user selection
 # NOTE: currently unreferenced — nothing reads this dict. Kept in sync
 # anyway so a future reader doesn't wire up a stale "most capable" alias.
+# Keep in step with engine/providers.py:MODEL_SPEED_TIERS, including its
+# note on why the 5.5 models hold these seats rather than the 5.6 pair.
 MODEL_SPEED_TIERS = {
     "fast": "claude-haiku-5-5",       # Fastest, most cost-effective
-    "medium": "claude-sonnet-5-6",    # Balanced speed/capability
-    "slow": "claude-opus-5-6",        # Most capable (adaptive thinking, 128k out)
+    "medium": "claude-sonnet-5-5",    # Balanced speed/capability
+    "slow": "claude-opus-5-5",        # Most capable (adaptive thinking, 128k out)
 }
 
 

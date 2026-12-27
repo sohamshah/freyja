@@ -1867,7 +1867,7 @@ class GatewayDaemon:
                 (
                     f"Current model: `{current}`\nUsage: `/model <id>` "
                     "(e.g. `kimi-k3-fast`, `glm-5.3-fireworks`, "
-                    "`claude-opus-5-5`, `claude-fable-5-1`, `gpt-6-astra`)"
+                    "`claude-opus-5-5`, `claude-fable-5-2`, `gpt-6.3-astra`)"
                     if current else
                     "No active session. Usage: `/model <id>`"
                 ),

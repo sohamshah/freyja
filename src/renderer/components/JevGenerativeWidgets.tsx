@@ -165,11 +165,11 @@ function MemoryRecall({ query, slots, onClose, onToast, crumbs }: WidgetProps) {
 // ─── agent task ───────────────────────────────────────────────────────────
 
 const PROFILE_MODEL: Record<string, string> = {
-  review: 'gpt-5.5 (independent model)',
+  review: 'gpt-6.2-sol (independent model)',
   explore: 'claude-sonnet-5-5',
   test: 'parent model',
   code: 'parent model · high thinking',
-  verify: 'gpt-5.5 (independent model)',
+  verify: 'gpt-6.2-sol (independent model)',
 }
 
 function AgentTask({ type, query, slots, onClose, onToast, crumbs }: WidgetProps) {

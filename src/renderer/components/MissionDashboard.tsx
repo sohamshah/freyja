@@ -243,7 +243,7 @@ const AGENT_PROFILES: ProfileDefinition[] = [
   {
     id: 'explore',
     bestFor: 'Deep web, docs, file, and codebase reconnaissance.',
-    model: 'claude-sonnet-5-5, fallback gpt-6.1-sol / glm-5.3-fireworks / kimi-k3',
+    model: 'claude-sonnet-5-5, fallback gpt-6.2-sol / glm-5.3-fireworks / kimi-k3',
     thinking: 'medium',
     tools: 'Web research + read-only file tools',
     maxIterations: 160,
@@ -270,7 +270,7 @@ const AGENT_PROFILES: ProfileDefinition[] = [
   {
     id: 'verify',
     bestFor: 'Independent validation after a change.',
-    model: 'gpt-5.5, fallback gpt-6.1-sol / claude-sonnet-5-5 / deepseek-v4p1-flash',
+    model: 'gpt-6.2-sol, fallback gpt-6.1-sol / claude-sonnet-5-5 / deepseek-v4p1-flash',
     thinking: 'high',
     tools: 'Read-only test/file tools',
     maxIterations: 100,
@@ -288,7 +288,7 @@ const AGENT_PROFILES: ProfileDefinition[] = [
   {
     id: 'review',
     bestFor: 'Code review after implementation.',
-    model: 'Prefers the parent, fallback claude-sonnet-5-5 / gpt-6.1-sol / deepseek-v4p1-flash',
+    model: 'Prefers the parent, fallback claude-sonnet-5-5 / gpt-6.2-sol / deepseek-v4p1-flash',
     thinking: 'high',
     tools: 'Read-only code/file tools',
     maxIterations: 100,

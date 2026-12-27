@@ -763,8 +763,11 @@ MODEL_REGISTRY: dict[str, dict[str, object]] = {
 
 MODEL_SPEED_TIERS = {
     "fast": "claude-haiku-5-5",
-    "medium": "claude-sonnet-5-6",
-    "slow": "claude-opus-5-6",   # latest Opus; older ones stay in registry as fallback targets
+    "medium": "claude-sonnet-5-5",
+    # 5.5, not 5.6: this tier is what a caller gets when it asks for
+    # "the capable Claude" without naming one, and Opus 5.6 declines
+    # research the 5.5 models answer (see FALLBACK_CHAINS below).
+    "slow": "claude-opus-5-5",
     "openai": "gpt-6.3-astra",   # OpenAI flagship (GPT-6.3 Astra, 2026-12-11)
     # gpt-5.3-codex was deprecated 2026-10-01 (shutdown 2027-04-01); OpenAI
     # points Codex users at the Sol line.
@@ -1110,18 +1113,27 @@ FALLBACK_CHAINS: dict[str, list[str]] = {
     # table was retargeted 2026-09-29 onto models verified live against the
     # Fireworks API that day: glm-5.3-fireworks, kimi-k3(-fast), minimax-m3,
     # glm-5.3-flash-fireworks, deepseek-v4p1-flash.
-    "claude-fable-5-2": ["claude-fable-5-1", "claude-opus-5-6", "kimi-k3.1-pro"],
+    # No chain hands a turn to Opus 5.6 or Sonnet 5.6 unless the operator
+    # picked that model: the 5.6 pair declines work the 5.5 pair answers,
+    # and a provider outage is no reason to swap in a model that refuses
+    # the task. Probed 2026-12-27, three calls each at effort low: Opus 5.6
+    # declined every pretraining-research prompt (`frontier_llm`) and every
+    # prime-gap one (`cryptanalysis`) that Opus 5.5 answered; Sonnet 5.6
+    # declined an undergraduate CRISPR question and the same math research
+    # that Sonnet 5.5 answered. Both directions of the swap stay available
+    # by hand in the model picker.
+    "claude-fable-5-2": ["claude-fable-5-1", "claude-opus-5-5", "kimi-k3.1-pro"],
     "claude-fable-5-1": ["claude-fable-5", "claude-opus-5-5", "kimi-k3"],
     "claude-fable-5": ["claude-opus-5-5", "claude-opus-4-8", "kimi-k3"],
     "claude-opus-5-6": ["claude-opus-5-5", "claude-opus-4-8", "kimi-k3.1-pro"],
-    "claude-opus-5-5": ["claude-opus-5-6", "claude-opus-4-8", "kimi-k3"],
+    "claude-opus-5-5": ["claude-opus-4-8", "claude-opus-4-7", "kimi-k3"],
     "claude-opus-5-5-fast": ["claude-opus-5-5", "claude-opus-4-8"],
     "claude-opus-4-8": ["claude-opus-5-5", "claude-opus-4-7", "kimi-k3"],
     "claude-opus-4-7": ["claude-opus-5-5", "claude-opus-4-8", "kimi-k3"],
     "claude-opus-4-6": ["claude-opus-5-5", "kimi-k3", "glm-5.3-fireworks"],
     # Sonnet tier degrades within Anthropic first, then off-provider.
-    "claude-sonnet-5-6": ["claude-sonnet-5-5", "claude-opus-5-6", "glm-5.3-fireworks"],
-    "claude-sonnet-5-5": ["claude-sonnet-5-6", "claude-sonnet-5", "glm-5.3-fireworks"],
+    "claude-sonnet-5-6": ["claude-sonnet-5-5", "claude-opus-5-5", "glm-5.3-fireworks"],
+    "claude-sonnet-5-5": ["claude-sonnet-5", "glm-5.3-fireworks", "kimi-k3"],
     "claude-sonnet-5": ["claude-sonnet-5-5", "glm-5.3-fireworks", "kimi-k3"],
     "claude-sonnet-4-6": ["claude-sonnet-5-5", "glm-5.3-fireworks", "kimi-k3"],
     # Not Haiku 4.5: a 200k window under Haiku 5.5's 1M, at 10x the price.

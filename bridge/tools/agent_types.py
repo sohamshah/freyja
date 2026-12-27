@@ -547,7 +547,7 @@ AGENT_TYPES: dict[str, AgentType] = {
         model="claude-sonnet-5-5",
         thinking_effort="medium",
         model_policy="first_available",
-        model_fallbacks=("gpt-6.1-sol", "glm-5.3-fireworks", "kimi-k3"),
+        model_fallbacks=("gpt-6.2-sol", "glm-5.3-fireworks", "kimi-k3"),
         tool_include=frozenset({
             "web_search", "web_fetch", "web_research", "twitter_search",
             "bash", "read_file", "write_file", "list_directory",
@@ -609,7 +609,7 @@ AGENT_TYPES: dict[str, AgentType] = {
             "correctness. A second pair of eyes from a different model. "
             "Spawn after completing a significant code change."
         ),
-        model="gpt-5.5",
+        model="gpt-6.2-sol",
         thinking_effort="high",
         model_policy="first_available",
         model_fallbacks=("gpt-6.1-sol", "claude-sonnet-5-5", "deepseek-v4p1-flash"),
@@ -639,7 +639,7 @@ AGENT_TYPES: dict[str, AgentType] = {
         model="parent",
         thinking_effort="high",
         model_policy="prefer_parent",
-        model_fallbacks=("claude-opus-5-5", "gpt-6.1-sol", "claude-sonnet-5-5"),
+        model_fallbacks=("claude-opus-5-5", "gpt-6.2-sol", "claude-sonnet-5-5"),
         # No tools — calibration is a pure reasoning task. The goal text +
         # any operator context are the entire input.
         tool_include=frozenset(),
@@ -669,7 +669,7 @@ AGENT_TYPES: dict[str, AgentType] = {
         model="parent",
         thinking_effort="high",
         model_policy="prefer_parent",
-        model_fallbacks=("claude-sonnet-5-5", "gpt-6.1-sol", "deepseek-v4p1-flash"),
+        model_fallbacks=("claude-sonnet-5-5", "gpt-6.2-sol", "deepseek-v4p1-flash"),
         tool_include=frozenset({
             "read_file", "list_directory", "glob", "grep", "bash", "fetch_url",
         }),
@@ -785,7 +785,7 @@ AGENT_TYPES: dict[str, AgentType] = {
             "Use after implementation or before merging to find bugs, "
             "regressions, and missing tests. It should not make edits."
         ),
-        model="gpt-5.5",
+        model="gpt-6.2-sol",
         thinking_effort="high",
         model_policy="first_available",
         model_fallbacks=("gpt-6.1-sol", "claude-sonnet-5-5", "deepseek-v4p1-flash"),
