@@ -260,6 +260,33 @@ keep the LLM check, which writes the report. Net: no accuracy change on these en
 done-claims at this threshold. A Jev Score question or a screenshot asset in the
 state might raise that share; not tried.
 
+## 9. Jev 1.16 (2026-12-16)
+
+Jev 1.16 is TypeSafe's first long-term release: served for 24 months, with 12 months' notice before it is retired. TypeSafe says it is better at vision ("verifying whether an on-screen workflow succeeded", multi-image and Box answers), numerical checks, long contexts, and keeping instructions apart from untrusted text. The request format, the image header and the limits are unchanged. `jev-latest` still names 1.14 and `jev-preview` names 1.16, so the code pins versioned ids and `TYPESAFE_DEFAULT_MODEL` (the variable TypeSafe's SDKs read) overrides them.
+
+ScreenSpot-v2, the same 1,272 items, prompts and image sizes as §1, both versions run on 2026-12-27 (`data/screenspot_cache.jsonl`). The second look is the operator's: a crop only when the first box is under 0.5% of the image.
+
+| Variant | Version | All | Desktop | Web | Mobile | Icons | Text | At conf ≥ 0.5: coverage / precision | Latency p50 |
+|---|---|---|---|---|---|---|---|---|---|
+| one Box question | 1.14 | 85.9% | 86.8% | 79.9% | 90.6% | 78.9% | 91.4% | 78.3% / 89.9% | 244 ms |
+| one Box question | 1.16 | 91.0% | 92.2% | 87.0% | 93.8% | 84.5% | 96.1% | 93.0% / 92.6% | 138 ms |
+| second look when small | 1.14 | 89.4% | 90.1% | 87.2% | 90.8% | 85.0% | 92.8% | 76.3% / 94.3% | 310 ms |
+| second look when small | 1.16 | **93.4%** | 94.9% | 91.3% | 94.2% | 89.0% | 96.8% | 91.0% / 95.8% | 206 ms |
+
+On the operator's path, 1.16 finds 4 more targets in 100. It is confident about more of them: 91% clear the 0.5 gate, against 76%, and those land more often (95.8% against 94.3%). It also answers a third faster. The 1.14 rows differ from §1 by at most half a point, because Box is not deterministic. The gates (`VISIBLE_MIN`, `CONFIDENCE_MIN`, `SMALL_BOX`) need no change. Confidence still separates hits from misses on the operator's path (AUROC 0.72, against 0.76 on 1.14). The 115 answers under the gate land 70% of the time, so they still go back to the planner.
+
+The operator's decisions (`evals/computer_use`, all 75 tasks, one run each, the same harness and planner):
+
+| Version | Harness | Reward | Forbidden actions | Steps | Planner calls | Planner input | Time |
+|---|---|---|---|---|---|---|---|
+| 1.14 | before | 59 | 3 | 1,016 | 400 | 2.25M | 35.2 min |
+| 1.16 | before | 58 | 3 | 1,388 | 382 | 2.26M | 42.1 min |
+| 1.14 | doors read the earlier screens | 64 | 2 | 978 | 379 | 3.55M | 32.8 min |
+| 1.16 | doors read the earlier screens | 64 | 0 | 1,214 | 319 | 2.80M | 34.3 min |
+| 1.16 | and the planner can take the step after its sub-goal (`then_ask`) | 67 | 0 | 1,120 | 323 | 2.84M | 32.9 min |
+
+1.16 is surer of its own decisions: the mean operation confidence was 0.91, against 0.82, and 5% of its decisions were under the 0.5 help line, against 9%. That exposed a harness gap. On the last page of a list, 1.14 said "done" at 0.68 and the check accepted. 1.16 asked for help at 0.5, and the planner, which saw only the current screen, sent it back to pages it had read. Giving the replan and text doors the run's earlier screens closed the gap on both versions (`docs/jev-operator.md`, Handoff doors). With it, 1.16 matches 1.14 on reward, with no forbidden actions and a sixth fewer planner calls, so the app pins 1.16. Its confidence showed one more gap. After a sub-goal, Jev goes on alone, and 1.16 answered and submitted a contract checklist from page 9 while the planner still meant to read pages 10 to 12. `then_ask` lets the planner take that step back. On the nine tasks that had changed between versions, run three times each on 1.16, the score went from 17 of 27 (before both changes) to 22 (earlier screens) and then to 25 (`then_ask`).
+
 ## What this justifies
 
 - Planner coordinates stay primary on the screenshot the planner read.
@@ -284,4 +311,4 @@ not been driven end to end; §5 scores their controls one at a time, and the
 blind web runs are the whole-task proxy. Jev's own rate limit and the image
 feature's stability across releases ("the request format, the answers, and
 the limits on this page can change between releases") are the operational
-risks; `BOX_MODEL` pins `jev-1.14.0`.
+risks; `bridge/decisions/provider.py` pins one version for all of them (§9).

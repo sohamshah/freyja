@@ -146,6 +146,15 @@ PROBE_RETRIES = 2
 # read, each whole and in order, and the planner's notes: a list read page by
 # page is gone from the final screen. Capped to keep the check one moderate call.
 SEEN_MAX_CHARS = 40_000
+# The planner and the text door get the same screens, capped lower because they
+# are called far more often. Without them the planner sent a run back to a page
+# it had read: Jev opened a sign-in code's email and left it in one step, the
+# text door saw only the code field, and the planner, which never saw the email
+# either, asked six times to "stop on the email so the code can be read" until
+# the run ran out of steps (mail/otp_signin, 0 of 3 on Jev 1.16). A list read
+# page by page went the same way: "rows 1-20 still need reading", forever.
+REPLAN_SEEN_MAX_CHARS = 16_000
+TEXT_SEEN_MAX_CHARS = 8_000
 # Screens kept in memory, a little over what one check is sent.
 SCREENS_KEPT_CHARS = 80_000
 PLANNER_NOTES_KEPT = 12
@@ -525,6 +534,8 @@ class Operator:
         # door read them out of it: typing options for the fields after.
         self._goal_values: list[str] = []
         self._replans_since_progress = 0
+        # The planner asked to decide what follows its sub-goal (`then_ask`).
+        self._then_ask = False
         # (window, role, label, text) of the last step when it appended text to a
         # text area; any other step clears it.
         self._last_append: tuple[str, str, str, str] | None = None
@@ -1236,6 +1247,19 @@ class Operator:
                     f"  sub-goal complete (p={d.subgoal_done_p:.2f}); back to the main goal"
                 )
                 self._subgoal = None
+                if self._then_ask:
+                    # The planner wants the next step: Jev, sure of itself, went on
+                    # alone after "go to page 9" and answered and submitted a
+                    # contract checklist from page 9, while the planner's notes said
+                    # pages 9 to 12 still needed reading (an amendment changed the
+                    # answer). Jev never sees those notes, and "then stop" in a
+                    # sub-goal ends with the sub-goal.
+                    self._then_ask = False
+                    why = "the sub-goal is done, and you asked to decide the next step"
+                    out = await self._replan(obs, target, reason=why)
+                    if out is not None:
+                        return out
+                    continue
                 if d.operation == "done":
                     # Asked to work on a sub-goal first, Jev's "done" means the
                     # sub-goal: decide again against the goal itself rather than
@@ -1630,19 +1654,18 @@ class Operator:
         while total > SCREENS_KEPT_CHARS and len(self._screens) > 1:
             total -= size(self._screens.pop(0)[1])
 
-    def _earlier_text(self, obs: Observation) -> str:
+    def _earlier_text(self, obs: Observation, limit: int = SEEN_MAX_CHARS) -> str:
         """The other screens the run read, each whole under a header naming its
         page, oldest first, without those the final screen repeats. Over the
         limit, screens a later one contains go first, then the oldest."""
-        final = set(
-            ln for ln in (x.strip() for x in obs.full_text.split("\n")) if ln and ln not in TEXT_MARKS
-        )
-        here = obs.focused_window
+        text = getattr(obs, "full_text", None) or getattr(obs, "screen_text", "") or ""
+        final = set(ln for ln in (x.strip() for x in text.split("\n")) if ln and ln not in TEXT_MARKS)
+        here = getattr(obs, "focused_window", "")
         shown = [(p, ls) for p, ls in self._screens if not (p == here and set(ls) <= final)]
         size = lambda ls: sum(len(x) + 1 for x in ls)  # noqa: E731
         total = sum(size(ls) for _, ls in shown)
         i = 0
-        while total > SEEN_MAX_CHARS and i < len(shown):
+        while total > limit and i < len(shown):
             p, ls = shown[i]
             later = [set(x) for q, x in shown[i + 1 :] if q == p] + ([final] if p == here else [])
             if any(set(ls) <= x for x in later):
@@ -1650,7 +1673,7 @@ class Operator:
                 del shown[i]
             else:
                 i += 1
-        while total > SEEN_MAX_CHARS and shown:
+        while total > limit and shown:
             total -= size(shown.pop(0)[1])
         out: list[str] = []
         for n, (p, ls) in enumerate(shown, 1):
@@ -1807,6 +1830,7 @@ class Operator:
     # ─── doors ───────────────────────────────────────────────────────
 
     def _set_subgoal(self, s: Any, obs: Observation | None = None) -> None:
+        self._then_ask = False
         if isinstance(s, str) and s.strip():
             self._subgoal = s.strip()[:400]
             self._subgoal_steps = 0
@@ -1865,6 +1889,7 @@ class Operator:
             # without its sub-goal and notes the door returned no text for them.
             subgoal=self._subgoal,
             planner_notes=self._planner_notes,
+            earlier_text=self._earlier_text(obs, limit=TEXT_SEEN_MAX_CHARS),
         )
         self._log_llm(since)
         # Goals give names, codes and addresses without quotes, so each field took
@@ -1937,6 +1962,7 @@ class Operator:
             run_seconds=round(time.perf_counter() - self._t_start),
             start_screen=self._start_screen,
             pixels=self._pixels,
+            earlier_text=self._earlier_text(obs, limit=REPLAN_SEEN_MAX_CHARS),
         )
         self._log_llm(since)
         self._log({"event": "replan", "reason": reason, "out": out, "screenshot": shot is not None})
@@ -2020,7 +2046,9 @@ class Operator:
                 return self._finish("blocked", note, screen=obs.screen_text)
             return self._finish_blocked(obs, note, check)
         self._set_subgoal(out.get("subgoal"), obs)
-        await self._say(f"  sub-goal: {self._subgoal}")
+        self._then_ask = out.get("then_ask") is True and self._subgoal is not None
+        back = " (then back to the planner)" if self._then_ask else ""
+        await self._say(f"  sub-goal: {self._subgoal}{back}")
         plan = out.get("direct_actions")
         if not isinstance(plan, list):
             plan = [out.get("direct_action")]
@@ -2167,6 +2195,14 @@ class Operator:
         and not `blocked` (running again finds nothing more)."""
         summary = str(check.get("summary") or "").strip()
         missing = "; ".join(unresolved)
+        if not self._report(check):
+            # Nothing the goal asked for was read, so this is no partial read: a
+            # sign-in wall ("the member list is behind a sign-in") and a control
+            # inside an embedded frame both ended "partial" with an empty report.
+            # Someone has to act before a run can get further.
+            return self._finish(
+                "blocked", f"{summary} Could not get: {missing}.".strip(), screen=obs.screen_text
+            )
         return self._finish(
             "partial",
             f"{summary} Not shown on the pages the run could read: {missing}.".strip(),

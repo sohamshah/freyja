@@ -23,7 +23,6 @@ from bridge.decisions.provider import (
 )
 from bridge.decisions.spec import DecisionSpec, Gate, Verdict, evaluate_gate, load_spec, load_specs
 from bridge.decisions.types import (
-    BOX_MODEL,
     Answers,
     Box,
     BoxAnswer,
@@ -38,7 +37,6 @@ from bridge.decisions.types import (
 )
 
 __all__ = [
-    "BOX_MODEL",
     "Answers",
     "Box",
     "BoxAnswer",

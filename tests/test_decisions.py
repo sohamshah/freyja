@@ -282,7 +282,7 @@ def test_images_travel_as_assets_with_the_opt_in_header(monkeypatch):
     import httpx
 
     from bridge.decisions import provider as prov
-    from bridge.decisions.types import BOX_MODEL, Box, BoxAnswer, ImageAsset, Noul
+    from bridge.decisions.types import Box, BoxAnswer, ImageAsset, Noul
 
     sent = []
 
@@ -290,7 +290,7 @@ def test_images_travel_as_assets_with_the_opt_in_header(monkeypatch):
         sent.append(kw)
         req = httpx.Request("POST", url)
         body = {
-            "model": BOX_MODEL,
+            "model": prov.DEFAULT_MODEL,
             "answers": {
                 "seen": {"type": "noul", "noul": 0.93},
                 "where": {"type": "box", "box": {"top": 0.25, "bottom": 0.35, "left": 0.4, "right": 0.6}, "confidence": 0.81},
@@ -306,13 +306,12 @@ def test_images_travel_as_assets_with_the_opt_in_header(monkeypatch):
         p.decide(
             {"screen": shot.ref},
             {"seen": Noul("Is the Save button visible in `screen`?"), "where": Box("the Save button in `screen`")},
-            model=BOX_MODEL,
             assets=[shot],
         )
     )
     kw = sent[0]
     assert kw["headers"][prov.IMAGES_HEADER] == "true"
-    assert kw["json"]["model"] == BOX_MODEL
+    assert kw["json"]["model"] == prov.DEFAULT_MODEL
     assert kw["json"]["state"] == {"screen": shot.ref}
     assert kw["json"]["assets"] == {shot.ref: {"type": "image", "format": "png", "data_base64": base64.b64encode(b"\x89PNG...").decode()}}
     assert kw["json"]["questions"]["where"] == {"type": "box", "instructions": "the Save button in `screen`"}
@@ -327,3 +326,14 @@ def test_images_travel_as_assets_with_the_opt_in_header(monkeypatch):
     assert prov.IMAGES_HEADER not in sent[0]["headers"] and "assets" not in sent[0]["json"]
     assert ImageAsset(b"x", format="jpeg").payload()["format"] == "jpg"
     assert ImageAsset(b"x").ref != ImageAsset(b"x").ref, "a fresh reference per image, so it cannot occur in the text"
+
+
+def test_the_model_is_pinned_and_the_sdk_variable_overrides_it(monkeypatch):
+    from bridge.decisions import provider as prov
+
+    monkeypatch.delenv(prov.ENV_MODEL, raising=False)
+    assert prov.TypeSafeProvider(api_key="k").model == prov.DEFAULT_MODEL
+    assert not prov.DEFAULT_MODEL.endswith(("-latest", "-preview"))  # aliases move on their own
+    monkeypatch.setenv(prov.ENV_MODEL, "jev-1.13.0")
+    assert prov.TypeSafeProvider(api_key="k").model == "jev-1.13.0"
+    assert prov.TypeSafeProvider(api_key="k", model="jev-x").model == "jev-x"

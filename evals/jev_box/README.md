@@ -10,6 +10,8 @@ planner click per replan. Results and the design they led to are in
 `RESULTS.md`; the code they justify is `bridge/tools/jev_operator/vision.py`
 and the plan handling in `loop.py`.
 
+Jev 1.16 (2026-12-16) keeps the same request format and header; `RESULTS.md` §9 compares the two versions. The scripts default to the version the app ships, and `--model` (or `TYPESAFE_DEFAULT_MODEL`) picks another.
+
 Every script loads `TYPESAFE_AI_API_KEY` (and, for the planner baselines, the
 LLM provider keys) from the repo's `.env`. Nothing here is imported by the app.
 

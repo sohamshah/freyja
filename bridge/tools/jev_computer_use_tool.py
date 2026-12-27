@@ -23,7 +23,7 @@ import time
 import weakref
 from typing import Any
 
-from bridge.decisions.provider import TypeSafeProvider
+from bridge.decisions.provider import DEFAULT_MODEL, TypeSafeProvider
 from bridge.tools.base import (
     PermissionLevel,
     PermissionRequest,
@@ -412,7 +412,7 @@ the run stops with status=blocked instead of clicking into the other app.
                 "sessionId": sub_id,
                 "parentSessionId": self._sub_spec.parent_session_id,
                 "title": label,
-                "model": "jev-1.13.0",
+                "model": getattr(provider, "model", None) or DEFAULT_MODEL,
                 "reasoningLevel": "off",
                 "task": goal,
                 "mode": record.mode,

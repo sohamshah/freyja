@@ -225,7 +225,7 @@ def main() -> None:
     p.add_argument("--data", default=str(Path.home() / "work/eval-benchmark-data/screenspot_v2"))
     p.add_argument("--subset", default="desktop,web,mobile")
     p.add_argument("--variant", default="plain")
-    p.add_argument("--model", default="jev-1.14.0")
+    p.add_argument("--model", default=api.MODEL)
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--report", action="store_true")

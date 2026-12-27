@@ -18,7 +18,20 @@ import httpx
 from bridge.decisions.types import Answers, ImageAsset, Question, parse_answers, question_payload
 
 DEFAULT_BASE_URL = "https://api.typesafe.ai"
-DEFAULT_MODEL = "jev-latest"
+# A versioned id, not an alias: `jev-latest` and `jev-preview` move when TypeSafe
+# promotes a release, and answers and probabilities shift between versions. The
+# operator's thresholds (the end-state Noul, Box confidence, expectation checks)
+# were measured on one version, so a move is a measured change made here.
+# TYPESAFE_DEFAULT_MODEL, the variable TypeSafe's own SDKs read, overrides it;
+# the evals use it to compare versions.
+# 1.16 (2026-12-16) is TypeSafe's first long-term release (24 months, 12 months'
+# notice). Measured against 1.14 on 2026-12-27 with the same harness: 64 of 75
+# computer_use tasks on both, no forbidden actions against 2, 319 planner calls
+# against 379 (67 of 75 on 1.16 once the planner could take the step after a
+# sub-goal); ScreenSpot-v2 93.4% against 89.4% on the operator's Box path
+# (evals/jev_box/RESULTS.md section 9). The thresholds hold on it.
+DEFAULT_MODEL = "jev-1.16.0"
+ENV_MODEL = "TYPESAFE_DEFAULT_MODEL"
 ENV_API_KEY = "TYPESAFE_AI_API_KEY"
 ENV_BASE_URL = "TYPESAFE_AI_BASE_URL"
 ENV_LOCAL_BASE_URL = "DECISIONS_LOCAL_BASE_URL"
@@ -67,12 +80,12 @@ class TypeSafeProvider:
         api_key: str | None = None,
         *,
         base_url: str | None = None,
-        model: str = DEFAULT_MODEL,
+        model: str | None = None,
         name: str = "typesafe",
         timeout: float = 12.0,
     ) -> None:
         self.name = name
-        self.model = model
+        self.model = model or os.environ.get(ENV_MODEL) or DEFAULT_MODEL
         self.base_url = (base_url or os.environ.get(ENV_BASE_URL) or DEFAULT_BASE_URL).rstrip("/")
         self.api_key = api_key or os.environ.get(ENV_API_KEY) or ""
         self.timeout = timeout

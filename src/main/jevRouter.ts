@@ -14,7 +14,13 @@ import type { JevPaletteDecision } from '../shared/events.js'
 import { readDotEnv } from './bridge.js'
 
 const API_URL = 'https://api.typesafe.ai/v1/systemone'
-const MODEL = 'jev-latest'
+// A versioned id, not `jev-latest`: the alias moves when TypeSafe promotes a
+// release, and the renderer's gates (confidence 0.45, readiness 0.8, skill
+// lookup 0.6) were set on one version's probabilities. On 78 labelled queries
+// 1.16 named the domain for 76 (1.14: 75), the sub-target for 32 of 33, sent
+// none of 71 actionable queries to plain search, and answered in ~120 ms, as
+// 1.14 did. TYPESAFE_DEFAULT_MODEL, which the bridge also reads, overrides it.
+const MODEL = 'jev-1.16.0'
 const TIMEOUT_MS = 4000
 
 export const PALETTE_DOMAINS = {
@@ -69,19 +75,28 @@ function harnessRoot(): string {
 
 /** Same three files the bridge layers, in the same order, so the two
  *  processes always agree on which key is live. */
-function apiKey(): string | null {
-  const fromEnv = process.env.TYPESAFE_AI_API_KEY || process.env.TYPESAFE_API_KEY
-  if (fromEnv) return fromEnv
+function dotEnv(): Record<string, string> {
   const sourceRoot = path.resolve(__dirname, '..')
-  const merged = {
+  return {
     ...readDotEnv(path.join(sourceRoot, '.env')),
     ...readDotEnv(path.join(harnessRoot(), '.env')),
     ...readDotEnv(path.join(os.homedir(), '.freyja', '.env')),
   }
+}
+
+function apiKey(): string | null {
+  const fromEnv = process.env.TYPESAFE_AI_API_KEY || process.env.TYPESAFE_API_KEY
+  if (fromEnv) return fromEnv
+  const merged = dotEnv()
   return merged.TYPESAFE_AI_API_KEY || merged.TYPESAFE_API_KEY || null
 }
 
+function modelId(): string {
+  return process.env.TYPESAFE_DEFAULT_MODEL || dotEnv().TYPESAFE_DEFAULT_MODEL || MODEL
+}
+
 let cachedKey: string | null | undefined
+let cachedModel: string | undefined
 
 export function jevConfigured(): boolean {
   if (cachedKey === undefined) cachedKey = apiKey()
@@ -95,8 +110,9 @@ export async function classifyPaletteQuery(query: string): Promise<JevPaletteDec
     return { ok: false, query: trimmed, error: 'TYPESAFE_AI_API_KEY is not set', domain: 'palette_command', subTarget: 'none', confidence: 0, readiness: 0, latencyMs: 0 }
   }
 
+  if (cachedModel === undefined) cachedModel = modelId()
   const body = {
-    model: MODEL,
+    model: cachedModel,
     state: trimmed,
     questions: {
       domain: {

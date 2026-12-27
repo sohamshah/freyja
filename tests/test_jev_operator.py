@@ -669,6 +669,36 @@ def test_loop_need_help_replan_sets_subgoal_and_continues(tmp_path, monkeypatch)
     assert "subgoal_complete" in call["questions"]
 
 
+def test_a_subgoal_with_then_ask_goes_back_to_the_planner(tmp_path, monkeypatch):
+    """Jev 1.16 went on alone after "go to page 9" and submitted a contract
+    checklist from page 9, while the planner's notes said pages 9 to 12 still
+    needed reading. A sub-goal marked then_ask ends in the planner, not in Jev."""
+    monkeypatch.setattr("bridge.tools.jev_operator.loop.RUN_DIR", tmp_path)
+    native = FakeCalculator()
+    doors: list[str] = []
+
+    class Provider(ScriptedProvider):
+        async def decide(self, state, questions, *, model=None):
+            self.nouls["subgoal_complete"] = 0.9 if "7" in native.clicks else 0.05
+            return await super().decide(state, questions, model=model)
+
+    async def fake_complete(messages, system_prompt, max_tokens):
+        payload = json.loads(messages[0].content if isinstance(messages[0].content, str) else messages[0].content[-1].text)
+        if "why_help_was_requested" in payload:
+            doors.append(payload["why_help_was_requested"])
+            if len(doors) == 1:
+                return json.dumps({"status": "continue", "subgoal": "click the 7 button", "then_ask": True, "note": ""})
+            return json.dumps({"status": "done", "note": "7 is shown"})
+        doors.append("verify")
+        return json.dumps({"satisfied": True, "summary": "The display shows 7.", "subgoal": None})
+
+    provider = Provider([("need_help", None), ("click", "7"), ("click", "1")])
+    op, _ = make_operator(native, provider, goal="show 7", llm=LLMHelper(fake_complete, max_calls=6))
+    res = asyncio.run(op.run())
+    assert res.status == "done" and native.clicks == ["7"]  # Jev's own "click 1" never ran
+    assert doors[1] == "the sub-goal is done, and you asked to decide the next step" and doors[2] == "verify"
+
+
 class FakeList(FakeCalculator):
     """A list in a scroll view: scrolling moves rows into view, clicking a row selects it."""
 
@@ -947,6 +977,27 @@ def test_the_text_door_names_the_goals_other_values_once(tmp_path, monkeypatch):
     opts = list(provider.calls[0]["questions"]["text_source"].options.values())
     assert "type exactly: Lovelace" in opts and "type exactly: ada@example.com" in opts
     assert not any("Grace" in o or "Orlando" in o for o in opts)
+
+
+def test_the_doors_see_the_screens_the_run_read_before(tmp_path, monkeypatch):
+    """Jev opened a sign-in code's email and left it in one step; the text door saw
+    only the code field, and the planner, shown only the current screen too, asked
+    six times to "stop on the email so the code can be read" (mail/otp_signin)."""
+    monkeypatch.setattr("bridge.tools.jev_operator.loop.RUN_DIR", tmp_path)
+    seen: list[dict] = []
+
+    async def door(messages, system_prompt, max_tokens):
+        seen.append(json.loads(messages[-1].content))
+        return json.dumps({"text": "587734", "values": []})
+
+    op, _ = make_operator(FormNative(), ScriptedProvider([("done", None)]), goal="sign in with the emailed code",
+                          llm=LLMHelper(door, max_calls=4))
+    op._remember_text("Your Ledgerly sign-in code\nUse 587734 within 2 minutes.", page="Wrenpost inbox")
+    here = SimpleNamespace(screen_text="6-digit code", full_text="6-digit code", focused_window="Ledgerly")
+    d = SimpleNamespace(target=SimpleNamespace(label="6-digit code", role="AXTextField", value=""))
+    assert asyncio.run(op._field_text(d, here)) == "587734"
+    assert "Use 587734 within 2 minutes." in seen[-1]["earlier_screens_text"]
+    assert "read on Wrenpost inbox" in seen[-1]["earlier_screens_text"]
 
 
 def test_door_usage_counts_the_cached_input():

@@ -207,6 +207,7 @@ class LLMHelper:
         history: list[dict[str, Any]],
         subgoal: str | None = None,
         planner_notes: list[str] | None = None,
+        earlier_text: str = "",
     ) -> tuple[str | None, list[str]]:
         """The string for this field, and the other strings the goal gives to type."""
         system = (
@@ -219,6 +220,14 @@ class LLMHelper:
                 "screen no longer shows and works values out from them, so when the subgoal or a "
                 "note gives the text for this field, return that text exactly. "
                 if subgoal or planner_notes
+                else ""
+            )
+            + (
+                "earlier_screens_text is the text of the other screens this run read, oldest "
+                "first, each under the page it was read on: when the goal says to read a value on "
+                "one page and enter it on another (a sign-in code, an order number), copy it from "
+                "there exactly, from the screen and the record the goal points to. "
+                if earlier_text
                 else ""
             )
             + "values: every "
@@ -238,6 +247,8 @@ class LLMHelper:
             payload["subgoal"] = subgoal
         if planner_notes:
             payload["planner_notes"] = list(planner_notes)
+        if earlier_text:
+            payload["earlier_screens_text"] = earlier_text
         out = await self._call(
             "text",
             system,
@@ -269,6 +280,7 @@ class LLMHelper:
         run_seconds: int | None = None,
         start_screen: str = "",
         pixels: bool = False,
+        earlier_text: str = "",
     ) -> dict[str, Any] | None:
         if surface == "dom" and pixels and screenshot is not None:
             # A page that draws its own controls (a canvas, an embedded
@@ -371,8 +383,16 @@ class LLMHelper:
             + "planner_notes are your own notes from earlier in this run, oldest first: keep what "
             "they recorded (a starting value, what is already done) unless the screen shows it "
             "wrong, and put in note whatever a later step must know. start_screen_text is the "
-            "screen when the run began; run_seconds is how long the run has been going. The "
+            "screen when the run began; run_seconds is how long the run has been going. "
+            "earlier_screens_text is the text of the other screens this run read, oldest first, "
+            "each under the page it was read on: that text has been read, so never send the "
+            "operator back to a page only to read it again; a value from it that the next step "
+            "needs goes in the subgoal (\"Type 587734 into the 6-digit code field [3]\"). The "
             "operator sees only the screen, its recent actions and the subgoal, never your notes. "
+            "Once the subgoal is done, the operator goes on with the goal by itself, whatever the "
+            "subgoal says about stopping. Add \"then_ask\": true when the step after the subgoal "
+            "must be yours: there is more to read before anything is answered or submitted, or a "
+            "value to work out first. Leave it out when the operator can go on from there. "
             "The subgoal starts with the action. Only when the step depends on something the "
             "screen does not show (a starting value, a rule read on another page), say it "
             "briefly after the action (\"Click Page on-call [7]: the backlog is 428, at least 10% "
@@ -381,7 +401,9 @@ class LLMHelper:
             "record or form: never chain a step past a save or a page change (\"click Save, then "
             "click Edit on the next order\"), because the next one shows the same buttons and the "
             "operator does its first step again. "
-            "Use done only when the screen shows the goal is met; use give_up when the goal cannot be achieved from here "
+            "Use done only when the goal is met: the screen shows it, or, for a goal that "
+            "only asks to read or report, screen_text and earlier_screens_text together hold "
+            "all it asks for. Use give_up when the goal cannot be achieved from here "
             "(login, missing data, destructive step needing a human). note is one short sentence. "
             "Stay inside the goal: never change settings or preferences, or do anything the goal "
             "did not ask for. Never switch a view just to read it (a Finder window to list view "
@@ -404,6 +426,8 @@ class LLMHelper:
             payload["run_seconds"] = run_seconds
         if start_screen and start_screen != screen_text:
             payload["start_screen_text"] = start_screen[:START_SCREEN_CHARS]
+        if earlier_text:
+            payload["earlier_screens_text"] = earlier_text
         if app_notes:
             payload[NOTES_LABEL] = app_notes
         if screenshot and screenshot_size:

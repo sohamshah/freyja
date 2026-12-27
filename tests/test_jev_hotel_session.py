@@ -143,6 +143,16 @@ def test_values_the_page_does_not_show_end_the_read_as_partial():
     assert res.report == "Deluxe: group 318" and "Running again will not find it" in res.next_hint()
 
 
+def test_a_read_that_read_nothing_is_blocked_not_partial():
+    # A sign-in wall: the check named the member list as out of reach, and its
+    # report was empty. Someone has to sign in first, so running again can help.
+    wall = {"satisfied": False, "summary": "The admin area asks for a sign-in.", "report": "",
+            "subgoal": None, "unresolved": ["the member list: it is behind a sign-in"]}
+    op = operator(Page(), ScriptedProvider([("done", None)]), llm=LLMHelper(door(verify=[wall])))
+    res = asyncio.run(op.run())
+    assert res.status == "blocked" and "Could not get: the member list" in res.summary
+
+
 # ── J5: a scroll at the edge, and scrolls over text already read ─────────
 
 

@@ -18,6 +18,10 @@ from pathlib import Path
 import httpx
 from PIL import Image
 
+# The version the app ships (bridge/decisions/provider.py DEFAULT_MODEL), so a
+# rerun measures what users get; TYPESAFE_DEFAULT_MODEL or --model picks another.
+MODEL = os.environ.get("TYPESAFE_DEFAULT_MODEL") or "jev-1.16.0"
+
 API_URL = "https://api.typesafe.ai/v1/systemone"
 MAX_SIDE = 1568
 MIN_SIDE = 280
@@ -85,7 +89,7 @@ def ask(
     state,
     questions: dict,
     assets: dict | None = None,
-    model: str = "jev-1.14.0",
+    model: str = MODEL,
     retries: int = 3,
 ) -> Result:
     headers = {"Authorization": f"Bearer {api_key()}", "Content-Type": "application/json"}

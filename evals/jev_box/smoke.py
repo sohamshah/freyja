@@ -1,6 +1,6 @@
 """Smoke test: one real screenshot of this Mac, a few Noul/Choice/Box questions.
 
-Usage: uv run python evals/jev_box/smoke.py [--model jev-1.14.0] [--shot path.png]
+Usage: uv run python evals/jev_box/smoke.py [--model jev-1.16.0] [--shot path.png]
 Writes an annotated copy next to the screenshot so the boxes can be eyeballed.
 """
 
@@ -21,7 +21,7 @@ import api  # noqa: E402
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--model", default="jev-1.14.0")
+    p.add_argument("--model", default=api.MODEL)
     p.add_argument("--shot", default=None)
     a = p.parse_args()
 

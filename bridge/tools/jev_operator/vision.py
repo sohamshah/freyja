@@ -20,7 +20,7 @@ from typing import Any
 from PIL import Image, ImageChops
 
 from bridge.decisions.provider import DecisionProvider
-from bridge.decisions.types import BOX_MODEL, Box, BoxAnswer, ImageAsset, Noul
+from bridge.decisions.types import Box, BoxAnswer, ImageAsset, Noul
 
 # The service takes 280 to 1568 pixels per side.
 MAX_SIDE = 1568
@@ -98,7 +98,7 @@ async def locate(
     image: bytes,
     description: str,
     *,
-    model: str = BOX_MODEL,
+    model: str | None = None,
     look_closer: bool = True,
 ) -> Located:
     """Where `description` is in `image` (PNG or JPEG bytes of one window).
@@ -170,7 +170,7 @@ class Checked:
         return self.p >= EXPECT_MIN
 
 
-async def check(provider: DecisionProvider, image: bytes, expectation: str, *, model: str = BOX_MODEL) -> Checked:
+async def check(provider: DecisionProvider, image: bytes, expectation: str, *, model: str | None = None) -> Checked:
     """Whether the planner's expectation ("the File menu is open", "the Name
     field reads Ada") holds in the capture: one Noul on the image."""
     t0 = time.perf_counter()

@@ -79,7 +79,7 @@ def test_locate_asks_once_for_a_large_target():
     assert loc.found and loc.stages == 1 and (loc.x, loc.y) == (0.55, 0.75)
     call = p.image_calls[0]
     ref = call["assets"][0].ref
-    assert call["state"] == {"screen": ref} and call["model"] == "jev-1.14.0"
+    assert call["state"] == {"screen": ref} and call["model"] is None  # the provider's pinned model
     assert call["questions"]["target"].instructions == "the Continue button in `screen`"
     assert call["questions"]["visible"].instructions == "Is the Continue button visible in `screen`?"
     image = Image.open(io.BytesIO(call["assets"][0].data))

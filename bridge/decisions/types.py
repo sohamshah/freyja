@@ -56,11 +56,6 @@ class Box:
 
 Question = Union[Noul, Choice, Score, Box]
 
-# Newest model that answers Box questions; `jev-latest` lags it until the
-# alias moves.
-BOX_MODEL = "jev-1.14.0"
-
-
 @dataclass(frozen=True)
 class ImageAsset:
     """One PNG or JPEG for the request's `assets` map. Its `ref` is the string
