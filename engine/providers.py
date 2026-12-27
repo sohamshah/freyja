@@ -850,9 +850,10 @@ MODEL_PRICING_PER_M: dict[str, tuple[float, float, float] | tuple[float, float, 
     # input; cache_write defaults to 1.25× input (OpenAI's stated markup).
     # The 5.4, 5.5, 5.6 Terra and 5.6 Luna rows were corrected against the
     # pricing page on 2026-12-27; 5.5 output is $30, the same as 5.6 Sol's,
-    # not $15, and 5.4 Pro has no cached rate. All of these but 5.4 Mini also
-    # bill more above 272K, which is not modelled: a long-prompt card would
-    # move their compaction point too.
+    # not $15, and 5.4 Pro has no cached rate. All of these but 5.4 Mini
+    # also bill 2x input and 1.5x output above 272K, from
+    # MODEL_LONG_PROMPT_PRICING_PER_M (same page, same day), which is also
+    # what moves their runtime compaction point to the step.
     # GPT-6 Astra publishes cached input ($1) and cache writes ($12.50)
     # explicitly rather than leaving them to the 0.1x / 1.25x defaults.
     # GPT-6.2 Astra (2026-11-17) is 20% cheaper with cached input at 0.05x;
@@ -965,6 +966,18 @@ MODEL_LONG_PROMPT_PRICING_PER_M: dict[str, tuple[int, _Rates]] = {
     "gpt-6.1-terra": (272_000, (2.0, 7.5, 0.10, 2.5)),
     # Luna's long card shows only under the pricing page's "Long" toggle.
     "gpt-6-luna": (272_000, (0.20, 0.75, 0.02, 0.25)),
+    # The GPT-5.x line bills the same way (developers.openai.com pricing,
+    # 2026-12-27): 2x input and cache rates, 1.5x output. Their base rows
+    # are 3-tuples, so the cache write stays the 1.25x default here too,
+    # which is exactly the 30m write the page lists ($12.50 on 5.6 Sol).
+    # 5.4 Pro publishes no cached rate, so cache reads bill as input, as in
+    # its base row. GPT-5.4 Mini has no long card at all and gets no entry.
+    "gpt-5.6-sol": (272_000, (10.0, 45.0, 1.00)),
+    "gpt-5.6-terra": (272_000, (4.0, 18.0, 0.40)),
+    "gpt-5.6-luna": (272_000, (0.40, 1.80, 0.04)),
+    "gpt-5.5": (272_000, (10.0, 45.0, 1.00)),
+    "gpt-5.4": (272_000, (5.0, 22.50, 0.50)),
+    "gpt-5.4-pro": (272_000, (60.0, 270.0, 60.0)),
     "gemini-3.1-pro-preview": (200_000, (4.0, 18.0, 0.40)),
 }
 
