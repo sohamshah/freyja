@@ -99,8 +99,8 @@ const api = {
   async sessionSearch(query: string): Promise<SessionSearchResult> {
     return ipcRenderer.invoke(IPC.sessionSearch, query)
   },
-  async compactionMetrics(): Promise<{ ok: boolean; rows?: any[]; error?: string }> {
-    return ipcRenderer.invoke(IPC.compactionMetrics)
+  async compactionMetrics(sinceTs?: number): Promise<{ ok: boolean; rows?: any[]; error?: string }> {
+    return ipcRenderer.invoke(IPC.compactionMetrics, sinceTs)
   },
   async getActionLedger(
     sessionId: string,

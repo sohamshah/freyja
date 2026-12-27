@@ -8,6 +8,7 @@
     sessionSave: [], // { id, cloneMs, at }
     sessionIndexSave: [], // { rows, cloneMs, at }
     commands: [],
+    metricsCalls: [], // the window start each compactionMetrics call asked for
   }
   window.__harnessStats = stats
   window.__emit = (events) => {
@@ -70,6 +71,20 @@
       return r.ok ? { ok: true, url: (await r.json()).url } : { ok: false }
     },
     async getAppInfo() { return { version: 'harness' } },
+    // Forty days of telemetry, one LLM call an hour across three sessions;
+    // main answers with the rows at or after the window start it is given.
+    async compactionMetrics(sinceTs) {
+      stats.metricsCalls.push(typeof sinceTs === 'number' ? sinceTs : null)
+      const now = Date.now() / 1000
+      const rows = []
+      for (let h = 40 * 24; h > 0; h--) {
+        const ts = now - h * 3600
+        if (typeof sinceTs !== 'number' || ts >= sinceTs) {
+          rows.push({ type: 'llm_call_metric', ts, session_id: `s${h % 3}`, model: 'claude-opus-5-5', cost_usd: 0.01, input_tokens: 1000, output_tokens: 100 })
+        }
+      }
+      return { ok: true, rows }
+    },
   }
   window.harness = new Proxy(base, {
     get(target, prop) {

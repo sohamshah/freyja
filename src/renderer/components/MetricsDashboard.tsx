@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { useHarness } from '../state/store'
 import { useEscapeClose } from '../lib/useEscapeClose'
 import { formatCost, formatDuration, formatTokens } from '../lib/format'
@@ -46,7 +46,12 @@ export function MetricsDashboard() {
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null)
   const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null)
 
+  // Each fetch carries a number; only the latest one may set the rows, so a
+  // slow "all" answer can't land after the 7-day one asked for next.
+  const fetchSeq = useRef(0)
+
   const refresh = async () => {
+    const seq = ++fetchSeq.current
     setLoading(true)
     setError(null)
     try {
@@ -55,7 +60,10 @@ export function MetricsDashboard() {
         setError('Metrics IPC not available')
         return
       }
-      const res = await api.compactionMetrics()
+      // The main process reads only the window's rows from the file's tail;
+      // "all" still gets every row on disk.
+      const res = await api.compactionMetrics(windowStartTs(timeRange, Date.now()))
+      if (seq !== fetchSeq.current) return
       if (!res.ok) {
         setError(res.error || 'Failed to load metrics')
         setRawRows([])
@@ -64,9 +72,9 @@ export function MetricsDashboard() {
       setRawRows((res.rows || []) as CompactionTelemetryRow[])
       setLastFetchedAt(Date.now())
     } catch (err) {
-      setError(String(err))
+      if (seq === fetchSeq.current) setError(String(err))
     } finally {
-      setLoading(false)
+      if (seq === fetchSeq.current) setLoading(false)
     }
   }
 
@@ -80,7 +88,7 @@ export function MetricsDashboard() {
     }
     void refresh()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open])
+  }, [open, timeRange])
 
   // Close on Esc; close the drawer first if open. On the Esc stack, so
   // App's Escape does not also close the sub-agent view or the debug
@@ -92,12 +100,11 @@ export function MetricsDashboard() {
   })
 
   // Apply time-range filter to the raw rows before aggregation.
+  // The fetch is already windowed; this keeps the window exact as time passes
+  // between a fetch and a re-render.
   const filteredRows = useMemo(() => {
-    if (timeRange === 'all') return rawRows
-    const now = Date.now() / 1000
-    const cutoff =
-      now -
-      (timeRange === '24h' ? 86400 : timeRange === '7d' ? 7 * 86400 : 30 * 86400)
+    const cutoff = windowStartTs(timeRange, Date.now())
+    if (cutoff === undefined) return rawRows
     return rawRows.filter((r) => (r as any).ts >= cutoff)
   }, [rawRows, timeRange])
 
@@ -137,7 +144,7 @@ export function MetricsDashboard() {
           <div className="flex shrink-0 items-center gap-4 hairline-b px-6 py-4">
             <span className="label">compaction metrics</span>
             <span className="font-mono text-[10px] text-fg-3">
-              {rawRows.length.toLocaleString()} events ·{' '}
+              {filteredRows.length.toLocaleString()} events ·{' '}
               {aggregate.sessions.size.toLocaleString()} sessions
               {timeRange !== 'all' && (
                 <>
@@ -671,6 +678,13 @@ function blankSessionRow(id: string, ts: number): PerSessionRow {
     compactionRows: [],
     pressureRows: [],
   }
+}
+
+/** Epoch seconds where a time window starts, or undefined for "all". */
+export function windowStartTs(range: '24h' | '7d' | '30d' | 'all', nowMs: number): number | undefined {
+  if (range === 'all') return undefined
+  const days = range === '24h' ? 1 : range === '7d' ? 7 : 30
+  return nowMs / 1000 - days * 86400
 }
 
 export function aggregateRows(

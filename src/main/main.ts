@@ -73,7 +73,7 @@ import type { IslandAction, IslandControl, IslandDigest, IslandPaletteIndex } fr
 import { GatewayLogTailer } from './gatewayLogTail.js'
 import { SchedulerDaemonLogTailer } from './schedulerDaemonLogTail.js'
 import { dropControlAuth, initControlAuth, sendControlCommand } from './controlChannel.js'
-import { readCompactionTelemetry } from './telemetryReader.js'
+import { readCompactionTelemetry, readCompactionTelemetrySince } from './telemetryReader.js'
 import { createSessionSearcher, type SessionSearcher } from './sessionSearch.js'
 import {
   ingest as artifactIndexIngest,
@@ -1315,13 +1315,17 @@ function setupIpc() {
   })
 
   // Read the compaction telemetry JSONL written by the Python bridge.
-  // The metrics dashboard calls this on open + on refresh to aggregate
-  // across past sessions. Every row on disk is returned — the dashboard's
-  // "all" window is only honest if nothing is trimmed here — and the
-  // reader is incremental, so a refresh only parses what was appended.
-  handle(IPC.compactionMetrics, async () => {
+  // The metrics dashboard calls this on open, on refresh and when its time
+  // window changes. With `sinceTs` (epoch seconds) it gets that window's rows,
+  // read from the file's tail. Without it, every row on disk: the "all"
+  // window is only honest if nothing is trimmed here, and that reader is
+  // incremental, so a refresh only parses what was appended.
+  handle(IPC.compactionMetrics, async (_event, sinceTs?: unknown) => {
     try {
-      const rows = await readCompactionTelemetry()
+      const rows =
+        typeof sinceTs === 'number' && Number.isFinite(sinceTs)
+          ? await readCompactionTelemetrySince(sinceTs)
+          : await readCompactionTelemetry()
       return { ok: true, rows }
     } catch (err) {
       return { ok: false, rows: [], error: String(err) }

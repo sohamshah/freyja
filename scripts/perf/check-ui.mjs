@@ -288,6 +288,32 @@ check('its message waits for a click', (await commands()).filter((c) => c === "s
 const violations = await page.evaluate(() => window.__csp)
 check('the app page hit no content-policy violations', violations.length === 0, violations.slice(0, 4).join(' | '))
 
+// The metrics dashboard asks main for its window's rows, and only "all"
+// asks for every row.
+const metricsCalls = () => page.evaluate(() => window.__harnessStats.metricsCalls.slice())
+const metricsEvents = () => page.evaluate(() => {
+  const label = [...document.querySelectorAll('span.label')].find((el) => el.textContent === 'compaction metrics')
+  return ((label?.nextElementSibling?.textContent || '').match(/([\d,]+) events ·/) || [])[1]
+})
+// The window filter's buttons, not the other "all" buttons on the page.
+const windowButton = (name) =>
+  page.locator(`xpath=//span[normalize-space()="window"]/following-sibling::div[1]/button[normalize-space()="${name}"]`)
+await page.locator('button[title^="Open compaction metrics"]').click()
+await page.waitForTimeout(600)
+const firstAsk = (await metricsCalls()).at(-1)
+const sevenDays = Date.now() / 1000 - 7 * 86400
+check('metrics opens on a 7-day window from main', typeof firstAsk === 'number' && Math.abs(firstAsk - sevenDays) < 120, String(firstAsk))
+check('…and shows that window\'s rows', (await metricsEvents()) === '168', await metricsEvents())
+await windowButton('all').click()
+await page.waitForTimeout(600)
+check('"all" asks for every row', (await metricsCalls()).at(-1) === null, JSON.stringify((await metricsCalls()).slice(-2)))
+check('…and shows them', (await metricsEvents()) === '960', await metricsEvents())
+await windowButton('24h').click()
+await page.waitForTimeout(600)
+check('24h shows a day', (await metricsEvents()) === '24', await metricsEvents())
+await page.keyboard.press('Escape')
+await page.waitForTimeout(300)
+
 const island = await ctx.newPage()
 island.on('pageerror', (e) => errors.push(`island: ${e}`))
 await island.goto(`http://127.0.0.1:${server.address().port}/island.html`)
