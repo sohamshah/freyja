@@ -55,6 +55,7 @@ import {
   readRecall as persistReadRecall,
   readBriefing as persistReadBriefing,
   saveSessionIndex as persistSaveSessionIndex,
+  patchSessionIndex as persistPatchSessionIndex,
   saveSession as persistSaveSession,
   sessionsDirectory as persistSessionsDirectory,
   flushPersistenceWrites,
@@ -1265,6 +1266,19 @@ function setupIpc() {
         `[persistence] saved session index (${payload.length} rows, ${Math.round(bytes / 1024)}KB in ${durationMs}ms)`,
       )
       return { ok: true, bytes, durationMs }
+    } catch (err) {
+      return { ok: false, error: String(err) }
+    }
+  })
+
+  // The rows that changed since the renderer's last index save, and the ids
+  // of every row to keep: each turn sent all ~3,600 rows (20 MB) before.
+  handle(IPC.sessionIndexPatch, async (_event, payload: { rows?: PersistedSessionMeta[]; keep?: string[] }) => {
+    try {
+      const rows = Array.isArray(payload?.rows) ? payload.rows : []
+      const keep = Array.isArray(payload?.keep) ? payload.keep.filter((id) => typeof id === 'string') : []
+      const { bytes, missing } = await persistPatchSessionIndex(rows, keep)
+      return { ok: true, bytes, missing }
     } catch (err) {
       return { ok: false, error: String(err) }
     }

@@ -89,6 +89,9 @@ const api = {
   async sessionIndexSave(payload: any[]): Promise<{ ok: boolean; bytes?: number; durationMs?: number; error?: string }> {
     return ipcRenderer.invoke(IPC.sessionIndexSave, payload)
   },
+  async sessionIndexPatch(payload: { rows: any[]; keep: string[] }): Promise<{ ok: boolean; bytes?: number; missing?: string[]; error?: string }> {
+    return ipcRenderer.invoke(IPC.sessionIndexPatch, payload)
+  },
   async sessionDelete(id: string): Promise<{ ok: boolean; error?: string }> {
     return ipcRenderer.invoke(IPC.sessionDelete, id)
   },

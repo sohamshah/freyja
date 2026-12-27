@@ -7,6 +7,7 @@
   const stats = {
     sessionSave: [], // { id, cloneMs, at }
     sessionIndexSave: [], // { rows, cloneMs, at }
+    sessionIndexPatch: [], // { rows, keep, cloneMs, at }
     commands: [],
     metricsCalls: [], // the window start each compactionMetrics call asked for
   }
@@ -63,6 +64,11 @@
       stats.sessionIndexSave.push({ rows: rows?.length, cloneMs, at: performance.now() })
       return { ok: true, bytes: 0, durationMs: 0 }
     },
+    async sessionIndexPatch(payload) {
+      const cloneMs = emulateIpc(payload)
+      stats.sessionIndexPatch.push({ rows: payload?.rows?.length, keep: payload?.keep?.length, cloneMs, at: performance.now() })
+      return { ok: true, bytes: 0, missing: [] }
+    },
     async settingsGet() { return { ok: false } },
     // The app serves widgets from main on their own scheme; the harness
     // server stands in for it (check-ui.mjs).
@@ -78,7 +84,9 @@
       const now = Date.now() / 1000
       const rows = []
       for (let h = 40 * 24; h > 0; h--) {
-        const ts = now - h * 3600
+        // Half an hour off each window's edge: the dashboard's cutoff is
+        // taken a few ms after this, and a row on the edge then fell out.
+        const ts = now - h * 3600 + 1800
         if (typeof sinceTs !== 'number' || ts >= sinceTs) {
           rows.push({ type: 'llm_call_metric', ts, session_id: `s${h % 3}`, model: 'claude-opus-5-5', cost_usd: 0.01, input_tokens: 1000, output_tokens: 100 })
         }

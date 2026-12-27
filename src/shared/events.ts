@@ -1891,6 +1891,7 @@ export const IPC = {
   sessionLoad: 'session:load',
   sessionSave: 'session:save',
   sessionIndexSave: 'session:index-save',
+  sessionIndexPatch: 'session:index-patch',
   sessionDelete: 'session:delete',
   sessionHide: 'session:hide',
   /** Sidebar search over the text of every session file on disk. */

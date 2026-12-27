@@ -225,11 +225,34 @@ async function readIndexAsync(): Promise<PersistedSessionMeta[] | null> {
 // structured-clones the value across (a few ms). One worker handles every
 // write in the order it was asked for, so rapid saves of the same file can
 // no longer finish out of order and leave an older save on disk.
+//
+// The session index is different: ~20 MB for 3,600 sessions, rewritten on
+// every session save and every index save, and cloning it across cost this
+// thread 16-20 ms each time. So the worker keeps its own copy of the rows,
+// and this thread posts only the rows it does not hold, plus the order
+// (writeIndexFile).
 const WRITER_SOURCE = `
 const { parentPort } = require('node:worker_threads')
 const fs = require('node:fs')
-parentPort.on('message', ({ id, filePath, tmpPath, value }) => {
+let index = null // { filePath, rows: Map<id, row> }: the index rows last written
+function indexValue(filePath, { version, updatedAt, reset, upsert, order }) {
+  if (reset) {
+    index = { filePath, rows: new Map(reset.map((r) => [r.id, r])) }
+    return { version, updatedAt, sessions: reset }
+  }
+  if (!index || index.filePath !== filePath) throw new Error('index patch with no rows to patch')
+  for (const r of upsert) index.rows.set(r.id, r)
+  const sessions = order.map((rid) => index.rows.get(rid))
+  if (sessions.some((r) => !r)) {
+    index = null
+    throw new Error('index patch names a row the writer does not hold')
+  }
+  index.rows = new Map(sessions.map((r) => [r.id, r]))
+  return { version, updatedAt, sessions }
+}
+parentPort.on('message', ({ id, filePath, tmpPath, value, index: patch }) => {
   try {
+    if (patch) value = indexValue(filePath, patch)
     const raw = JSON.stringify(value)
     fs.writeFileSync(tmpPath, raw, { encoding: 'utf8', mode: 0o600 })
     fs.renameSync(tmpPath, filePath)
@@ -306,6 +329,17 @@ async function writeJsonAtomicHere(filePath: string, value: unknown): Promise<nu
   return bytes
 }
 
+function postToWriter(w: Worker, message: Record<string, unknown>): Promise<number> {
+  const id = ++nextWriteId
+  const done = new Promise<number>((resolve, reject) => pendingWrites.set(id, { resolve, reject }))
+  try {
+    w.postMessage({ id, ...message })
+  } catch (err) {
+    settleWrite(id, { error: String(err) })
+  }
+  return done
+}
+
 async function writeJsonAtomic(filePath: string, value: unknown): Promise<number> {
   ensureDir()
   const w = getWriter()
@@ -346,15 +380,53 @@ export function hasPendingPersistenceWrites(): boolean {
   return pendingWrites.size > 0
 }
 
+// The row objects the writer worker holds for the index, or null when it
+// holds none it can be trusted with (none written yet, or the last write
+// failed). Rows are compared by identity: a row taken from _indexCache is
+// the object last written, and code here never changes a cached row in
+// place (listSessions copies a row it changes). Keep it that way, or the
+// worker's copy goes stale.
+let writerIndexRows: Set<PersistedSessionMeta> | null = null
+
+async function writeIndexFile(
+  indexPath: string,
+  sessions: PersistedSessionMeta[],
+  updatedAt: number,
+): Promise<number> {
+  ensureDir()
+  const whole = (): PersistedSessionIndex => ({ version: 1, updatedAt, sessions })
+  const w = getWriter()
+  if (!w) return writeJsonAtomicHere(indexPath, whole())
+  const send = (index: Record<string, unknown>) =>
+    postToWriter(w, { filePath: indexPath, tmpPath: tmpPathFor(indexPath), index })
+  const reset = { version: 1, updatedAt, reset: sessions }
+  const held = writerIndexRows
+  writerIndexRows = null // until this write lands
+  try {
+    let bytes: number
+    if (!held) bytes = await send(reset)
+    else {
+      const order = sessions.map((r) => r.id)
+      try {
+        bytes = await send({ version: 1, updatedAt, order, upsert: sessions.filter((r) => !held.has(r)) })
+      } catch (err) {
+        if (writerFailed) throw err
+        bytes = await send(reset) // the worker's copy was out of step: send every row
+      }
+    }
+    writerIndexRows = new Set(sessions)
+    return bytes
+  } catch (err) {
+    // The worker died mid-write: this write still has to land.
+    if (writerFailed) return writeJsonAtomicHere(indexPath, whole())
+    throw err
+  }
+}
+
 async function writeIndexUnlocked(rows: PersistedSessionMeta[]): Promise<number> {
   const sessions = sortSessions(dedupeSessions(rows))
-  const index: PersistedSessionIndex = {
-    version: 1,
-    updatedAt: Date.now(),
-    sessions,
-  }
   const indexPath = sessionIndexFile()
-  const bytes = await writeJsonAtomic(indexPath, index)
+  const bytes = await writeIndexFile(indexPath, sessions, Date.now())
   // Keep the parsed rows for the next upsert (see readIndexAsync).
   try {
     const stat = await fs.promises.stat(indexPath)
@@ -1146,6 +1218,31 @@ export async function saveSession(data: PersistedSession): Promise<number> {
 
 export async function saveSessionIndex(rows: PersistedSessionMeta[]): Promise<number> {
   return enqueueIndexWrite(() => writeIndexUnlocked(rows))
+}
+
+/** Index save from the rows that changed. `keep` lists every session the
+ *  index should hold, in any order; `rows` are the ones that changed since
+ *  the caller's last save, and the rest come from the rows last written.
+ *  The result is the index saveSessionIndex would write from every row.
+ *  When a kept id has no row here (the index was swept or re-read since),
+ *  nothing is written and `missing` names them: the caller sends every row. */
+export async function patchSessionIndex(
+  rows: PersistedSessionMeta[],
+  keep: string[],
+): Promise<{ bytes: number; missing: string[] }> {
+  return enqueueIndexWrite(async () => {
+    const byId = new Map(((await readIndexAsync()) ?? []).map((row) => [row.id, row]))
+    for (const row of rows) byId.set(row.id, row)
+    const next: PersistedSessionMeta[] = []
+    const missing: string[] = []
+    for (const id of keep) {
+      const row = byId.get(id)
+      if (row) next.push(row)
+      else missing.push(id)
+    }
+    if (missing.length) return { bytes: 0, missing }
+    return { bytes: await writeIndexUnlocked(next), missing }
+  })
 }
 
 export function deleteSession(id: string): boolean {

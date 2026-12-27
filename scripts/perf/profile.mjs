@@ -319,7 +319,7 @@ async function replay(durationCapMs) {
 }
 
 if (SCENARIOS.includes('stream')) {
-  await page.evaluate(() => { window.__harnessStats.sessionSave.length = 0; window.__harnessStats.sessionIndexSave.length = 0 })
+  await page.evaluate(() => { window.__harnessStats.sessionSave.length = 0; window.__harnessStats.sessionIndexSave.length = 0; window.__harnessStats.sessionIndexPatch.length = 0 })
   await page.evaluate(() => window.__startRec())
   const rep = await withProfile('stream', () => replay(40000))
   await page.waitForTimeout(1000)
@@ -329,6 +329,8 @@ if (SCENARIOS.includes('stream')) {
     ...rep, ...summarize(rec), after: await metrics(),
     saves: saves.sessionSave.length, saveCloneMs: Math.round(saves.sessionSave.reduce((a, b) => a + b.cloneMs, 0)),
     indexSaves: saves.sessionIndexSave.length, indexCloneMs: Math.round(saves.sessionIndexSave.reduce((a, b) => a + b.cloneMs, 0)),
+    indexPatches: saves.sessionIndexPatch.length, indexPatchRows: saves.sessionIndexPatch.reduce((a, b) => a + (b.rows ?? 0), 0),
+    indexPatchCloneMs: Math.round(saves.sessionIndexPatch.reduce((a, b) => a + b.cloneMs, 0)),
     top: topScripts(rec),
   }
   console.log('stream', JSON.stringify(results.scenarios.stream, null, 1))

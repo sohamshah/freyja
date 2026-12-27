@@ -2101,6 +2101,36 @@ function persistedMetaFromSession(
   }
 }
 
+// The index rows the last successful save sent, by id (persistSessionIndex).
+let indexRowsSent: Map<string, PersistedSessionMetaPayload> | null = null
+
+/** Whether two index rows hold the same values. Arrays (childSessionIds)
+ *  compare by element; other objects by their JSON. */
+export function sameIndexRow(
+  a: PersistedSessionMetaPayload | undefined,
+  b: PersistedSessionMetaPayload,
+): boolean {
+  if (!a) return false
+  const x = a as unknown as Record<string, unknown>
+  const y = b as unknown as Record<string, unknown>
+  const keys = new Set([...Object.keys(x), ...Object.keys(y)])
+  for (const key of keys) {
+    const u = x[key]
+    const v = y[key]
+    if (u === v) continue
+    if (Array.isArray(u) && Array.isArray(v)) {
+      if (u.length !== v.length || u.some((item, i) => item !== v[i])) return false
+      continue
+    }
+    if (u && v && typeof u === 'object' && typeof v === 'object') {
+      if (JSON.stringify(u) !== JSON.stringify(v)) return false
+      continue
+    }
+    return false
+  }
+  return true
+}
+
 function persistedPayloadFromSession(
   session: SessionSnapshot,
   slice: SessionSlice,
@@ -6325,13 +6355,26 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
         if (!hasPersistableSessionState(session, slice)) return null
         return persistedMetaFromSession(session, slice)
       })
-      .filter(Boolean)
+      .filter((row): row is PersistedSessionMetaPayload => row !== null)
     const startedAt = performance.now()
-    const res = await api.sessionIndexSave(rows)
+    // Every turn saved all ~3,600 rows (20 MB of sub-agent tasks, mostly)
+    // through main; send only the rows that changed since the last save.
+    const sent = indexRowsSent
+    indexRowsSent = null // until this save lands
+    let res: { ok: boolean; error?: string; missing?: string[] } | undefined
+    if (sent && api.sessionIndexPatch) {
+      const changed = rows.filter((row) => !sameIndexRow(sent.get(row.id), row))
+      res = await api.sessionIndexPatch({ rows: changed, keep: rows.map((row) => row.id) })
+      // Main no longer holds a row this save meant to keep: send them all.
+      if (res?.ok && res.missing?.length) res = await api.sessionIndexSave(rows)
+    } else {
+      res = await api.sessionIndexSave(rows)
+    }
     const durationMs = performance.now() - startedAt
     if (!res?.ok) {
       throw new Error(res?.error ?? 'session index save failed')
     }
+    indexRowsSent = new Map(rows.map((row) => [row.id, row]))
     if (durationMs > 100) {
       console.debug(
         `[persistence] renderer index save request took ${Math.round(durationMs)}ms`,

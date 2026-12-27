@@ -100,6 +100,49 @@ try {
   const merged = JSON.parse(fs.readFileSync(path.join(sessionsDir, '_index.json'), 'utf8'))
   check('an index written by another process is not lost', merged.sessions.some((r) => r.id === 'session-written-elsewhere'))
 
+  // The session index of a long-lived install: ~3,600 rows, ~18 MB, nearly
+  // all of it sub-agent tasks. Each session save rewrites it, and each turn
+  // also saves it from the renderer.
+  if (typeof persistence.patchSessionIndex === 'function') {
+    const many = Array.from({ length: 3600 }, (_, i) => ({
+      ...rows[0], id: `idx-${i}`, title: `t${i}`, updatedAt: 10_000 + (i % 1000),
+      task: 'y'.repeat(i % 100 === 0 ? 50_000 : i % 10 === 0 ? 18_000 : 3_000),
+    }))
+    await persistence.saveSessionIndex(many)
+    const small = { ...big, id: 'idx-5', title: 'small', slice: { messages: [], toolCalls: {} } }
+    await persistence.saveSession(small)
+    const upsertStall = await measure('index upsert on a session save', () => persistence.saveSession({ ...small, title: 'small 2' }))
+    const readIndex = () => JSON.parse(fs.readFileSync(path.join(sessionsDir, '_index.json'), 'utf8')).sessions
+    const before = readIndex()
+    const keep = before.map((r) => r.id).filter((id) => id !== 'idx-9')
+    const changed = { ...before.find((r) => r.id === 'idx-7'), title: 'patched' }
+    let res
+    const patchStall = await measure('index patch of one row', async () => {
+      res = await persistence.patchSessionIndex([changed], keep)
+    })
+    check('main thread never stalls 10 ms or more on an index upsert', upsertStall < 10, `${Math.round(upsertStall)} ms`)
+    check('main thread never stalls 10 ms or more on an index patch', patchStall < 10, `${Math.round(patchStall)} ms`)
+    const expected = keep
+      .map((id) => (id === 'idx-7' ? changed : before.find((r) => r.id === id)))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+    check('a patch writes the index a save of every row writes', JSON.stringify(readIndex()) === JSON.stringify(expected))
+    check('a patch with every kept row reports none missing', res.missing.length === 0)
+    const unchanged = fs.readFileSync(path.join(sessionsDir, '_index.json'), 'utf8')
+    const gone = await persistence.patchSessionIndex([], [...keep, 'idx-not-here'])
+    check('a kept id with no row is reported and nothing is written',
+      gone.missing.join() === 'idx-not-here' && fs.readFileSync(path.join(sessionsDir, '_index.json'), 'utf8') === unchanged)
+    // Another process rewrote the index: the worker's copy is stale, and the
+    // next write must still hold every row of the file main re-reads.
+    const ext = readIndex().map((r) => (r.id === 'idx-3' ? { ...r, title: 'written elsewhere' } : r))
+    await new Promise((r) => setTimeout(r, 20))
+    fs.writeFileSync(path.join(sessionsDir, '_index.json'), JSON.stringify({ version: 1, updatedAt: 1, sessions: ext }))
+    await persistence.patchSessionIndex([{ ...changed, title: 'patched again' }], ext.map((r) => r.id))
+    const afterExt = readIndex()
+    check('after an outside write a patch keeps that write and its own',
+      afterExt.find((r) => r.id === 'idx-3')?.title === 'written elsewhere' &&
+        afterExt.find((r) => r.id === 'idx-7')?.title === 'patched again' && afterExt.length === ext.length)
+  }
+
   if (typeof persistence.flushPersistenceWrites === 'function') {
     const pending = persistence.saveSession({ ...big, title: 'flushed' })
     await persistence.flushPersistenceWrites(5000)
