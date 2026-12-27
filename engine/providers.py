@@ -816,9 +816,10 @@ MODEL_PRICING_PER_M: dict[str, tuple[float, float, float] | tuple[float, float, 
     "claude-opus-4-7": (5.0, 25.0, 0.50),
     "claude-opus-4-6": (5.0, 25.0, 0.50),
     "claude-opus-4-5": (15.0, 75.0, 1.50),
-    # Sonnet 5.5 carries Sonnet 5's exact prices: $2/$10, cache read $0.20
-    # (0.1x input), 5m cache write $2.50, 1h write $4.
-    "claude-sonnet-5-5": (2.0, 10.0, 0.20, 2.5),
+    # Sonnet 5.5 has Sonnet 5's $2/$10 but reads the cache at 0.05x input
+    # ($0.10), not 0.1x; this row said $0.20 until 2026-12-27. 5m cache
+    # write $2.50, 1h write $4.
+    "claude-sonnet-5-5": (2.0, 10.0, 0.10, 2.5),
     # CORRECTION (2026-09-29): this row said (3.0, 15.0, 0.30), which is
     # Sonnet 4.6's tier, not Sonnet 5's. Sonnet 5 has always been $2/$10
     # with $0.20 cache reads, so the cost meter over-reported every Sonnet 5
@@ -833,7 +834,11 @@ MODEL_PRICING_PER_M: dict[str, tuple[float, float, float] | tuple[float, float, 
     "claude-haiku-4-5": (1.0, 5.0, 0.10),
     # OpenAI Responses API. GPT-5.6 (Sol/Terra/Luna): cache_read is 10% of
     # input; cache_write defaults to 1.25× input (OpenAI's stated markup).
-    # Sol output is $30/M — double GPT-5.5's $15 — so don't copy 5.5's tuple.
+    # The 5.4, 5.5, 5.6 Terra and 5.6 Luna rows were corrected against the
+    # pricing page on 2026-12-27; 5.5 output is $30, the same as 5.6 Sol's,
+    # not $15, and 5.4 Pro has no cached rate. All of these but 5.4 Mini also
+    # bill more above 272K, which is not modelled: a long-prompt card would
+    # move their compaction point too.
     # GPT-6 Astra publishes cached input ($1) and cache writes ($12.50)
     # explicitly rather than leaving them to the 0.1x / 1.25x defaults.
     # GPT-6.2 Astra (2026-11-17) is 20% cheaper with cached input at 0.05x;
@@ -852,12 +857,12 @@ MODEL_PRICING_PER_M: dict[str, tuple[float, float, float] | tuple[float, float, 
     "gpt-6.1-terra": (1.0, 5.0, 0.05, 1.25),
     "gpt-6-luna": (0.10, 0.50, 0.01, 0.125),
     "gpt-5.6-sol": (5.0, 30.0, 0.50),
-    "gpt-5.6-terra": (2.5, 15.0, 0.25),
-    "gpt-5.6-luna": (1.0, 6.0, 0.10),
-    "gpt-5.5": (5.0, 15.0, 0.50),
-    "gpt-5.4": (3.0, 12.0, 0.30),
-    "gpt-5.4-pro": (5.0, 20.0, 0.50),
-    "gpt-5.4-mini": (0.30, 1.20, 0.03),
+    "gpt-5.6-terra": (2.0, 12.0, 0.20),
+    "gpt-5.6-luna": (0.20, 1.20, 0.02),
+    "gpt-5.5": (5.0, 30.0, 0.50),
+    "gpt-5.4": (2.5, 15.0, 0.25),
+    "gpt-5.4-pro": (30.0, 180.0, 30.0),
+    "gpt-5.4-mini": (0.75, 4.50, 0.075),
     # Fireworks
     "deepseek-v4p1-flash": (0.30, 1.20, 0.006),
     # Kimi K3.1 Pro (2026-11-04) is cheaper than K3 (fireworks.ai blog).

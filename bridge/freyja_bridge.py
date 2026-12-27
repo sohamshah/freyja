@@ -3175,7 +3175,7 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "contextWindow": 1_050_000,
         "thinking": True,
         "envVar": "OPENAI_API_KEY",
-        "description": "Higher-compute GPT-5.4 tier. Same family as GPT-5.4 with more reasoning headroom; $5/$20 per MTok.",
+        "description": "Higher-compute GPT-5.4 tier. Same family as GPT-5.4 with more reasoning headroom; $30/$180 per MTok, no cached rate.",
     },
     {
         "id": "gpt-5.4-mini",
