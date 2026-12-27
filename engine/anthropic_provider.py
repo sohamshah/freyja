@@ -156,9 +156,9 @@ ALWAYS_THINKING_MODELS = {
 # THINKING_BINDING_BETA header. Probed 2026-11-17 on Fable 5.2: an edited
 # system prompt gave the 400 without it and a `thinking_dropped` entry in
 # `input_transformations` with it. Opus 5.6 and Sonnet 5.6 did the same
-# (2026-12-27). Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.1 run the same check only for accounts created on or after
-# 2026-08-31, and sending the field would opt this older account in, so
-# they are left out on purpose.
+# (2026-12-27). Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.1 run the same
+# check only for accounts created on or after 2026-08-31, and sending the
+# field would opt this older account in, so they are left out on purpose.
 THINKING_BINDING_DROP_MODELS = {
     "claude-opus-5-6",
     "claude-sonnet-5-6",
