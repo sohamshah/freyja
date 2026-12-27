@@ -108,7 +108,7 @@ Copy `.env.example` to `.env` and fill in what you need.
 | Variable | Provider | Notes |
 |---|---|---|
 | `ANTHROPIC_API_KEY` | Anthropic | Claude Fable / Opus / Sonnet / Haiku |
-| `OPENAI_API_KEY` | OpenAI | GPT-6 and GPT-5.x families; also `generate_image` on GPT Image |
+| `OPENAI_API_KEY` | OpenAI | GPT-6 and GPT-5.x families; also `generate_image` on GPT Image (the default) and `generate_svg` on GPT Image |
 | `CEREBRAS_API_KEY` | Cerebras | No catalog model at present: Cerebras archived `zai-glm-4.7` (Oct 2026). The provider stays for when one is added. |
 | `FIREWORKS_API_KEY` | Fireworks | Kimi K3, DeepSeek V4.1 Flash, MiniMax M3, GLM 5.3 (`glm-5.3-fireworks`, `glm-5.3-flash-fireworks`) |
 | `ZAI_API_KEY` | Z.ai (first-party) | `glm-5.3` — the default model for new sessions (override with `FREYJA_MODEL`) — and `glm-5.3-flash`. Optional `ZAI_BASE_URL` switches to the GLM Coding Plan endpoint. |
@@ -118,14 +118,16 @@ ids run the same weights on Fireworks with a separate key and quota pool, and
 each route is the other's first fallback. Reasoning is mandatory on all four
 (ladder `low`/`high`/`max`, no off). `glm-5.3-flash` is natively multimodal
 (image input); plain `glm-5.3` is text-only.
-| `GEMINI_API_KEY` | Google | Gemini 4 Argon and the 3.x line (2.5 access is limited to projects that used it before); also required for the `analyze_video` tool |
+| `GEMINI_API_KEY` | Google | Gemini 4 Argon and the 3.x line (2.5 access is limited to projects that used it before); also required for the `analyze_video` tool and for `generate_image` on Nano Banana |
 
 ### Tools
 
 | Variable | Used by | Notes |
 |---|---|---|
 | `PARALLEL_API_KEY` | `web_search`, `web_fetch`, `web_research` | Required for all web/search tools |
-| `QUIVER_API_KEY` | `generate_svg` | Quiver AI Arrow renderer for high-fidelity SVG generation |
+| `QUIVER_API_KEY` | `generate_svg` | Quiver Arrow 2.5: creates, edits, animates and vectorizes SVG |
+| `GROK_API_KEY` | `twitter_search`, `generate_image` | xAI key (starts with `xai-`). Adds Grok Imagine Image 2.0 |
+| `META_API_KEY` | `generate_image` | Optional. Adds Muse Image 2, the cheapest image model at $0.01 an image. The team needs billing set up at dev.meta.ai |
 
 ### Slack gateway
 
@@ -146,7 +148,7 @@ See [Slack gateway setup](#slack-gateway) below for the guided wizard.
 | `FREYJA_GATEWAY_PERMISSION_AUTO` | `low` | Auto-approval tier for chat-gateway (Slack) sessions. A step above it waits for the owner's Approve on a Slack card that shows the exact tool call, and no answer within `FREYJA_PERMISSION_TIMEOUT_SEC` is a deny. A higher tier is an opt-out, and the gateway logs a warning at start. A turn that holds anyone else's messages auto-approves `low` only, and a protected-path write always asks. See `docs/SLACK-GATEWAY.md` section 15. |
 | `FREYJA_DEBUG_LOG` | `0` | Set to `1` to journal every bridge event to `~/.freyja/bridge-events.jsonl` for debugging. Rows are redacted and the file is owner-only; it rolls over at 100 MB and keeps one previous file |
 | `FREYJA_COMPUTER_ENABLED` | `0` | Set to `1` to enable computer-use tools |
-| `FREYJA_IMAGE_MODEL` | `gpt-image-2.5-sunburst` | Default for `generate_image`; a call's `model` overrides it. Use Sunburst for precise edits, `gpt-image-2.5-flare` for fast everyday generation, or `gemini-nano-banana-2.1` (Google's Nano Banana 2.1, needs `GEMINI_API_KEY`). |
+| `FREYJA_IMAGE_MODEL` | `gpt-image-2.6-sunburst` | Default for `generate_image`; a call's `model` overrides it. Also `gpt-image-2.6-flare` (faster), `gemini-nano-banana-3` (4K, 8K and upscaling), `muse-image-2.0` (cheapest) and `grok-imagine-image-2.0`. The older `gpt-image-2.5-*`, `gpt-image-2` and `gemini-nano-banana-2.1` ids still work. |
 | `FREYJA_FRAME_DUMP` | `0` | Set to `1` to write every computer-use frame to disk for debugging. Off by default because the frames are screenshots of your screen |
 | `FREYJA_FRAME_DUMP_DIR` | `~/.freyja/last-frames` | Directory for frame dumps. Each session keeps its newest 20 frames, and `latest.jpg` is the last frame of any session. Frames of earlier sessions are not removed |
 | `FREYJA_HEADLESS` | `0` | Run bridge without Electron UI |
@@ -442,7 +444,7 @@ uv run python -m bridge.freyja_bridge
 | `freyja_native` missing in dev | Run `uv run maturin develop --release` inside `native/freyja_native/` |
 | Computer-use permissions fail | Grant Screen Recording, Accessibility, Input Monitoring (and Full Disk Access for paths outside `~/`) to `/Applications/Freyja.app`, then restart. If grants vanish after each rebuild, run `npm run setup-signing-cert` — `npm run rebuild` needs the `Freyja Dev` self-signed identity for TCC to persist. Reset with `tccutil reset All co.freyja.desktop`. |
 | `web_search` / `web_fetch` fail | Set `PARALLEL_API_KEY` in `.env` |
-| `generate_svg` returns auth error | Set `QUIVER_API_KEY` in `.env`. Check your Quiver API credits at quiverlabs.ai. |
+| `generate_svg` returns auth error | Set `QUIVER_API_KEY` in `.env`. Check your credits at platform.quiver.ai/billing. Without Quiver, `model=gpt-image-2.6-sunburst` creates SVG on the OpenAI key. |
 | Context grows large with screenshots | Use the dashboard image-policy view; provider requests auto-prune old tool-result images after the most recent few frames |
 | Slack gateway not responding | Run `freyja gateway status` and `freyja gateway logs`. Verify `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN` are set in `~/.freyja/.env`. |
 | Adding a new model | See `docs/ADDING-A-MODEL.md` — there are 13+ codepoints that need matching updates |

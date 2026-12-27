@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import io
 import json
 from email import policy
 from email.parser import BytesParser
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from openai import AsyncOpenAI
+from PIL import Image
 
 import bridge.tools.image_generation_tool as image_generation_tool
 from bridge.freyja_bridge import _tool_content_preview_and_images
@@ -227,9 +229,17 @@ def test_generate_image_schema_agrees_with_the_validator() -> None:
     properties = definition.parameters["properties"]
 
     assert image_generation_tool.DEFAULT_IMAGE_MODEL in image_generation_tool.SUPPORTED_MODELS
-    assert set(properties["model"]["enum"]) == image_generation_tool.SUPPORTED_MODELS
+    # The schema offers the current model of each line; older ids still run.
+    assert set(properties["model"]["enum"]) < image_generation_tool.SUPPORTED_MODELS
     assert "model" not in definition.parameters["required"]
-    assert set(properties["quality"]["enum"]) == image_generation_tool.SUPPORTED_QUALITIES
+    for name, allowed in (
+        ("quality", image_generation_tool.SUPPORTED_QUALITIES),
+        ("output_format", image_generation_tool.SUPPORTED_FORMATS),
+        ("background", image_generation_tool.SUPPORTED_BACKGROUNDS),
+        ("complexity", image_generation_tool.SUPPORTED_COMPLEXITY),
+        ("upscale_to", image_generation_tool.SUPPORTED_UPSCALES),
+    ):
+        assert set(properties[name]["enum"]) == allowed, name
     assert "enum" not in properties["size"]  # free-form WIDTHxHEIGHT
     assert "input_fidelity" not in properties
 
@@ -311,29 +321,28 @@ async def test_edits_never_send_input_fidelity() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "size",
+    ("size", "sent"),
     [
-        "auto",
-        "1024x1024",
-        "1536x1024",
-        "1024x1536",
-        "1536x864",
-        "1024x640",
-        "1536x512",
-        "512x1536",
-        "2048x2048",
-        "3840x2160",
-        "2160x3840",
+        (None, "auto"),
+        ("auto", "auto"),
+        ("1024x640", "1024x640"),
+        ("1536x512", "1536x512"),
+        ("3840x2160", "3840x2160"),
+        ("2160x3840", "2160x3840"),
+        # Ratios become the sizes OpenAI's guide recommends.
+        ("1:1", "1024x1024"),
+        ("3:2", "1536x1024"),
+        ("9:16", "864x1536"),
     ],
 )
-async def test_modern_models_accept_standard_and_custom_sizes(size) -> None:
+async def test_modern_models_accept_ratios_and_custom_sizes(size, sent) -> None:
     fake = FakeClient()
     tool = GenerateImageTool(client_factory=lambda _key: fake)
 
     result = await tool.execute("valid-size", {"prompt": "anything", "model": MODEL_2, "size": size})
 
     assert not result.is_error
-    assert fake.images.generate_kwargs["size"] == size
+    assert fake.images.generate_kwargs["size"] == sent
 
 
 @pytest.mark.asyncio
@@ -350,6 +359,7 @@ async def test_modern_models_accept_standard_and_custom_sizes(size) -> None:
         "-1024x1024",
         "1024",
         "1024x1024x1024",
+        "4:1",  # A ratio GPT Image cannot draw.
         "1024.0x1024",
         "１０２４x１０２４",
         "1000000000000000x1024",
@@ -619,3 +629,163 @@ async def test_sdk_edit_serializes_files_mask_and_model_options(
     assert fields == expected
     assert set(parts) == set(expected) | {"image[]", "mask"}
     assert result.content[1].media_type == f"image/{output_format}"
+
+
+# ── GIF, markup, masks, edit state, tags ────────────────────────────────
+
+
+def _png(size=(8, 8), color="red", mode="RGB") -> str:
+    buffer = io.BytesIO()
+    Image.new(mode, size, color).save(buffer, format="PNG")
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+@pytest.mark.asyncio
+async def test_gif_sends_its_frames_and_only_a_2_6_model_takes_it(sdk_client) -> None:
+    client, requests = sdk_client
+    tool = GenerateImageTool(client_factory=lambda _key: client)
+    arguments = {
+        "prompt": "a boat bobs once",
+        "output_format": "gif",
+        "size": "1:1",
+        "frame_count": 6,
+        "frame_duration_ms": 150,
+        "output_compression": 50,
+    }
+
+    result = await tool.execute("gif", arguments)
+    assert not result.is_error, result.content
+    body = json.loads(requests[0].content)
+    assert (body["output_format"], body["frame_count"], body["frame_duration_ms"]) == ("gif", 6, 150)
+    assert body["size"] == "512x512"
+    assert "output_compression" not in body
+    assert result.content[1].media_type == "image/gif"
+
+    refused = await tool.execute("gif", {**arguments, "model": MODEL_2_5})
+    assert refused.is_error and "gpt-image-2.6" in refused.content
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_markup_travels_as_its_own_file(sdk_client) -> None:
+    client, requests = sdk_client
+    tool = GenerateImageTool(client_factory=lambda _key: client)
+
+    result = await tool.execute(
+        "markup",
+        {
+            "prompt": "recolor the circled vase",
+            "complexity": "low",
+            "input_images": [_inline_png()],
+            "markup_image": _inline_png("overlay"),
+        },
+    )
+
+    assert not result.is_error, result.content
+    assert requests[0].url.path == "/v1/images/edits"
+    parts = _multipart_parts(requests[0])
+    assert parts["markup"].get_filename() == "overlay.png"
+    assert parts["image[]"].get_filename() == "source.png"
+    assert parts["complexity"].get_content().strip() == "low"
+    assert "mask" not in parts
+
+
+@pytest.mark.asyncio
+async def test_a_black_and_white_mask_becomes_openais_transparent_one() -> None:
+    fake = FakeClient()
+    tool = GenerateImageTool(client_factory=lambda _key: fake)
+    mask = Image.new("L", (8, 8), 0)
+    mask.putpixel((3, 3), 255)
+    buffer = io.BytesIO()
+    mask.save(buffer, format="PNG")
+    arguments = {
+        "prompt": "x",
+        "input_images": [{"dataBase64": _png()}],
+        "mask_image": {"dataBase64": base64.b64encode(buffer.getvalue()).decode("ascii")},
+    }
+
+    result = await tool.execute("mask", arguments)
+    assert not result.is_error, result.content
+    with Image.open(io.BytesIO(fake.images.edit_kwargs["mask"][1])) as sent:
+        alpha = sent.getchannel("A")
+        assert alpha.getpixel((3, 3)) == 0  # editable
+        assert alpha.getpixel((0, 0)) == 255  # kept
+
+    # Same mask, other dimensions: refused here, not by a paid call.
+    arguments["input_images"] = [{"dataBase64": _png((16, 8))}]
+    result = await tool.execute("mask", arguments)
+    assert result.is_error and "must match" in result.content
+
+
+class StatefulImages(FakeImages):
+    """Answers with edit state, as GPT Image 2.6 does; can refuse a stale one."""
+
+    def __init__(self, refuse=False) -> None:
+        super().__init__()
+        self.refuse = refuse
+        self.sent_states = []
+
+    async def generate(self, **kwargs):
+        return SimpleNamespace(data=[SimpleNamespace(b64_json=_png(), encrypted_edit_state="s1")])
+
+    async def edit(self, **kwargs):
+        state = (kwargs.get("extra_body") or kwargs).get("encrypted_edit_state")
+        self.sent_states.append(state)
+        if state and self.refuse:
+            error = RuntimeError("stale")
+            error.code = "invalid_image_edit_state"
+            raise error
+        return SimpleNamespace(data=[SimpleNamespace(b64_json=_png(), encrypted_edit_state="s2")])
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_edit_carries_the_edit_state_of_that_very_output(tmp_path) -> None:
+    """The state only fits the unchanged output it came with, whether the agent names it by ref or by its saved file. A refused state costs the edit nothing."""
+    images = StatefulImages()
+    tool = GenerateImageTool(
+        client_factory=lambda _key: SimpleNamespace(images=images), image_store=SessionImageStore()
+    )
+    saved = tmp_path / "mug.png"
+    await tool.execute("first", {"prompt": "a mug", "save_path": str(saved)})
+
+    edit = {"prompt": "change only the table"}
+    await tool.execute("by-ref", {**edit, "use_latest_generated_image": True})
+    await tool.execute("by-path", {**edit, "input_images": [{"path": str(saved)}]})
+    await tool.execute("other", {**edit, "input_images": [{"dataBase64": _png(color="blue")}]})
+    await tool.execute("old-model", {**edit, "input_images": [{"path": str(saved)}], "model": MODEL_2_5})
+    assert images.sent_states[0] == "s1"
+    assert images.sent_states[1] in {"s1", "s2"}
+    assert images.sent_states[2:] == [None, None]
+
+    images.refuse = True
+    images.sent_states.clear()
+    result = await tool.execute("stale", {**edit, "input_images": [{"path": str(saved)}]})
+    assert not result.is_error, result.content
+    assert images.sent_states[-1] is None and len(images.sent_states) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_svg_input_is_refused_with_the_way_out() -> None:
+    fake = FakeClient()
+    store = SessionImageStore()
+    store.add_base64(
+        base64.b64encode(b"<svg/>").decode(), "image/svg+xml", aliases=("latest_generated_image",)
+    )
+    tool = GenerateImageTool(client_factory=lambda _key: fake, image_store=store)
+
+    result = await tool.execute("svg", {"prompt": "x", "use_latest_generated_image": True})
+
+    assert result.is_error and "generate_svg" in result.content
+    assert fake.images.kwargs is None
+
+
+@pytest.mark.asyncio
+async def test_save_path_extension_picks_the_format(tmp_path) -> None:
+    fake = FakeClient()
+    tool = GenerateImageTool(client_factory=lambda _key: fake)
+
+    await tool.execute("jpg", {"prompt": "x", "save_path": str(tmp_path / "hero.jpg")})
+    assert _fake_request_body(fake.images.kwargs)["output_format"] == "jpeg"
+
+    result = await tool.execute("svg", {"prompt": "x", "save_path": str(tmp_path / "logo.svg")})
+    assert result.is_error and "generate_svg" in result.content

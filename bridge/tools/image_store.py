@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 
 
@@ -24,6 +26,10 @@ def strip_data_url(data: str) -> str:
     return raw.strip()
 
 
+#: How many edit states a session keeps. Each one is about 2 MB of text.
+_MAX_EDIT_STATES = 8
+
+
 class SessionImageStore:
     """Session-local image refs used by image generation/edit tools.
 
@@ -36,6 +42,21 @@ class SessionImageStore:
         self._next = 0
         self._assets: dict[str, ImageAsset] = {}
         self._aliases: dict[str, str] = {}
+        self._edit_states: OrderedDict[str, str] = OrderedDict()
+
+    def remember_edit_state(self, data_base64: str, state: str) -> None:
+        """Keep a provider's opaque edit state for one output, found again by
+        the image's bytes, so a ref, an alias or the saved file all match."""
+        self._edit_states[self._digest(data_base64)] = state
+        while len(self._edit_states) > _MAX_EDIT_STATES:
+            self._edit_states.popitem(last=False)
+
+    def edit_state(self, data_base64: str) -> str | None:
+        return self._edit_states.get(self._digest(data_base64))
+
+    @staticmethod
+    def _digest(data_base64: str) -> str:
+        return hashlib.sha256(base64.b64decode(strip_data_url(data_base64))).hexdigest()
 
     def add_base64(
         self,

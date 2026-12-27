@@ -663,10 +663,8 @@ class GoogleProvider:
                 raw = base64.b64decode(block.data)
             except Exception:  # noqa: BLE001
                 return None
-            return gtypes.FunctionResponseBlob(
-                mime_type=block.media_type or "image/png",
-                data=raw,
-            )
+            raw, media_type = _still_for_gemini(raw, block.media_type or "image/png")
+            return gtypes.FunctionResponseBlob(mime_type=media_type, data=raw)
         # URL-source ImageBlocks would need a Files API upload first to
         # become file_data. Out of scope for view_image's standard path
         # (which always loads bytes locally before constructing the
@@ -891,9 +889,8 @@ class GoogleProvider:
                         raw = base64.b64decode(block.data)
                     except Exception:  # noqa: BLE001
                         continue
-                    parts.append(
-                        gtypes.Part.from_bytes(data=raw, mime_type=block.media_type)
-                    )
+                    raw, media_type = _still_for_gemini(raw, block.media_type)
+                    parts.append(gtypes.Part.from_bytes(data=raw, mime_type=media_type))
             elif isinstance(block, DocumentBlock):
                 if block.source_type == "url" and block.url:
                     parts.append(
@@ -1243,6 +1240,24 @@ class GoogleProvider:
         if isinstance(status, int) and status >= 500:
             return ProviderError(message, status=status, retryable=True)
         return ProviderError(message, status=status, retryable=False)
+
+
+def _still_for_gemini(raw: bytes, media_type: str) -> tuple[bytes, str]:
+    """A GIF as its first frame in PNG. Gemini reads PNG, JPEG, WebP, HEIC and
+    HEIF; generate_image and view_image can both put a GIF in a transcript."""
+    if media_type != "image/gif":
+        return raw, media_type
+    import io  # noqa: PLC0415
+
+    from PIL import Image  # noqa: PLC0415
+
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            buffer = io.BytesIO()
+            image.convert("RGBA").save(buffer, format="PNG")
+    except Exception:  # noqa: BLE001
+        return raw, media_type
+    return buffer.getvalue(), "image/png"
 
 
 def _content_blocks_to_text(content: str | list[ContentBlock]) -> str:
