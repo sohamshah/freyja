@@ -133,8 +133,8 @@ Current families:
 
 | Family | Models in bridge catalog | Env var |
 |---|---|---|
-| Anthropic | `claude-fable-5-1`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-4-5` and the earlier 4.x line | `ANTHROPIC_API_KEY` |
-| OpenAI | `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6-luna`, the GPT-5.6 and 5.4/5.5 families | `OPENAI_API_KEY` |
+| Anthropic | `claude-fable-5-2` (and its `-fast` tier), `claude-opus-5-6`, `claude-opus-5-5`, `claude-sonnet-5-6`, `claude-sonnet-5-5`, `claude-haiku-5-5`, the earlier 5.x and 4.x lines. Defaults use the 5.5 pair: the 5.6 pair declines research the 5.5 pair answers | `ANTHROPIC_API_KEY` |
+| OpenAI | `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-astra`, `gpt-6-luna`, the GPT-5.6 and 5.4/5.5 families | `OPENAI_API_KEY` |
 | Cerebras | none at present (`zai-glm-4.7` was archived) | `CEREBRAS_API_KEY` |
 | Fireworks | `kimi-k3`, `deepseek-v4p1-flash`, `minimax-m3`, `glm-5.3-fireworks` | `FIREWORKS_API_KEY` |
 | Google | `gemini-4-argon`, `gemini-3.8-flash` and the 3.x line | `GEMINI_API_KEY` |
@@ -287,7 +287,7 @@ Agent types are declared in `bridge/tools/agent_types.py`:
 | `explore` | `claude-sonnet-5-5` | web/file/bash subset | deep research |
 | `explore-fast` | random `gpt-6-luna`, `glm-5.3-flash-fireworks`, or `gemini-3.5-flash-lite` | quick web/file subset | fast breadth lookups |
 | `code` | parent model | file/bash/search subset | isolated code edits |
-| `verify` | `gpt-5.5` | read/search/bash subset | QA/verification |
+| `verify` | `gpt-6.2-sol` | read/search/bash subset | QA/verification |
 
 Child agents cannot recursively spawn further sub-agents. They get a filtered tool registry, their own provider/model/thinking config, a child system prompt, and a first-class session ID. Their streaming events route to their own archived renderer slice.
 
