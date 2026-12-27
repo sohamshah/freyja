@@ -2877,6 +2877,16 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "description": "Mythos-class model made safe for general use. Most capable widely-released Claude; state-of-the-art on long-horizon agentic and knowledge work. Adaptive thinking (always on), 128k output. Premium $10/$50 per MTok.",
     },
     {
+        "id": "claude-opus-5-6",
+        "family": "anthropic",
+        "label": "Claude Opus 5.6",
+        "tier": "max",
+        "contextWindow": 1_000_000,
+        "thinking": True,
+        "envVar": "ANTHROPIC_API_KEY",
+        "description": "Newest Opus (Dec 21, 2026) for long-running agentic coding and knowledge work, at Opus 5.5's $4/$20 per MTok (cache reads $0.20). Artificial Analysis index 65 at max, the top score there on Dec 27, 2026; 62 at xhigh, 61 high, 59 medium (its default) and low. ~120 tok/s; the first answer token takes ~10 s at medium and over 2 min at max. Thinking is always on, and its summary shows only once a stretch of thinking ends, so long thinks look quiet. Declines more biology, cryptography and LLM-development requests than 5.5; Freyja has Opus 5.5, then 4.8, answer those. No fast mode. Needs an org with 30-day data retention. 1M ctx, 128k output, knowledge to Oct 2026.",
+    },
+    {
         "id": "claude-opus-5-5",
         "family": "anthropic",
         "label": "Claude Opus 5.5",
@@ -2884,7 +2894,7 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "contextWindow": 1_000_000,
         "thinking": True,
         "envVar": "ANTHROPIC_API_KEY",
-        "description": "Latest Opus (Sep 2026). Long-running agentic coding and knowledge work, and cheaper than 4.8 at $4/$20 per MTok with cache reads at 0.05x input. Adaptive thinking is always on and cannot be disabled; 1M ctx, 128k output. Forced tool choice 400s, so structured-output calls fall back to auto.",
+        "description": "Previous Opus (Sep 2026), succeeded by Opus 5.6 at the same price. Long-running agentic coding and knowledge work, and cheaper than 4.8 at $4/$20 per MTok with cache reads at 0.05x input. Adaptive thinking is always on and cannot be disabled; 1M ctx, 128k output. Forced tool choice 400s, so structured-output calls fall back to auto.",
     },
     {
         "id": "claude-opus-5-5-fast",
@@ -2904,7 +2914,7 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "contextWindow": 1_000_000,
         "thinking": True,
         "envVar": "ANTHROPIC_API_KEY",
-        "description": "Latest Opus. Long-horizon coding, mid-conversation system messages, ~4x fewer code flaws than 4.7. Adaptive thinking, 128k output.",
+        "description": "Opus from before 5.5. Long-horizon coding, mid-conversation system messages, ~4x fewer code flaws than 4.7. Adaptive thinking, 128k output.",
     },
     {
         "id": "claude-opus-4-7",
@@ -2927,6 +2937,16 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "description": "Previous-gen Opus. Deep reasoning with extended thinking.",
     },
     {
+        "id": "claude-sonnet-5-6",
+        "family": "anthropic",
+        "label": "Claude Sonnet 5.6",
+        "tier": "balanced",
+        "contextWindow": 1_000_000,
+        "thinking": True,
+        "envVar": "ANTHROPIC_API_KEY",
+        "description": "Newest Sonnet (Dec 21, 2026) for well-scoped coding, agent and office work, at $2/$10 per MTok (cache reads $0.10). Artificial Analysis index 59 at max, 57 xhigh, 54 high, 49 medium (its default), 46 low. ~160 tok/s; the first answer token takes ~8 s at medium. Unlike Sonnet 5.5, thinking cannot be turned off, so low is its cheapest setting, and thinking summaries show only once a stretch of thinking ends. Can decline more biology and cryptography requests than 5.5; Freyja has Sonnet 5.5, then 5, answer those. No fast mode. 1M ctx, 128k output, knowledge to Oct 2026.",
+    },
+    {
         "id": "claude-sonnet-5-5",
         "family": "anthropic",
         "label": "Claude Sonnet 5.5",
@@ -2934,7 +2954,7 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "contextWindow": 1_000_000,
         "thinking": True,
         "envVar": "ANTHROPIC_API_KEY",
-        "description": "Latest Sonnet (Sep 2026). Best speed/intelligence balance: 30%+ faster than Sonnet 5 at identical prices ($2/$10, cache reads $0.20). 1M ctx, 128k output. Thinking is adaptive; the 'none' rung maps to between_tools, which drops up-front thinking but keeps between-tool progress notes. Forced tool choice 400s. Default sub-agent model.",
+        "description": "Previous Sonnet (Sep 2026), succeeded by Sonnet 5.6 at the same price. 30%+ faster than Sonnet 5 at $2/$10 (cache reads $0.10). 1M ctx, 128k output. Thinking is adaptive; the 'none' rung maps to between_tools, which drops up-front thinking but keeps between-tool progress notes. Forced tool choice 400s. Default sub-agent model.",
     },
     {
         "id": "claude-sonnet-4-6",
@@ -2988,6 +3008,16 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
     },
     # ─── OpenAI (OPENAI_API_KEY) ───────────────────────────────────────
     {
+        "id": "gpt-6.3-astra",
+        "family": "openai",
+        "label": "GPT-6.3 Astra",
+        "tier": "max",
+        "contextWindow": 1_050_000,
+        "thinking": True,
+        "envVar": "OPENAI_API_KEY",
+        "description": "OpenAI's newest flagship (Dec 11, 2026) for complex coding, visual design and research, at GPT-6.2 Astra's $8/$40 per MTok ($0.40 cached, $10 cache write). Artificial Analysis index 61 at max, 59 xhigh, 58 high, 54 medium, 39 low. Slow: ~50 tok/s, and about 3 min to the first answer token at max (~3 s at medium). Effort low..max, no off or minimal rung. No ultrafast tier or pro mode. Prompts over 272k input bill 2x input and 1.5x output, so Freyja compacts before that. 1.05M ctx, 128k output, computer use, knowledge to May 2026.",
+    },
+    {
         "id": "gpt-6.2-astra",
         "family": "openai",
         "label": "GPT-6.2 Astra",
@@ -2995,7 +3025,7 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "contextWindow": 1_050_000,
         "thinking": True,
         "envVar": "OPENAI_API_KEY",
-        "description": "OpenAI's newest flagship (Nov 17, 2026) for the hardest professional work: reasoning, coding, computer use, research. $8/$40 per MTok ($0.40 cached), 20% under GPT-6 Astra. 1.05M ctx, 128k output. Effort low..max, no off or minimal rung. Prompts over 272k input bill 2x input and 1.5x output.",
+        "description": "GPT-6.2 flagship (Nov 17, 2026), succeeded by GPT-6.3 Astra at the same price, for the hardest professional work: reasoning, coding, computer use, research. $8/$40 per MTok ($0.40 cached), 20% under GPT-6 Astra. 1.05M ctx, 128k output. Effort low..max, no off or minimal rung. Prompts over 272k input bill 2x input and 1.5x output.",
     },
     {
         "id": "gpt-6.2-sol",
@@ -3095,7 +3125,7 @@ AVAILABLE_MODELS: list[dict[str, Any]] = [
         "contextWindow": 1_050_000,
         "thinking": True,
         "envVar": "OPENAI_API_KEY",
-        "description": "OpenAI's newest flagship (Sol). Best-in-class coding, reasoning, and computer use. 1.05M ctx.",
+        "description": "GPT-5.6 flagship, succeeded by the GPT-6 models. Coding, reasoning, and computer use. 1.05M ctx.",
     },
     {
         "id": "gpt-5.6-terra",
@@ -3389,6 +3419,12 @@ MODEL_REASONING_META: dict[str, dict[str, Any]] = {
     # default. Default is "medium" because that is the model's own API
     # default and it thinks more per turn than Opus 5 at the same level,
     # so medium here is roughly parity with high on the older Opus tiers.
+    # Opus 5.6 has the same ladder and default (probed 2026-12-27).
+    "claude-opus-5-6": {
+        "reasoningMode": "required",
+        "reasoningLevels": ["low", "medium", "high", "xhigh", "max"],
+        "reasoningDefault": "medium",
+    },
     "claude-opus-5-5": {
         "reasoningMode": "required",
         "reasoningLevels": ["low", "medium", "high", "xhigh", "max"],
@@ -3413,6 +3449,13 @@ MODEL_REASONING_META: dict[str, dict[str, Any]] = {
         "reasoningMode": "effort",
         "reasoningLevels": ["none", "low", "medium", "high", "max"],
         "reasoningDefault": "max",
+    },
+    # Sonnet 5.6 has no "none" rung: it answers 400 to the between_tools
+    # that Sonnet 5.5's "none" sends. Its API default is medium, not high.
+    "claude-sonnet-5-6": {
+        "reasoningMode": "required",
+        "reasoningLevels": ["low", "medium", "high", "xhigh", "max"],
+        "reasoningDefault": "medium",
     },
     # Sonnet 5.5 keeps a "none" rung, unlike Opus 5.5 — but "none" here
     # means `thinking: {"type": "between_tools"}`, not an omitted thinking
@@ -3457,7 +3500,13 @@ MODEL_REASONING_META: dict[str, dict[str, Any]] = {
     },
     # Astra drops both the "none" and "minimal" rungs the 5.x family has;
     # reasoning.effort accepts only low/medium/high/xhigh/max. The 6.2 pair
-    # keeps that ladder (probed 2026-11-17; the API default is medium on both).
+    # keeps that ladder (probed 2026-11-17; the API default is medium on both),
+    # and so does GPT-6.3 Astra (probed 2026-12-27).
+    "gpt-6.3-astra": {
+        "reasoningMode": "required",
+        "reasoningLevels": ["low", "medium", "high", "xhigh", "max"],
+        "reasoningDefault": "high",
+    },
     "gpt-6.2-astra": {
         "reasoningMode": "required",
         "reasoningLevels": ["low", "medium", "high", "xhigh", "max"],

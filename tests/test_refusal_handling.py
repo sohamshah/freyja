@@ -39,7 +39,7 @@ from engine.anthropic_provider import (
     AnthropicConfig,
     AnthropicProvider,
     _model_wants_refusal_fallback,
-    _refusal_fallback_target,
+    _refusal_fallback_targets,
 )
 from engine.providers import APIUsage, ProviderError, ProviderResponse
 from engine.runner import _describe_refusal
@@ -151,7 +151,8 @@ def test_ensure_alternating_merge_never_yields_whitespace_only(monkeypatch):
 def test_each_model_falls_back_to_a_target_its_allow_list_has():
     """A target outside the model's allowed_fallback_models is a 400 on every
     request: Sonnet 5.5 shipped with claude-opus-4-8 and never answered.
-    Allow-lists from GET /v1/models/{model}, 2026-10-09. The match is by
+    Allow-lists from GET /v1/models/{model}, 2026-10-09 (the 5.6 pair:
+    2026-12-27). The match is by
     substring, so dated and `-fast` ids inherit their base model's target,
     and "claude-sonnet-5-5" must not catch the still-separate
     "claude-sonnet-5"."""
@@ -159,12 +160,15 @@ def test_each_model_falls_back_to_a_target_its_allow_list_has():
         "claude-fable-5": {"claude-opus-4-8", "claude-opus-5"},
         "claude-fable-5-1": {"claude-opus-4-8", "claude-opus-5"},
         "claude-mythos-5": {"claude-opus-4-8", "claude-opus-5"},
+        "claude-opus-5-6": {"claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"},
+        "claude-sonnet-5-6": {"claude-sonnet-5-5", "claude-sonnet-5"},
         "claude-opus-5-5": {"claude-opus-4-8", "claude-opus-5"},
         "claude-opus-5-5-fast": {"claude-opus-4-8", "claude-opus-5"},
         "claude-sonnet-5-5": {"claude-sonnet-5"},
     }
     for model, targets in allowed.items():
-        assert _refusal_fallback_target(model) in targets, model
+        chosen = _refusal_fallback_targets(model)
+        assert chosen and set(chosen) <= targets, model
     for model in ("claude-opus-4-8", "claude-sonnet-5", "claude-sonnet-4-6", ""):
         assert not _model_wants_refusal_fallback(model), model
 
@@ -174,6 +178,11 @@ def test_each_model_falls_back_to_a_target_its_allow_list_has():
     [
         ("claude-fable-5", None, [{"model": "claude-opus-4-8"}]),
         (
+            "claude-opus-5-6",
+            ThinkingConfig(enabled=True, effort="high"),
+            [{"model": "claude-opus-5-5"}, {"model": "claude-opus-4-8"}],
+        ),
+        (
             "claude-sonnet-5-5",
             ThinkingConfig(enabled=True, effort="high"),
             [{"model": "claude-sonnet-5"}],
@@ -181,7 +190,7 @@ def test_each_model_falls_back_to_a_target_its_allow_list_has():
         ("claude-sonnet-5-5", ThinkingConfig(enabled=False), None),
         ("claude-opus-4-8", None, None),
     ],
-    ids=["fable-5", "sonnet-5-5-thinking-on", "sonnet-5-5-thinking-off", "opus-4-8"],
+    ids=["fable-5", "opus-5-6", "sonnet-5-5-thinking-on", "sonnet-5-5-thinking-off", "opus-4-8"],
 )
 def test_build_request_fallbacks_follow_the_allow_list(monkeypatch, model, thinking, fallbacks):
     """Thinking off on Sonnet 5.5 is `between_tools`, which claude-sonnet-5
@@ -215,7 +224,7 @@ class _FallbackRefused(Exception):
 def test_a_refused_fallback_is_dropped_and_the_request_resent(monkeypatch):
     monkeypatch.setattr(anthropic_provider, "_REFUSED_FALLBACKS", {})
     # The target Sonnet 5.5 shipped with, which its allow-list lacks.
-    monkeypatch.setitem(REFUSAL_FALLBACK_TARGETS, "claude-sonnet-5-5", "claude-opus-4-8")
+    monkeypatch.setitem(REFUSAL_FALLBACK_TARGETS, "claude-sonnet-5-5", ("claude-opus-4-8",))
     hello = [Message(role="user", content="hello")]
     on = ThinkingConfig(enabled=True)
     p = _provider(monkeypatch, "claude-sonnet-5-5")

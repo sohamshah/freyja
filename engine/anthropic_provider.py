@@ -100,6 +100,8 @@ def _anthropic_image_block(
 # When adding a model see docs/ADDING-A-MODEL.md — these three sets +
 # `engine/types.py:_ADAPTIVE_THINKING_MODEL_IDS` must move together.
 ADAPTIVE_THINKING_MODELS = {
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-sonnet-5",
@@ -134,6 +136,10 @@ THINKING_MODELS = ADAPTIVE_THINKING_MODELS | LEGACY_THINKING_MODELS
 # "none" on one of these silently yields full adaptive thinking, which is
 # why their reasoning ladders in bridge/freyja_bridge.py omit the rung.
 ALWAYS_THINKING_MODELS = {
+    # Sonnet 5.6 refuses the `between_tools` that turns thinking off on
+    # Sonnet 5.5 (400, probed 2026-12-27).
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
     "claude-fable-5",
     "claude-fable-5-1",
@@ -149,11 +155,13 @@ ALWAYS_THINKING_MODELS = {
 # `thinking.block_binding.prefix_mismatch_behavior = "drop_block"` under the
 # THINKING_BINDING_BETA header. Probed 2026-11-17 on Fable 5.2: an edited
 # system prompt gave the 400 without it and a `thinking_dropped` entry in
-# `input_transformations` with it. Opus 5.5, Sonnet 5.5, Haiku 5.5 and
-# Fable 5.1 run the same check only for accounts created on or after
+# `input_transformations` with it. Opus 5.6 and Sonnet 5.6 did the same
+# (2026-12-27). Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.1 run the same check only for accounts created on or after
 # 2026-08-31, and sending the field would opt this older account in, so
 # they are left out on purpose.
 THINKING_BINDING_DROP_MODELS = {
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-fable-5-2",
 }
 THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
@@ -187,6 +195,9 @@ _FAST_MODE_NO_QUOTA = re.compile(r"rate limit of 0 fast mode", re.IGNORECASE)
 # squash on unsupported models so post-compaction summaries still reach
 # the model.
 INLINE_SYSTEM_MESSAGE_MODELS = {
+    # Both answered with 200 (probed 2026-12-27).
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
     # Both answered a user → system message with 200 (probed 2026-11-17).
     "claude-fable-5-2",
@@ -206,8 +217,11 @@ INLINE_SYSTEM_MESSAGE_MODELS = {
 # tools, the system prompt and the messages before the first assistant turn
 # from the cache (measured on Opus 5.5 and Sonnet 5.5, 2026-11-30); with the
 # per-message change it reads the whole prompt. Opus 5.5 and Sonnet 5.5
-# accept it next to their refusal fallbacks (probed the same day).
+# accept it next to their refusal fallbacks (probed the same day), and so do
+# Opus 5.6 and Sonnet 5.6 (2026-12-27).
 MESSAGE_EFFORT_MODELS = {
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
@@ -239,6 +253,9 @@ FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS = {
     # NOT match the still-supported "claude-sonnet-5", so legacy Sonnet 5
     # sessions keep forced tool use.
     "claude-sonnet-5-5",
+    # Both answered 400 to `any` and `tool` (probed 2026-12-27).
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
 }
 
 
@@ -254,33 +271,41 @@ def _model_rejects_forced_tool_choice(model: str) -> bool:
 # and false-positive on benign adjacent topics (e.g. a Kindle *device*
 # jailbreak discussion tripping the cyber classifier, observed 2026-07-06).
 # For these we opt into Anthropic's server-side refusal fallbacks: a declined
-# request is transparently re-served by the model's target below inside the
-# same call. A decline before any output isn't billed; the rescue bills at
-# the fallback model's own rates.
+# request is transparently re-served by the model's targets below, in order,
+# inside the same call. A decline before any output isn't billed; the rescue
+# bills at the fallback model's own rates.
 #
 # A target must be in the model's `allowed_fallback_models` (GET
 # /v1/models/{model}). Any other target is a 400 on every request: Sonnet 5.5
 # shipped with claude-opus-4-8 and could not answer at all. Checked
 # 2026-10-09: Fable 5 / 5.1 and Opus 5.5 allow claude-opus-4-8 and
-# claude-opus-5; Sonnet 5.5 allows only claude-sonnet-5. If the API refuses a
+# claude-opus-5; Sonnet 5.5 allows only claude-sonnet-5. Checked 2026-12-27:
+# Opus 5.6 allows claude-opus-5-5, claude-opus-5 and claude-opus-4-8; Sonnet
+# 5.6 allows claude-sonnet-5-5 and claude-sonnet-5. If the API refuses a
 # target anyway, the provider drops it and retries (see _request_error).
 # Fable 5.1 and 5.2 take the claude-fable-5 row through the substring match
 # (Fable 5.2 with opus-4-8 and drop_block: 200, probed 2026-11-17). Haiku 5.5
 # has no server-side fallback (a fallbacks list is a 400) and matches no row.
-REFUSAL_FALLBACK_TARGETS = {
-    "claude-fable-5": "claude-opus-4-8",
-    "claude-mythos-5": "claude-opus-4-8",
+REFUSAL_FALLBACK_TARGETS: dict[str, tuple[str, ...]] = {
+    "claude-fable-5": ("claude-opus-4-8",),
+    "claude-mythos-5": ("claude-opus-4-8",),
+    # The 5.6 pair declines more biology, cryptography and LLM-development
+    # requests than 5.5, so 5.5 comes first. The older model behind it
+    # catches the cyber requests both decline. `general_harms` and
+    # `reasoning_extraction` refusals are never retried on either.
+    "claude-opus-5-6": ("claude-opus-5-5", "claude-opus-4-8"),
+    "claude-sonnet-5-6": ("claude-sonnet-5-5", "claude-sonnet-5"),
     # Opus 5.5 ships classifiers too — a biology one on top of the cyber
     # classifier Opus 5 ran, plus a `reasoning_extraction` category that
     # fires when a prompt pushes the model to restate its own reasoning.
     # Same dead-turn failure mode as Fable 5, so same opt-in.
-    "claude-opus-5-5": "claude-opus-4-8",
+    "claude-opus-5-5": ("claude-opus-4-8",),
     # Sonnet 5.5 declines in five categories (cyber, bio, frontier_llm,
     # reasoning_extraction, general_harms). Anthropic's own server-side
     # fallback only retries cyber and frontier_llm for this model, so the
     # other three still surface as a refusal to the operator — the opt-in
     # is a partial net here, not a complete one.
-    "claude-sonnet-5-5": "claude-sonnet-5",
+    "claude-sonnet-5-5": ("claude-sonnet-5",),
 }
 SERVER_FALLBACK_BETA = "server-side-fallback-2026-06-01"
 
@@ -311,19 +336,19 @@ def _api_error_message(error: Exception) -> str:
     return re.sub(r"req_\w+", "", str(error))
 
 
-def _refusal_fallback_target(model: str) -> str | None:
-    """The server-side refusal fallback for `model`, or None if it has none.
-    Longest name first, so a model never takes a shorter name's target."""
+def _refusal_fallback_targets(model: str) -> tuple[str, ...]:
+    """The server-side refusal fallbacks for `model`, first choice first.
+    Longest name first, so a model never takes a shorter name's targets."""
     m = (model or "").lower()
     for base in sorted(REFUSAL_FALLBACK_TARGETS, key=len, reverse=True):
         if base in m:
             return REFUSAL_FALLBACK_TARGETS[base]
-    return None
+    return ()
 
 
 def _model_wants_refusal_fallback(model: str) -> bool:
     """True if `model` should request server-side refusal fallbacks."""
-    return _refusal_fallback_target(model) is not None
+    return bool(_refusal_fallback_targets(model))
 
 
 def _normalize_stop_details(raw: Any) -> dict[str, Any] | None:
@@ -347,8 +372,8 @@ def _normalize_stop_details(raw: Any) -> dict[str, Any] | None:
 # anyway so a future reader doesn't wire up a stale "most capable" alias.
 MODEL_SPEED_TIERS = {
     "fast": "claude-haiku-5-5",       # Fastest, most cost-effective
-    "medium": "claude-sonnet-5-5",    # Balanced speed/capability
-    "slow": "claude-opus-5-5",        # Most capable (adaptive thinking, 128k out)
+    "medium": "claude-sonnet-5-6",    # Balanced speed/capability
+    "slow": "claude-opus-5-6",        # Most capable (adaptive thinking, 128k out)
 }
 
 
@@ -1214,24 +1239,24 @@ class AnthropicProvider:
         # Server-side refusal fallbacks (beta). Fable-class safety
         # classifiers can decline a request with stop_reason="refusal" —
         # opting in makes the API transparently re-serve the declined
-        # request on the model's fallback target within the same call, so
+        # request on the model's fallback targets within the same call, so
         # the user gets an answer instead of a dead turn. SDK 0.94 doesn't
         # type `fallbacks` yet, so it's wired via extra_body/extra_headers
         # like fast mode above. Response markers: a `fallback` content
         # block at each switch point and `response.model` naming the model
         # that actually served the message (see _parse_response).
-        # The API checks the request against the target too. Only Sonnet
+        # The API checks the request against the targets too. Only Sonnet
         # 5.5 takes `between_tools` thinking (its thinking-off), so such a
         # request goes without: with claude-sonnet-5 it is a 400.
-        fallback_target = _refusal_fallback_target(self._model)
+        fallback_targets = [
+            target
+            for target in _refusal_fallback_targets(self._model)
+            if (self._model, target) not in _REFUSED_FALLBACKS
+        ]
         thinking_type = (request_kwargs.get("thinking") or {}).get("type")
-        if (
-            fallback_target
-            and (self._model, fallback_target) not in _REFUSED_FALLBACKS
-            and thinking_type != "between_tools"
-        ):
+        if fallback_targets and thinking_type != "between_tools":
             extra_body = request_kwargs.get("extra_body") or {}
-            extra_body["fallbacks"] = [{"model": fallback_target}]
+            extra_body["fallbacks"] = [{"model": target} for target in fallback_targets]
             request_kwargs["extra_body"] = extra_body
             _add_beta(request_kwargs, SERVER_FALLBACK_BETA)
 

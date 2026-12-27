@@ -552,10 +552,12 @@ MODEL_REGISTRY: dict[str, dict[str, object]] = {
     "claude-fable-5-2": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
     "claude-fable-5-1": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
     "claude-fable-5": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
+    "claude-opus-5-6": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
     "claude-opus-5-5": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
     "claude-opus-5-5-fast": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
     "claude-opus-4-8": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
     "claude-opus-4-7": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
+    "claude-sonnet-5-6": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
     "claude-sonnet-5-5": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
     "claude-sonnet-5": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
     "claude-sonnet-4-6": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
@@ -564,6 +566,7 @@ MODEL_REGISTRY: dict[str, dict[str, object]] = {
     "claude-haiku-4-5": {"provider": "anthropic", "context_window": 200_000, "thinking": True},
     "claude-opus-4-5": {"provider": "anthropic", "context_window": 200_000, "thinking": True},
     # OpenAI models (Responses API)
+    "gpt-6.3-astra": {"provider": "openai", "context_window": 1_050_000, "thinking": True},
     "gpt-6.2-astra": {"provider": "openai", "context_window": 1_050_000, "thinking": True},
     "gpt-6.2-sol": {"provider": "openai", "context_window": 1_050_000, "thinking": True},
     "gpt-6.2-astra-ultrafast": {"provider": "openai", "context_window": 1_050_000, "thinking": True},
@@ -760,9 +763,9 @@ MODEL_REGISTRY: dict[str, dict[str, object]] = {
 
 MODEL_SPEED_TIERS = {
     "fast": "claude-haiku-5-5",
-    "medium": "claude-sonnet-5-5",
-    "slow": "claude-opus-5-5",   # latest Opus; older ones stay in registry as fallback targets
-    "openai": "gpt-6.2-astra",   # OpenAI flagship (GPT-6.2 Astra, 2026-11-17)
+    "medium": "claude-sonnet-5-6",
+    "slow": "claude-opus-5-6",   # latest Opus; older ones stay in registry as fallback targets
+    "openai": "gpt-6.3-astra",   # OpenAI flagship (GPT-6.3 Astra, 2026-12-11)
     # gpt-5.3-codex was deprecated 2026-10-01 (shutdown 2027-04-01); OpenAI
     # points Codex users at the Sol line.
     "codex": "gpt-6.2-sol",
@@ -796,6 +799,10 @@ MODEL_PRICING_PER_M: dict[str, tuple[float, float, float] | tuple[float, float, 
     # with that multiplier. Cache write is unchanged at 1.25x ($12.50).
     "claude-fable-5-1": (10.0, 50.0, 0.25, 12.5),
     "claude-fable-5": (10.0, 50.0, 1.0, 12.5),
+    # Opus 5.6 (2026-12-21) keeps Opus 5.5's card. Sonnet 5.6, the same day:
+    # $2/$10, cache reads 0.05x input ($0.10), 5m cache writes $2.50.
+    "claude-opus-5-6": (4.0, 20.0, 0.20, 5.0),
+    "claude-sonnet-5-6": (2.0, 10.0, 0.10, 2.5),
     # Opus 5.5 undercuts Opus 5's $5/$25 at $4/$20, and its cache reads are
     # 0.05x input ($0.20) rather than the usual 0.1x — the Fable-5.1-style
     # discount, one tier down. 5m cache write is $5 (1h writes are $8; this
@@ -834,6 +841,8 @@ MODEL_PRICING_PER_M: dict[str, tuple[float, float, float] | tuple[float, float, 
     # input and cache rates and 1.5x output on all four, priced from
     # MODEL_LONG_PROMPT_PRICING_PER_M (developers.openai.com pricing,
     # 2026-11-17; the cache-write column is the 30m write).
+    # GPT-6.3 Astra (2026-12-11) keeps 6.2 Astra's two cards.
+    "gpt-6.3-astra": (8.0, 40.0, 0.40, 10.0),
     "gpt-6.2-astra": (8.0, 40.0, 0.40, 10.0),
     "gpt-6.2-sol": (2.0, 10.0, 0.10, 2.5),
     "gpt-6-astra": (10.0, 50.0, 1.0, 12.5),
@@ -929,6 +938,7 @@ SPEED_TIER_PRICE_FACTORS: dict[str, tuple[tuple[date, float], ...]] = {
 # over a run would cross the threshold long before any single prompt does.
 MODEL_LONG_PROMPT_PRICING_PER_M: dict[str, tuple[int, _Rates]] = {
     "claude-haiku-5-5": (100_000, (0.50, 2.50, 0.05, 0.625)),
+    "gpt-6.3-astra": (272_000, (16.0, 60.0, 0.80, 20.0)),
     "gpt-6.2-astra": (272_000, (16.0, 60.0, 0.80, 20.0)),
     "gpt-6.2-sol": (272_000, (4.0, 15.0, 0.20, 5.0)),
     "gpt-6-astra": (272_000, (20.0, 75.0, 2.0, 25.0)),
@@ -1095,16 +1105,18 @@ FALLBACK_CHAINS: dict[str, list[str]] = {
     # table was retargeted 2026-09-29 onto models verified live against the
     # Fireworks API that day: glm-5.3-fireworks, kimi-k3(-fast), minimax-m3,
     # glm-5.3-flash-fireworks, deepseek-v4p1-flash.
-    "claude-fable-5-2": ["claude-fable-5-1", "claude-opus-5-5", "kimi-k3.1-pro"],
+    "claude-fable-5-2": ["claude-fable-5-1", "claude-opus-5-6", "kimi-k3.1-pro"],
     "claude-fable-5-1": ["claude-fable-5", "claude-opus-5-5", "kimi-k3"],
     "claude-fable-5": ["claude-opus-5-5", "claude-opus-4-8", "kimi-k3"],
-    "claude-opus-5-5": ["claude-opus-4-8", "claude-opus-4-7", "kimi-k3"],
+    "claude-opus-5-6": ["claude-opus-5-5", "claude-opus-4-8", "kimi-k3.1-pro"],
+    "claude-opus-5-5": ["claude-opus-5-6", "claude-opus-4-8", "kimi-k3"],
     "claude-opus-5-5-fast": ["claude-opus-5-5", "claude-opus-4-8"],
     "claude-opus-4-8": ["claude-opus-5-5", "claude-opus-4-7", "kimi-k3"],
     "claude-opus-4-7": ["claude-opus-5-5", "claude-opus-4-8", "kimi-k3"],
     "claude-opus-4-6": ["claude-opus-5-5", "kimi-k3", "glm-5.3-fireworks"],
     # Sonnet tier degrades within Anthropic first, then off-provider.
-    "claude-sonnet-5-5": ["claude-sonnet-5", "claude-opus-5-5", "glm-5.3-fireworks"],
+    "claude-sonnet-5-6": ["claude-sonnet-5-5", "claude-opus-5-6", "glm-5.3-fireworks"],
+    "claude-sonnet-5-5": ["claude-sonnet-5-6", "claude-sonnet-5", "glm-5.3-fireworks"],
     "claude-sonnet-5": ["claude-sonnet-5-5", "glm-5.3-fireworks", "kimi-k3"],
     "claude-sonnet-4-6": ["claude-sonnet-5-5", "glm-5.3-fireworks", "kimi-k3"],
     # Not Haiku 4.5: a 200k window under Haiku 5.5's 1M, at 10x the price.
@@ -1112,7 +1124,8 @@ FALLBACK_CHAINS: dict[str, list[str]] = {
     "claude-haiku-4-5": ["claude-haiku-5-5", "glm-5.3-flash-fireworks", "kimi-k3"],
     "claude-opus-4-5": ["claude-opus-5-5", "claude-opus-4-8"],
     # ── OpenAI ──
-    "gpt-6.2-astra": ["gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol"],
+    "gpt-6.3-astra": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol"],
+    "gpt-6.2-astra": ["gpt-6.3-astra", "gpt-6-astra", "gpt-6.2-sol"],
     "gpt-6.2-sol": ["gpt-6.1-sol", "gpt-6.2-astra", "gpt-6-luna"],
     "gpt-6-astra": ["gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-luna"],
     "gpt-6-astra-ultrafast": ["gpt-6-astra", "gpt-6.1-sol"],

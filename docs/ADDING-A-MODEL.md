@@ -81,7 +81,7 @@ variant, the base id (without `-fast`) goes here.
 Missing entry → `_fast_mode` request raises ValueError at construct
 time before any API call.
 
-An allowlisted model can still be refused per org. Without fast-mode quota the API answers every `speed: "fast"` request with 429 `rate limit of 0 fast mode input tokens per minute` (on this org, 2026-11-05: Opus 4.8 and Opus 5; Opus 5.5 is served at ~265 tok/s). `_request_error` turns that into `FastModeUnavailableError`, the provider drops the tier for the rest of its life (`model_id` becomes the base id, so the meter prices the standard calls), and the runner resends at once and posts a `fast_mode_dropped` notice in the chat. A `-fast` catalog entry the org has no quota for carries `gated` in `AVAILABLE_MODELS` and `available: false` plus `unavailableReason` in `ModelPicker.tsx`'s `FALLBACK_MODELS`, so the picker says why; drop both when the quota arrives. Probe with a raw `/v1/messages` call carrying `speed: "fast"` and the `fast-mode-2026-02-01` beta header; a 200 reports `usage.speed`.
+An allowlisted model can still be refused per org. Without fast-mode quota the API answers every `speed: "fast"` request with 429 `rate limit of 0 fast mode input tokens per minute` (on this org, 2026-11-05: Opus 4.8 and Opus 5; Opus 5.5 is served at ~265 tok/s). `_request_error` turns that into `FastModeUnavailableError`, the provider drops the tier for the rest of its life (`model_id` becomes the base id, so the meter prices the standard calls), and the runner resends at once and posts a `fast_mode_dropped` notice in the chat. A `-fast` catalog entry the org has no quota for carries `gated` in `AVAILABLE_MODELS` and `available: false` plus `unavailableReason` in `ModelPicker.tsx`'s `FALLBACK_MODELS`, so the picker says why; drop both when the quota arrives. Probe with a raw `/v1/messages` call carrying `speed: "fast"` and the `fast-mode-2026-02-01` beta header; a 200 reports `usage.speed`. A new Opus does not have to have the tier: Opus 5.6 and Sonnet 5.6 answer 400 "does not support the `speed` parameter" (probed 2026-12-27), so they have no `-fast` id.
 
 ### 7a. `engine/anthropic_provider.py` — capability sets (Anthropic only)
 Three more allowlists in the same file. They are *not* optional polish —
@@ -97,8 +97,8 @@ each one is a request the API rejects if the set is wrong:
   so a `-fast` suffix is tolerated. `complete_structured` falls back to
   `auto` for these. Missing entry on a rejecting model → every
   structured-output call 400s until the retry path catches it.
-- `REFUSAL_FALLBACK_TARGETS` — models whose safety classifiers can end a turn with `stop_reason="refusal"`, each mapped to the model that re-serves a declined request (server-side fallbacks). Missing entry → a declined request is a dead turn instead of a rescued one. The target must be in the model's `allowed_fallback_models` (`GET /v1/models/{model}`), and the API checks every request against the target too: a target outside the list, or one that lacks a feature the request uses, is a 400 on every request. Sonnet 5.5 shipped with `claude-opus-4-8` and answered nothing for ten days; its only allowed target is `claude-sonnet-5`, which also lacks `between_tools` thinking, so thinking-off requests go without a fallback. Probe the new model with a real request at each reasoning level, fallback included. If the API refuses a fallback anyway, the provider drops it for that model and resends at once (`_request_error`).
-- `THINKING_BINDING_DROP_MODELS` — models that check each replayed thinking block against the history that produced it on every account (Fable 5.2). A block replayed after any edit to `system`, `tools` or an earlier message is a 400 that resending cannot clear, and Freyja edits history on purpose (compaction, halving). These requests send `thinking.block_binding.prefix_mismatch_behavior: "drop_block"` with the `thinking-binding-controls-2026-08-01` beta, so the API drops stale blocks and logs them in `input_transformations` instead. Models that run the check only for accounts created on or after 2026-08-31 (Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.1) stay out: sending the field would opt this older account into the check.
+- `REFUSAL_FALLBACK_TARGETS` — models whose safety classifiers can end a turn with `stop_reason="refusal"`, each mapped to the models that re-serve a declined request, tried in order (server-side fallbacks, at most three). Missing entry → a declined request is a dead turn instead of a rescued one. Every target must be in the model's `allowed_fallback_models` (`GET /v1/models/{model}`), and the API checks every request against the target too: a target outside the list, or one that lacks a feature the request uses, is a 400 on every request. Sonnet 5.5 shipped with `claude-opus-4-8` and answered nothing for ten days; its only allowed target is `claude-sonnet-5`, which also lacks `between_tools` thinking, so thinking-off requests go without a fallback. The 5.6 pair lists two targets: 5.5 first, because it answers most of the biology, cryptography and LLM-development requests that 5.6 declines, then an older model for the cyber requests that both decline. Probe the new model with a real request at each reasoning level, fallback included. If the API refuses a fallback anyway, the provider drops it for that model and resends at once (`_request_error`).
+- `THINKING_BINDING_DROP_MODELS` — models that check each replayed thinking block against the history that produced it on every account (Fable 5.2, Opus 5.6, Sonnet 5.6). A block replayed after any edit to `system`, `tools` or an earlier message is a 400 that resending cannot clear, and Freyja edits history on purpose (compaction, halving). These requests send `thinking.block_binding.prefix_mismatch_behavior: "drop_block"` with the `thinking-binding-controls-2026-08-01` beta, so the API drops stale blocks and logs them in `input_transformations` instead. Models that run the check only for accounts created on or after 2026-08-31 (Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.1) stay out: sending the field would opt this older account into the check.
 - `ALWAYS_THINKING_MODELS` — models where thinking cannot be turned off
   by any means. Read by `supports_thinking_off`. Their reasoning ladders
   in #11 and #13 must omit the `none` rung.
@@ -335,7 +335,8 @@ The checklist assumes a new model is a superset of the old one. Recent
 models are not. Claude Opus 5.5 (Sep 2026) *removed* the ability to
 disable thinking and *removed* forced tool use; Claude Sonnet 5.5
 *replaced* `disabled` with `between_tools` (#9a) and also dropped forced
-tool use; GPT-6 Astra and GPT-6.1 Sol dropped the `none` and `minimal`
+tool use; Claude Sonnet 5.6 (Dec 2026) then dropped `between_tools`, so it
+has no `none` rung and its default effort is `medium`, not `high`; GPT-6 Astra and GPT-6.1 Sol dropped the `none` and `minimal`
 effort rungs the GPT-5.x family had, while GPT-6 Luna kept `none`. Two
 models in the same family released days apart can differ on this — check
 each one rather than copying its sibling's ladder. For these,
@@ -344,6 +345,13 @@ of `reasoningLevels`** in #11 and #13, because
 `_normalize_reasoning_level` clamps an unlisted level back to the
 model's default. Adding the rung "for consistency" with its sibling
 models re-introduces the 400.
+
+### Claude 5.6: strict schemas and late thinking text
+
+Two behaviours that started with Opus 5.6 and Sonnet 5.6 have no codepoint of their own:
+
+- A request with `strict: true` tools or structured outputs can end with `stop_reason: "schema_enforcement_failed"` (HTTP 200). The response must be thrown away and none of its tool calls run. Freyja cannot get this stop reason today, because `_convert_tool` sends no `strict` field to Anthropic. If you start to send it, handle this stop reason in the runner and in `complete_structured` first.
+- The text of a thinking block arrives only when the block ends. Until then the API sends an empty `thinking_delta` about once a second. The renderer shows a live thought with its clock and no text (`WorkStretch.tsx`), so a long think does not look like a stall.
 
 ## Adding a whole new PROVIDER (not just a model)
 

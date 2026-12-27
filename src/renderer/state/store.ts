@@ -1479,6 +1479,9 @@ const MODEL_CONTEXT_WINDOWS: Record<string, number> = {
   'claude-fable-5-2': 1_000_000,
   'claude-fable-5-1': 1_000_000,
   'claude-fable-5': 1_000_000,
+  // Claude 5.6
+  'claude-opus-5-6': 1_000_000,
+  'claude-sonnet-5-6': 1_000_000,
   // Claude 5.5
   'claude-opus-5-5': 1_000_000,
   'claude-opus-5-5-fast': 1_000_000,
@@ -1501,6 +1504,7 @@ const MODEL_CONTEXT_WINDOWS: Record<string, number> = {
   'claude-sonnet-4': 200_000,
   'claude-opus-4': 200_000,
   // OpenAI
+  'gpt-6.3-astra': 1_050_000,
   'gpt-6.2-astra': 1_050_000,
   'gpt-6.2-sol': 1_050_000,
   'gpt-6.2-astra-ultrafast': 1_050_000,
@@ -1562,6 +1566,9 @@ const MODEL_REASONING_FALLBACKS: Record<string, { levels: string[]; defaultLevel
   'claude-fable-5-2': { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'high' },
   'claude-fable-5-1': { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'high' },
   'claude-fable-5': { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'high' },
+  // The 5.6 pair: no 'none' rung on either, unlike Sonnet 5.5.
+  'claude-opus-5-6': { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'medium' },
+  'claude-sonnet-5-6': { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'medium' },
   // Opus 5.5: no 'none' rung — thinking cannot be disabled on this model.
   'claude-opus-5-5': { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'medium' },
   'claude-opus-5-5-fast': { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'medium' },
@@ -1578,7 +1585,9 @@ const MODEL_REASONING_FALLBACKS: Record<string, { levels: string[]; defaultLevel
   'claude-haiku-5-5': { levels: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'medium' },
   'claude-haiku-4-5': { levels: ['none', 'low', 'medium', 'high'], defaultLevel: 'high' },
   'claude-opus-4-5': { levels: ['none', 'low', 'medium', 'high'], defaultLevel: 'high' },
-  // Astra: no 'none' or 'minimal' rung. The GPT-6.2 pair keeps that ladder.
+  // Astra: no 'none' or 'minimal' rung. The GPT-6.2 pair and 6.3 Astra keep
+  // that ladder.
+  'gpt-6.3-astra': { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'high' },
   'gpt-6.2-astra': { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'high' },
   'gpt-6.2-sol': { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'medium' },
   'gpt-6.2-astra-ultrafast': { levels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'high' },

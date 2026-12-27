@@ -74,6 +74,7 @@ logger = logging.getLogger(__name__)
 # OpenAI-specific duplicate of engine/constants.py:MODEL_CONTEXT_WINDOWS.
 # See docs/ADDING-A-MODEL.md for the full per-model checklist.
 MODEL_CONTEXT_WINDOWS: dict[str, int] = {
+    "gpt-6.3-astra": 1_050_000,
     "gpt-6.2-astra": 1_050_000,
     "gpt-6.2-sol": 1_050_000,
     "gpt-6.1-terra": 1_050_000,
@@ -95,7 +96,9 @@ REASONING_MODELS: set[str] = {
     # MODEL_REASONING_META in bridge/freyja_bridge.py, which is what keeps
     # an unsupported level from ever reaching `reasoning.effort` here.
     # GPT-6.2 Astra and Sol (2026-11-17) take the same low..max ladder; both
-    # answered 400 to "none" and "minimal" (probed 2026-11-17).
+    # answered 400 to "none" and "minimal" (probed 2026-11-17), and so did
+    # GPT-6.3 Astra (2026-12-27).
+    "gpt-6.3-astra",
     "gpt-6.2-astra",
     "gpt-6.2-sol",
     "gpt-6-astra",
@@ -115,6 +118,7 @@ REASONING_MODELS: set[str] = {
 }
 
 NATIVE_COMPUTER_MODELS: set[str] = {
+    "gpt-6.3-astra",
     "gpt-6.2-astra",
     "gpt-6.2-sol",
     "gpt-6.1-terra",
@@ -130,6 +134,7 @@ NATIVE_COMPUTER_MODELS: set[str] = {
 # Models that keep a prompt cached for 30 minutes after its last use, and bill
 # the cache write (`input_tokens_details.cache_write_tokens`).
 LONG_PROMPT_CACHE_MODELS: set[str] = {
+    "gpt-6.3-astra",
     "gpt-6.2-astra",
     "gpt-6.2-sol",
     "gpt-6.1-terra",
@@ -143,8 +148,8 @@ LONG_PROMPT_CACHE_MODELS: set[str] = {
 
 # Models that take `service_tier: "ultrafast"`. Freyja lists each as its own
 # `<model>-ultrafast` id, priced from engine/providers.py
-# SPEED_TIER_PRICE_FACTORS. Other models, GPT-6.1 Terra among them, answer
-# 400 "Invalid service_tier argument" (probed 2026-11-18).
+# SPEED_TIER_PRICE_FACTORS. Other models answer 400 "Invalid service_tier
+# argument": GPT-6.1 Terra (probed 2026-11-18), GPT-6.3 Astra (2026-12-27).
 ULTRAFAST_SUFFIX = "-ultrafast"
 ULTRAFAST_MODELS: set[str] = {
     "gpt-6.2-astra",

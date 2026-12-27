@@ -56,6 +56,9 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     "claude-fable-5-2": 1_000_000,
     "claude-fable-5-1": 1_000_000,
     "claude-fable-5": 1_000_000,
+    # Claude 5.6 (both GA 2026-12-21). Neither has a fast tier.
+    "claude-opus-5-6": 1_000_000,
+    "claude-sonnet-5-6": 1_000_000,
     # Claude 5.5 (GA 2026-09-22). Fast mode is a request flag, not a
     # separate model, but the `-fast` tier id needs its own entry here
     # because this dict is looked up before the suffix is stripped.
@@ -79,6 +82,7 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     "claude-opus-4-5": 200_000,
     # OpenAI. The `-ultrafast` ids are the ultrafast service tier of the
     # same model, listed for the same reason as the `-fast` ids above.
+    "gpt-6.3-astra": 1_050_000,
     "gpt-6.2-astra": 1_050_000,
     "gpt-6.2-astra-ultrafast": 1_050_000,
     "gpt-6.2-sol": 1_050_000,
