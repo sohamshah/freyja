@@ -425,7 +425,7 @@ export function App() {
         quietHours: { start: 22, end: 8 },
         liveBackend: 'gpt-6.1-sol',
         available: {
-          models: ['gpt-live-1', 'gpt-realtime-2.1', 'gpt-realtime-2.1-mini', 'gpt-realtime'],
+          models: ['gpt-live-1.2', 'gpt-live-1.1', 'gpt-live-1', 'gpt-realtime-2.1', 'gpt-realtime-2.1-mini', 'gpt-realtime'],
           voices: ['marin', 'cedar', 'alloy', 'echo'],
           backends: ['gpt-6.1-sol', 'gpt-6-luna', 'gpt-6-astra'],
         },

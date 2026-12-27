@@ -84,7 +84,8 @@ const VOICE_RATES: Record<string, Rate> = {
 }
 const DEFAULT_RATE: Rate = VOICE_RATES['gpt-realtime-2.1-mini']
 
-// GPT-Live (docs/GALDR-LIVE.md): the voice layer is a flat $0.05/min,
+// GPT-Live (docs/GALDR-LIVE.md): the voice layer is a flat $0.05/min on
+// every version (1.2 adds $0.02/min for video, which Freyja does not send),
 // billed per second; the delegated backend bills its own text tokens
 // (the only token counts a live session reports). USD per 1M tokens,
 // mirroring engine/providers.py; unlisted backends price at sol's rates.

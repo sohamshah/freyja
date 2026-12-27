@@ -40,6 +40,8 @@ audio+video sessions cap at 2 min, the base model scores 30% on τ-Voice
 (Extended Thinking 68.6% ≈ GPT-Live-Astra 67.9%), and it's a new vendor,
 key, and WebSocket PCM transport in the renderer. Watch item, not a move.
 
+**Newer versions (2026-12-27).** `gpt-live-1.1` (Nov 19) has better pronunciation, steadier accents and better multilingual transcription. `gpt-live-1.2` (Dec 18) adds live video, ten more voices and a `speech_eagerness` setting. Both cost the same $0.05/min and take the session object below unchanged: `scripts/e2e_galdr_live.py --fake-screen --model <id>` passed on each. Freyja does not send video or `speech_eagerness`. OpenAI shuts down `gpt-live-1` on 2027-06-01, so the default must move before then.
+
 ## Protocol facts we build on (all verified live)
 
 - **WebRTC create**: `POST /v1/live/sessions` with the *API key*,

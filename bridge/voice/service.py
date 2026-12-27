@@ -160,7 +160,11 @@ def _default_config() -> dict[str, Any]:
     return cfg
 
 
+# OpenAI's shutdown dates (deprecations page, 2026-12-27): gpt-realtime and
+# gpt-realtime-mini on 2027-01-20, gpt-live-1 on 2027-06-01.
 _AVAILABLE_MODELS = (
+    "gpt-live-1.2",
+    "gpt-live-1.1",
     "gpt-live-1",
     "gpt-realtime-2.1-mini",
     "gpt-realtime-2.1",

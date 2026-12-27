@@ -19,6 +19,9 @@ Ask only read-only things: the verbs really run on this Mac.
     # --electron runs the page on the app's own Electron/Chromium
     # (node_modules/electron) instead of system Chrome
 
+    # --model gpt-live-1.2 runs another GPT-Live seat than the default, and
+    # --port 8766 lets two runs share the machine
+
     # multi-monitor without touching the real screens: a synthetic
     # three-display desk (laptop + two monitors above it), distinct
     # content on each, driven through the real computer.see display code
@@ -212,7 +215,15 @@ def install_fake_desk() -> None:
     ct.display_geometry = lambda: {i: g for i, (g, _bg, _l) in desk.items()}
 
 
-async def main(utterance: str, listen_sec: float, fake_screen: bool, electron: bool, fake_desk: bool = False) -> int:
+async def main(
+    utterance: str,
+    listen_sec: float,
+    fake_screen: bool,
+    electron: bool,
+    fake_desk: bool = False,
+    model: str | None = None,
+    port: int = PORT,
+) -> int:
     load_key()
     work = Path(tempfile.mkdtemp(prefix="galdr-live-e2e-"))
     wav = work / "utterance.wav"
@@ -241,6 +252,9 @@ async def main(utterance: str, listen_sec: float, fake_screen: bool, electron: b
     )
     svc._log = lambda level, msg: print(f"  [bridge:{level}] {msg}")  # type: ignore[method-assign]
     await svc.start()
+    if model:
+        await svc.handle_set_config({"patch": {"model": model}})
+    print(f"  voice model: {svc.get_config()['model']}")
     if fake_desk:
         install_fake_desk()
         print("  fake desk: 3 synthetic displays (laptop + two monitors above)")
@@ -327,9 +341,9 @@ async def main(utterance: str, listen_sec: float, fake_screen: bool, electron: b
     )
     runner = web.AppRunner(app)
     await runner.setup()
-    await web.TCPSite(runner, "127.0.0.1", PORT).start()
+    await web.TCPSite(runner, "127.0.0.1", port).start()
 
-    url = f"http://127.0.0.1:{PORT}/"
+    url = f"http://127.0.0.1:{port}/"
     if electron:
         cmd = [
             str(ROOT / "node_modules" / ".bin" / "electron"),
@@ -385,6 +399,17 @@ if __name__ == "__main__":
     electron = "--electron" in argv
     fake_desk = "--fake-desk" in argv
     argv = [a for a in argv if a not in ("--fake-screen", "--electron", "--fake-desk")]
+    options: dict[str, str] = {}
+    for name in ("--model", "--port"):
+        if name in argv:
+            at = argv.index(name)
+            options[name] = argv[at + 1]
+            del argv[at : at + 2]
     utterance = argv[0] if argv else "What app do I have in front right now?"
     listen = float(argv[1]) if len(argv) > 1 else 14.0
-    sys.exit(asyncio.run(main(utterance, listen, fake, electron, fake_desk)))
+    sys.exit(asyncio.run(
+        main(
+            utterance, listen, fake, electron, fake_desk,
+            model=options.get("--model"), port=int(options.get("--port", PORT)),
+        )
+    ))
