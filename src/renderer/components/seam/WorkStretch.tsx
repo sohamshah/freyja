@@ -228,8 +228,10 @@ function ItemView({ item, u, liveIndex, query, compact }: { item: StretchItem; u
 }
 
 function Thought({ part, live, query, compact }: { part: MessagePart; live: boolean; query: string; compact: boolean }) {
-  if (!part.text) return null
-  return <ThinkingStream text={part.text} live={live} startedAt={part.startedAt} endedAt={part.endedAt} searchQuery={query} compact={compact} />
+  // Claude 5.6 sends a thought's text only once the thought is over, so a
+  // live one shows its line and clock before it has any text.
+  if (!part.text && !live) return null
+  return <ThinkingStream text={part.text ?? ''} live={live} startedAt={part.startedAt} endedAt={part.endedAt} searchQuery={query} compact={compact} />
 }
 
 function itemKey(it: StretchItem, i: number): string {

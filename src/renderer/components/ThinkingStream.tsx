@@ -61,7 +61,7 @@ export const ThinkingStream = memo(function ThinkingStream({
     if ((prev.live && !live) || (!prev.searchHit && searchHit)) setChoice(null)
     setPrev({ live, searchHit })
   }
-  const open = choice ?? (live || searchHit)
+  const open = text !== '' && (choice ?? (live || searchHit))
 
   const shown = useCharacterReveal(text, live && open)
   const steps = useMemo(() => stepTitles(live ? shown : text), [live, shown, text])

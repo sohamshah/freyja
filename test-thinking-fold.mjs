@@ -37,6 +37,7 @@ window.harness = {
 }
 const { useHarness } = await import('./src/renderer/state/store.ts')
 const { ThinkingStream } = await import('./src/renderer/components/ThinkingStream.tsx')
+const { WorkStretch } = await import('./src/renderer/components/seam/WorkStretch.tsx')
 const { TasksListRailView } = await import('./src/renderer/components/views/TasksListRailView.tsx')
 
 const h = () => useHarness.getState()
@@ -110,6 +111,21 @@ await check('live: open, with the current step in the header', async () => {
   assert.ok(m.host.querySelector('.thought-window'), 'live window mounted')
   assert.equal(m.host.querySelector('.thought-topic').textContent, 'Writing the fix')
   assert.match(m.host.querySelector('.thought-time').textContent, /^4s$/)
+  m.unmount()
+})
+
+await check('a live thought with no text yet shows its clock and opens when the text comes', () => {
+  const m = mount()
+  const live = (text) => createElement(WorkStretch, {
+    items: [{ kind: 'thought', index: 0, part: { type: 'thinking', text, startedAt: Date.now() - 12_300 } }],
+    closed: false,
+    liveIndex: 0,
+  })
+  m.render(live(''))
+  assert.equal(m.host.querySelector('.thought').dataset.open, 'false')
+  assert.match(m.host.querySelector('.thought-head').textContent, /thinking ?12s/)
+  m.render(live(TEXT))
+  assert.equal(m.host.querySelector('.thought').dataset.open, 'true')
   m.unmount()
 })
 
