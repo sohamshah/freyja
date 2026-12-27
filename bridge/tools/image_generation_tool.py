@@ -594,6 +594,11 @@ Edit when the picture is mostly right; generate again when the subject is wrong:
 - With several inputs, call them @Image1, @Image2 in input order (input_images first) and
   give each one a job: "the fox from @Image1 in the ink style of @Image2".
 - For a series, keep one size and repeat the character's defining details every time.
+- To keep a shape exactly (a product from several angles, a 3D render, a floor plan), draw or
+  render the plain shape first and use the model only for the finish: @Image1 is the exact
+  object, @Image2 shows material and light only. Set size to the pixels of @Image1 and
+  complexity to low; high tends to reframe. Say which part is matte and which is polished.
+- Flaws in a reference come back in the result, so pass a clean one.
 
 Look at the result before you use it: subject, count, spelling. Fix only what failed. One
 image per call; make parallel calls for variants.""",
@@ -639,8 +644,8 @@ image per call; make parallel calls for variants.""",
                         "enum": ["low", "medium", "high"],
                         "description": (
                             "How much the model plans before it draws (GPT Image 2.6, Nano "
-                            "Banana). low for small edits and flat icons, high for dense layouts "
-                            "and many related objects. Omit for the model's default."
+                            "Banana). low for small edits, flat icons and keeping a shape, high for "
+                            "dense layouts and many related objects. Omit for the model's default."
                         ),
                     },
                     "background": {
