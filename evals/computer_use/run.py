@@ -44,7 +44,12 @@ def _bootstrap(jev_root: str | None) -> None:
 
 
 def _load_env() -> None:
-    for p in (REPO / ".env", Path.home() / "personal" / "freyja" / ".env"):
+    # The app's keys win, as in the bridge, where ~/.freyja/.env is layered last:
+    # a checkout's .env can hold a key the app stopped using (a run of 75 tasks
+    # ended "blocked" in seconds on a revoked Anthropic key). The environment
+    # beats every file.
+    home = Path.home()
+    for p in (home / ".freyja" / ".env", REPO / ".env", home / "personal" / "freyja" / ".env"):
         if not p.exists():
             continue
         for line in p.read_text().splitlines():
@@ -52,7 +57,6 @@ def _load_env() -> None:
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
                 os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
-        return
 
 
 def make_server(port: int = 0) -> Any:
