@@ -672,13 +672,18 @@ def test_loop_need_help_replan_sets_subgoal_and_continues(tmp_path, monkeypatch)
 def test_a_subgoal_with_then_ask_goes_back_to_the_planner(tmp_path, monkeypatch):
     """Jev 1.16 went on alone after "go to page 9" and submitted a contract
     checklist from page 9, while the planner's notes said pages 9 to 12 still
-    needed reading. A sub-goal marked then_ask ends in the planner, not in Jev."""
+    needed reading. A sub-goal marked then_ask ends in the planner, not in Jev.
+    Jev is shown what ran since the sub-goal was set: the click before it made
+    "Click Load more reviews" look done to Jev before any click."""
     monkeypatch.setattr("bridge.tools.jev_operator.loop.RUN_DIR", tmp_path)
     native = FakeCalculator()
     doors: list[str] = []
+    since: list = []
 
     class Provider(ScriptedProvider):
         async def decide(self, state, questions, *, model=None):
+            if "current_subgoal" in state:
+                since.append(state["actions_since_subgoal"])
             self.nouls["subgoal_complete"] = 0.9 if "7" in native.clicks else 0.05
             return await super().decide(state, questions, model=model)
 
@@ -697,6 +702,55 @@ def test_a_subgoal_with_then_ask_goes_back_to_the_planner(tmp_path, monkeypatch)
     res = asyncio.run(op.run())
     assert res.status == "done" and native.clicks == ["7"]  # Jev's own "click 1" never ran
     assert doors[1] == "the sub-goal is done, and you asked to decide the next step" and doors[2] == "verify"
+    assert since[0] == "none yet" and "'7'" in since[1][0]
+
+
+def test_an_irreversible_click_jev_makes_alone_is_checked_first(tmp_path, monkeypatch):
+    """Alone on a refund request, Jev picked the reason "Damaged on arrival" at
+    0.65 and submitted a final decision the policy gives "Photo needed"; alone
+    on a claim, it approved a duplicate receipt at 0.94 without opening the
+    History. The planner now checks the screen before such a commit, on a
+    budget of its own, and a commit its sub-goal names is not checked again."""
+    monkeypatch.setattr("bridge.tools.jev_operator.loop.RUN_DIR", tmp_path)
+
+    class SubmitNative(FakeCalculator):
+        def read_ax_tree(self, pid, max_depth=8):
+            t = calculator_tree()
+            submit = node("AXButton", None, label="Submit", bounds=(10, 300, 80, 30))
+            t["children"][1]["children"].append(submit)
+            return json.dumps(t)
+
+    native = SubmitNative()
+    doors: list[str] = []
+
+    class Provider(ScriptedProvider):
+        async def decide(self, state, questions, *, model=None):
+            unsure = self.script and self.script[0] == ("click", "7")
+            out = await super().decide(state, questions, model=model)
+            if unsure:
+                pick = out.answers["click_target"]
+                out.answers["click_target"] = ChoiceAnswer(
+                    choice=pick.choice, probabilities=pick.probabilities, confidence=0.6
+                )
+            return out
+
+    async def door(messages, system_prompt, max_tokens):
+        payload = json.loads(message_text(messages[-1]))
+        if "why_help_was_requested" in payload:
+            doors.append(payload["why_help_was_requested"])
+            return json.dumps({"status": "continue", "subgoal": "click Submit", "note": "7 is ok"})
+        doors.append("verify")
+        return json.dumps({"satisfied": True, "summary": "Submitted 7.", "subgoal": None})
+
+    llm = LLMHelper(door, max_calls=2)
+    script = [("click", "7"), ("click", "Submit"), ("click", "Submit"), ("done", None)]
+    op, _ = make_operator(
+        native, Provider(script), goal="submit 7", llm=llm, allow_irreversible=True
+    )
+    res = asyncio.run(op.run())
+    assert native.clicks == ["7", "Submit"] and res.status == "done"
+    assert "cannot be undone" in doors[0] and "'7' (p=0.60)" in doors[0] and doors[1:] == ["verify"]
+    assert llm.max_calls == 3  # the check did not take one of the run's two calls
 
 
 class FakeList(FakeCalculator):
@@ -1000,6 +1054,45 @@ def test_the_doors_see_the_screens_the_run_read_before(tmp_path, monkeypatch):
     assert "read on Wrenpost inbox" in seen[-1]["earlier_screens_text"]
 
 
+def test_the_check_is_told_which_rows_of_a_drawn_list_no_screen_held(tmp_path, monkeypatch):
+    """A count of 1- and 2-star reviews read the screens each "Load more" left in
+    view, said 12 and was taken as done; the 13th sat in rows the virtual list
+    never drew while the run looked (ops/count_reviews). The check now hears of
+    those rows, and a part the run once had in view stops counting as unread."""
+    monkeypatch.setattr("bridge.tools.jev_operator.loop.RUN_DIR", tmp_path)
+    seen: list[dict] = []
+
+    async def door(messages, system_prompt, max_tokens):
+        seen.append(json.loads(messages[-1].content))
+        return json.dumps({"satisfied": False, "summary": "", "report": "", "subgoal": "scroll up"})
+
+    op, _ = make_operator(
+        FormNative(), ScriptedProvider([("done", None)]), goal="count the reviews",
+        llm=LLMHelper(door, max_calls=4),
+    )
+
+    def screen(drawn, view):
+        return SimpleNamespace(
+            screen_text="", full_text="", focused_window="Reviews", windows=["Reviews"],
+            elements=[], door_table=lambda: "",
+            drawn_lists=[{"key": "p #list", "h": 2000, "row": 100, "drawn": drawn, "view": view}],
+        )
+
+    op._note_drawn_lists(screen([(0, 600)], (0, 500)))
+    last = screen([(1000, 1500), (1900, 2000)], (1050, 1350))
+    op._note_drawn_lists(last)
+    (line,) = op._unread_lists(last)
+    assert "2 part(s)" in line and "about 8 rows" in line and "600-1000, 1500-1900" in line
+    assert "nearest is above the view" in line
+    op._t_start = time.perf_counter()
+    asyncio.run(op._verify(last))
+    assert seen[-1]["unread_list_parts"] == [line]
+
+    op._note_drawn_lists(screen([(500, 1100)], (600, 1000)))
+    op._note_drawn_lists(screen([(1400, 2000)], (1500, 1900)))
+    assert op._unread_lists(last) == []
+
+
 def test_door_usage_counts_the_cached_input():
     """The door's prompt goes to the prompt cache, and providers count cached input
     apart from input_tokens: every door call logged 4 input tokens."""
@@ -1015,6 +1108,41 @@ def test_door_usage_counts_the_cached_input():
     assert (llm.stats.input_tokens, llm.stats.output_tokens) == (7004, 64)
     assert (llm.stats.cache_read_tokens, llm.stats.cache_write_tokens) == (1000, 6000)
     assert llm.stats.log[-1]["input_tokens"] == 7004
+
+
+def test_a_door_call_does_not_write_its_one_off_message_to_the_prompt_cache():
+    """A door call is one message no later call continues: the provider wrote
+    each to the prompt cache at 1.25x input (2.4M tokens in one run of the 75
+    eval tasks) and none was read. The system prompt stays cached, and a
+    session's requests still cache their tail."""
+    from bridge.tools.jev_operator.handoff import completer_from_provider
+    from engine.anthropic_provider import AnthropicConfig, AnthropicProvider
+    from engine.types import Message
+
+    provider = AnthropicProvider(config=AnthropicConfig(model="claude-opus-5-5"))
+    sent: list[dict] = []
+    usage = SimpleNamespace(
+        input_tokens=90, output_tokens=8, cache_read_tokens=2185, cache_write_tokens=0
+    )
+    create = SimpleNamespace(create=lambda **kw: sent.append(kw))
+    provider._client = SimpleNamespace(messages=create)
+    provider._parse_response = lambda r: SimpleNamespace(
+        content='{"text": "DEN"}', usage=usage, stop_reason="end_turn"
+    )
+    llm = LLMHelper(completer_from_provider(provider))
+    field = {"field_label": "From", "field_role": "AXTextField", "field_value": ""}
+    asyncio.run(llm.field_text(goal="from Denver (DEN)", screen_text="", history=[], **field))
+
+    def marks(request):
+        lists = [m["content"] for m in request["messages"] if isinstance(m["content"], list)]
+        return [b for c in lists for b in c if isinstance(b, dict) and b.get("cache_control")]
+
+    (door,) = sent
+    assert door["system"][0]["cache_control"] and marks(door) == []
+    assert llm.stats.log[-1]["cache_read_tokens"] == 2185
+    hi = [Message(role="user", content="hi")]
+    session = provider._build_request(messages=hi, system_prompt="s")
+    assert len(marks(session)) == 1
 
 
 def test_commit_key_in_dialog_with_irreversible_button_is_gated(tmp_path, monkeypatch):

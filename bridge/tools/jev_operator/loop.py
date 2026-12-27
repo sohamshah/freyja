@@ -122,6 +122,14 @@ _IRREVERSIBLE = re.compile("|".join(IRREVERSIBLE_PATTERNS), re.I)
 # and rows, cells, tabs, and checkboxes select or toggle, so matching their labels
 # only produces false stops (TextEdit's "Format" menu, a file named "Remove me.txt").
 GATED_ROLES = {"AXButton", "AXMenuItem", "AXLink", "AXMenuButton", "AXToolbarButton"}
+# An irreversible control Jev clicks on its own, with no sub-goal of the
+# planner's naming it, is checked by the planner first, once per screen. Alone,
+# Jev submitted a final refund decision with a reason it had picked at 0.65, and
+# approved a duplicate expense claim at 0.94 without opening its History. The
+# checks have their own budget, apart from the run's LLM calls, so the calls
+# the planner and the end-state check need stay theirs: one run of the 75 eval
+# tasks needs 30 checks, at most 6 in a run; 61 live runs needed 43.
+COMMIT_CHECKS_MAX = 8
 # Share of the window that must differ after an action taken from a
 # screenshot for it to count as a change. Measured on the web envs: a toggle
 # flipping 0.12%, a field taking focus 0.34%, a name typed 0.08%, a checkbox
@@ -498,6 +506,17 @@ def goal_span(goal: str, after: Any, until: Any) -> str | None:
     return text or None
 
 
+def _merge_spans(spans: list[tuple[int, int]], slack: int = 24) -> list[tuple[int, int]]:
+    """Pixel spans merged where they overlap or lie within `slack` of each other."""
+    out: list[tuple[int, int]] = []
+    for a, b in sorted((int(a), int(b)) for a, b in spans if b > a):
+        if out and a <= out[-1][1] + slack:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
 class Operator:
     def __init__(
         self,
@@ -557,6 +576,17 @@ class Operator:
         # the Deluxe room's line too, so the check said the pet room's plans were
         # never shown.
         self._screens: list[tuple[str, list[str]]] = []
+        # Per list that draws only the rows near the view (Observation.drawn_lists):
+        # the parts of it that held rows or were in view at some read, merged. A
+        # count of reviews read the screens each "Load more" left in view and
+        # missed the rows between them, which no screen ever held.
+        self._list_seen: dict[str, list[tuple[int, int]]] = {}
+        # The clicks Jev made alone on the current screen since the last LLM call,
+        # where the last commit check ran, and how many ran (COMMIT_CHECKS_MAX).
+        self._own_picks: list[tuple[str, float]] = []
+        self._own_at: tuple[str, int] = ("", 0)
+        self._checked_at: tuple[str, int] | None = None
+        self._commit_checks = 0
         # Every (page, line) the run has read, uncapped (only for telling new text
         # from text already read), and how many the reads since the last action
         # added: a page scroll that adds none only re-read the page. Summed over
@@ -839,6 +869,7 @@ class Operator:
         self.read_ms.append(read_ms)
         self._last_obs = obs
         self._last_new_lines += self._remember_text(obs.full_text, obs.focused_window)
+        self._note_drawn_lists(obs)
         self.actuator.window_frames = obs.window_frames
         self._seen_windows.update(w for w in obs.windows if w != "(untitled window)")
         if self._start_windows is None:
@@ -1382,11 +1413,19 @@ class Operator:
                             pending=desc,
                             screen=obs.screen_text,
                         )
+                    if is_irreversible(d.target) and self._unchecked_commit(d, obs):
+                        out = await self._commit_check(obs, target, d)
+                        if out is not None:
+                            return out
+                        before, pending = obs, None
+                        continue
                     rec = await self.surface.execute("click", 
                         d.target,
                         double=(d.operation == "double_click"),
                         irreversible=is_irreversible(d.target),
                     )
+                    if not self._subgoal:
+                        self._note_own_pick(d.target.label, d.target_confidence, obs)
                     if d.target.role in STATE_ROLES:
                         t = d.target
                         self._clicked_toggle = (t.window, t.role, t.label, t.value)
@@ -1653,6 +1692,89 @@ class Operator:
                 i += 1
         while total > SCREENS_KEPT_CHARS and len(self._screens) > 1:
             total -= size(self._screens.pop(0)[1])
+
+    def _calls(self) -> int:
+        return self.llm.stats.calls if self.llm is not None else 0
+
+    def _note_own_pick(self, label: str, p: float, obs: Observation) -> None:
+        here = (obs.focused_window, self._calls())
+        if here != self._own_at:
+            self._own_picks, self._own_at = [], here
+        self._own_picks.append((label, round(p, 2)))
+
+    def _unchecked_commit(self, d: Decision, obs: Observation) -> bool:
+        """Whether an irreversible click is Jev's own and the planner has not
+        checked this screen since the last LLM call."""
+        if self.llm is None or self.cfg.dry_run or self._commit_checks >= COMMIT_CHECKS_MAX:
+            return False
+        el = d.target
+        name = (getattr(el, "raw_label", "") or getattr(el, "label", "")).strip().lower()
+        if name and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", (self._subgoal or "").lower()):
+            return False  # the planner asked for it
+        return self._checked_at != (obs.focused_window, self._calls())
+
+    async def _commit_check(
+        self, obs: Observation, target: Target, d: Decision
+    ) -> RunResult | None:
+        """The planner checks the screen before an irreversible control commits
+        what Jev chose on its own."""
+        assert self.llm is not None and d.target is not None
+        here = (obs.focused_window, self._calls())
+        picks = self._own_picks if self._own_at == here else []
+        chose = ", ".join(f"{label!r} (p={p:.2f})" for label, p in picks)
+        self._log({"event": "commit_check", "target": d.target.label, "picks": picks})
+        self._commit_checks += 1
+        self.llm.max_calls += 1  # its own budget (COMMIT_CHECKS_MAX)
+        await self._say(f"  checking before {d.target.label!r}, which cannot be undone")
+        control = f"[{d.target.index}] {d.target.label!r}"
+        own = f"on this screen Jev chose {chose} on its own. " if chose else "Jev chose it alone. "
+        why = (
+            f"check before Jev clicks {control}, which cannot be undone; {own}"
+            "Check that the run read what the goal needs to decide this, and that every "
+            "value this screen will commit matches the goal and the rules the run read. "
+            "If something is wrong or unread, set the subgoal to fix or read it; if all is "
+            f"right, set the subgoal to click {control}"
+        )
+        out = await self._replan(obs, target, reason=why, stuck=False)
+        self._checked_at = (obs.focused_window, self._calls())
+        return out
+
+    def _note_drawn_lists(self, obs: Observation) -> None:
+        for item in getattr(obs, "drawn_lists", None) or []:
+            seen = self._list_seen.get(item["key"], [])
+            spans = seen + list(item["drawn"]) + [tuple(item["view"])]
+            self._list_seen[item["key"]] = _merge_spans(spans)
+
+    def _unread_lists(self, obs: Observation) -> list[str]:
+        """For each list on this screen that draws only the rows near the view,
+        the parts of it no read ever had in front of the run, as a line for the
+        planner and the end-state check."""
+        out: list[str] = []
+        for item in getattr(obs, "drawn_lists", None) or []:
+            h, row = int(item["h"]), int(item.get("row") or 0)
+            least = max(24, row // 2)
+            gaps, at = [], 0
+            for a, b in self._list_seen.get(item["key"], []):
+                if a - at >= least:
+                    gaps.append((at, a))
+                at = max(at, b)
+            if h - at >= least:
+                gaps.append((at, h))
+            if not gaps:
+                continue
+            top, bottom = item["view"]
+            first = min(gaps, key=lambda g: min(abs(g[0] - bottom), abs(g[1] - top)))
+            where = "above the view" if first[1] <= top else "below the view"
+            missing = sum(b - a for a, b in gaps)
+            rows = f", about {round(missing / row)} rows" if row else ""
+            shown = ", ".join(f"{a}-{b}" for a, b in gaps[:6])
+            shown += " and more" if len(gaps) > 6 else ""
+            out.append(
+                f"A list on this page draws only the rows near the view. {len(gaps)} part(s) of it "
+                f"never held rows while the run looked{rows}: {shown} px of its {h} px; the "
+                f"nearest is {where}."
+            )
+        return out
 
     def _earlier_text(self, obs: Observation, limit: int = SEEN_MAX_CHARS) -> str:
         """The other screens the run read, each whole under a header naming its
@@ -1943,6 +2065,7 @@ class Operator:
             self._shot_geometry = (bounds, frame.width, frame.height)
         await self._say(f"  → LLM: replanning ({reason})" + (" with screenshot" if shot else ""))
         since = len(self.llm.stats.log)
+        unread = self._unread_lists(obs)
         out = await self.llm.replan(
             goal=self.cfg.goal,
             subgoal=self._subgoal,
@@ -1963,18 +2086,27 @@ class Operator:
             start_screen=self._start_screen,
             pixels=self._pixels,
             earlier_text=self._earlier_text(obs, limit=REPLAN_SEEN_MAX_CHARS),
+            unread_lists=unread,
         )
         self._log_llm(since)
-        self._log({"event": "replan", "reason": reason, "out": out, "screenshot": shot is not None})
+        self._log({
+            "event": "replan", "reason": reason, "out": out, "screenshot": shot is not None,
+            **({"unread_lists": unread} if unread else {}),
+        })
         note = str((out or {}).get("note") or "").strip()
         if note and note not in self._planner_notes:
             self._planner_notes.append(note[:600])
             del self._planner_notes[:-PLANNER_NOTES_KEPT]
         return out
 
-    async def _replan(self, obs: Observation, target: Target, *, reason: str) -> RunResult | None:
-        """Returns a RunResult when the run should end, None to continue."""
-        self._replans_since_progress += 1
+    async def _replan(
+        self, obs: Observation, target: Target, *, reason: str, stuck: bool = True
+    ) -> RunResult | None:
+        """Returns a RunResult when the run should end, None to continue.
+        `stuck` False for a call that is not a sign of being stuck (a check
+        before a commit)."""
+        if stuck:
+            self._replans_since_progress += 1
         # The last LLM call is kept for the end-state check: a search run that
         # reached its results spent every call on replans and ended "blocked"
         # with the goal met on screen.
@@ -2635,6 +2767,7 @@ class Operator:
             shot = await self._window_shot(self._target) if self._target else None
         await self._say("  → LLM: verifying end state" + (" with screenshot" if shot else ""))
         since = len(self.llm.stats.log)
+        unread = self._unread_lists(obs)
         out = await self.llm.verify(
             goal=self.cfg.goal,
             history=self.history,
@@ -2649,9 +2782,10 @@ class Operator:
             run_seconds=round(time.perf_counter() - self._t_start),
             screenshot=shot[0].data if shot else None,
             media_type=shot[0].mime_type if shot else "image/jpeg",
+            unread_lists=unread,
         )
         self._log_llm(since)
-        self._log({"event": "verify", "out": out})
+        self._log({"event": "verify", "out": out, **({"unread_lists": unread} if unread else {})})
         return out
 
     @staticmethod

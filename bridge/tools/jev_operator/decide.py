@@ -200,7 +200,12 @@ def build_questions(
     )
     if subgoal:
         qs["subgoal_complete"] = Noul(
-            instructions=f"Judging from screen_text, elements, and the diffs in recent_actions, is this sub-goal already accomplished: {subgoal}"
+            instructions=(
+                "Judging from screen_text, elements, and the diffs in recent_actions, is this "
+                f"sub-goal already accomplished: {subgoal}\nAn action the sub-goal asks for counts "
+                "only if it is in actions_since_subgoal: one that ran before the sub-goal was set "
+                "does not."
+            )
         )
     return qs
 
@@ -239,7 +244,7 @@ async def decide(
         urls=urls,
         key_options=key_options,
     )
-    state = obs.to_state(history, subgoal)
+    state = obs.to_state(history, subgoal, subgoal_actions)
     try:
         answers = await provider.decide(state, questions, model=model)
     except DecisionError:

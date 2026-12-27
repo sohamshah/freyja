@@ -3,7 +3,7 @@
 // install (one observer only); a newer version replaces an older one.
 (function () {
   'use strict';
-  var VERSION = 9;
+  var VERSION = 10;
   var prior = window.__freyjaJev;
   if (prior && prior.version === VERSION) return 'already-installed';
   if (prior && prior.observer) { try { prior.observer.disconnect(); } catch (e) { /* ignore */ } }
@@ -932,16 +932,37 @@
   // Visible text first; then, while the budget lasts, text below the visible
   // area, then text above it. Shadow roots are read where their host is. Text
   // that a clipping ancestor hides (a collapsed panel) is not on the page.
-  function pageText() {
+  function pageText(lists) {
     var vis = [], below = [], above = [], total = 0, aboveLen = 0, cut = false;
     var vh = window.innerHeight, vw = window.innerWidth, range = document.createRange();
     var clips = new Map();
+    // A list that draws only the rows near the view (drawnLists) says, where its
+    // text starts and ends, how many rows it holds there undrawn. Without this
+    // the last drawn row ran straight into "You have reached the end of the
+    // reviews.", and a run counting reviews took the 10 rows between for none.
+    var open = null;
+    function place(s, y) {
+      if (y < 0) above.push(s);
+      else if (y >= vh) below.push(s);
+      else vis.push(s);
+    }
+    function closeList() {
+      if (open && open.end) place(open.end, open.endY);
+      open = null;
+    }
     function walk(root) {
       var walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, null);
       var n;
       while ((n = walker.nextNode())) {
+        if (open && !composedContains(open.el, n)) closeList();
         if (n.nodeType === 1) {
           if (n.shadowRoot) walk(n.shadowRoot);
+          var l = lists.get(n);
+          if (l) {
+            closeList();
+            open = l;
+            if (l.start) place(l.start, l.startY);
+          }
           continue;
         }
         var s = norm(n.nodeValue);
@@ -974,6 +995,7 @@
       }
     }
     walk(document.body || document.documentElement);
+    closeList();
     var text = vis.join('\n');
     if (below.length && text.length < MAX_TEXT - 200) {
       text += '\n[below the visible area]\n' + below.join('\n');
@@ -1078,6 +1100,69 @@
     return out.slice(0, 6);
   }
 
+  // Lists that draw only the rows near the view (a virtual list): a box more
+  // than two screens tall whose drawn children cover much less of it. Its rows
+  // far from the view are not in the page at all, so its text never holds
+  // them. For each such list: the parts that hold rows now and the part in
+  // view, in the list's own coordinates, so the run can tell which rows it has
+  // never had in front of it.
+  function drawnLists() {
+    var vh = window.innerHeight, out = [], marks = new Map();
+    var all = document.body ? document.body.getElementsByTagName('*') : [];
+    for (var i = 0; i < all.length && out.length < 4; i++) {
+      var el = all[i];
+      if (el.childElementCount < 1 || !(el.offsetHeight > 2 * vh)) continue;
+      var box = el.getBoundingClientRect(), spans = [], heights = [];
+      for (var c = el.firstElementChild; c; c = c.nextElementSibling) {
+        var r = c.getBoundingClientRect();
+        if (r.height <= 0) continue;
+        spans.push([Math.max(0, r.top - box.top), Math.min(box.height, r.bottom - box.top)]);
+        heights.push(r.height);
+      }
+      spans.sort(function (a, b) { return a[0] - b[0]; });
+      var merged = [];
+      spans.forEach(function (s) {
+        var last = merged[merged.length - 1];
+        if (last && s[0] <= last[1] + 24) last[1] = Math.max(last[1], s[1]);
+        else merged.push([s[0], s[1]]);
+      });
+      var drawn = merged.reduce(function (a, s) { return a + s[1] - s[0]; }, 0);
+      if (drawn >= 0.85 * box.height) continue;
+      heights.sort(function (a, b) { return a - b; });
+      var row = heights.length ? heights[heights.length >> 1] : 0;
+      out.push({
+        key: keyOf(el), h: Math.round(box.height), row: Math.round(row),
+        drawn: merged.map(function (s) { return [Math.round(s[0]), Math.round(s[1])]; }),
+        view: [Math.round(Math.max(0, -box.top)), Math.round(Math.max(0, Math.min(box.height, vh - box.top)))],
+      });
+      var least = Math.max(24, row / 2), mark = { el: el };
+      var first = merged.length ? merged[0][0] : box.height, last = merged.length ? merged[merged.length - 1][1] : 0;
+      function rows(px) { return row ? 'about ' + Math.max(1, Math.round(px / row)) + ' more rows' : 'more rows'; }
+      if (first >= least) {
+        mark.start = '[' + rows(first) + ' of this list above here, not drawn: the page draws them only when they are scrolled into view]';
+        mark.startY = box.top + first - 1;
+      }
+      if (box.height - last >= least && merged.length) {
+        mark.end = '[' + rows(box.height - last) + ' of this list below here, not drawn: the page draws them only when they are scrolled into view]';
+        mark.endY = box.top + last;
+      }
+      if (mark.start || mark.end) marks.set(el, mark);
+    }
+    return { items: out, marks: marks };
+  }
+
+  // A name for an element that stays the same across snapshots of one page.
+  function keyOf(el) {
+    var parts = [];
+    for (var e = el; e && e !== document.body && parts.length < 4; e = e.parentElement) {
+      if (e.id) { parts.unshift('#' + e.id); break; }
+      var i = 0;
+      for (var s = e; (s = s.previousElementSibling);) if (s.tagName === e.tagName) i++;
+      parts.unshift(e.tagName.toLowerCase() + ':' + i);
+    }
+    return parts.join('>');
+  }
+
   function snapshot() {
     touch();
     var all = collect(), cands = [], unoffered = [], behind = 0;
@@ -1111,7 +1196,7 @@
     });
     var de = document.documentElement;
     var maxY = Math.max(0, Math.max(de.scrollHeight, document.body ? document.body.scrollHeight : 0) - window.innerHeight);
-    var page = pageText(), text = page.text;
+    var lists = drawnLists(), page = pageText(lists.marks), text = page.text;
     var dialog = layer ? layerInfo(layer) : null;
     if (dialog) text = '[dialog] ' + dialog.text + '\n' + text;
     return JSON.stringify({
@@ -1121,6 +1206,7 @@
       text: text.slice(0, MAX_TEXT), above: page.above, textCut: page.cut,
       mutations: mutations, actions: actions, unoffered: unoffered,
       dialogs: drain(), hook: mainHook, dialog: dialog, behind: behind, frames: framesOf(),
+      lists: lists.items,
     });
   }
 

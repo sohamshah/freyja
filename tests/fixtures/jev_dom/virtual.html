@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Virtual list</title>
+<style>
+  body { margin: 0; font: 14px sans-serif; }
+  #v { position: relative; }
+  #v .row { position: absolute; left: 0; right: 0; height: 50px; }
+  #plain div { height: 40px; }
+</style>
+</head>
+<body>
+<h1>Rows</h1>
+<!-- A list that draws only the rows near the view, as a long feed does. -->
+<div id="v"></div>
+<p>End of list</p>
+<!-- A long list that draws every row. -->
+<div id="plain"></div>
+<script>
+  var N = 100, ROW = 50, OVER = 3, v = document.getElementById('v');
+  v.style.height = (N * ROW) + 'px';
+  function draw() {
+    var top = v.getBoundingClientRect().top;
+    var from = Math.max(0, Math.floor(-top / ROW) - OVER);
+    var to = Math.min(N, Math.ceil((innerHeight - top) / ROW) + OVER);
+    v.textContent = '';
+    for (var i = from; i < to; i++) {
+      var r = document.createElement('div');
+      r.className = 'row';
+      r.style.top = (i * ROW) + 'px';
+      r.textContent = 'Row ' + (i + 1);
+      v.appendChild(r);
+    }
+  }
+  window.draw = draw;
+  addEventListener('scroll', draw);
+  draw();
+  var p = document.getElementById('plain');
+  for (var i = 0; i < 60; i++) {
+    var d = document.createElement('div');
+    d.textContent = 'Plain ' + (i + 1);
+    p.appendChild(d);
+  }
+</script>
+</body>
+</html>

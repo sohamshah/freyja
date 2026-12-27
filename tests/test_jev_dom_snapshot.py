@@ -127,6 +127,7 @@ import contextlib
 
 PATTERNS = ROOT / "tests/fixtures/jev_dom/patterns.html"
 LISTS = ROOT / "tests/fixtures/jev_dom/lists.html"
+VIRTUAL = ROOT / "tests/fixtures/jev_dom/virtual.html"
 
 
 @contextlib.contextmanager
@@ -194,6 +195,37 @@ def patterns():
 def lists():
     with _open(LISTS) as p:
         yield p
+
+
+def test_a_list_that_draws_only_the_rows_near_the_view_says_which_it_drew():
+    """A count over a long feed read the screens each "Load more" left in view
+    and missed rows no screen held. The snapshot names such a list with the
+    parts it holds rows for; a long list that draws every row is not named."""
+    with _open(VIRTUAL) as p:
+        # The window can get its size after the page first drew.
+        p.eval("window.draw(); 0")
+        snap = p.snap()
+        (top,) = snap["lists"]
+        assert top["key"] == "#v" and top["h"] == 5000 and top["row"] == 50
+        # The rows in view and a few past it, from the list's top.
+        ((start, end),) = top["drawn"]
+        assert start == 0 == top["view"][0] and top["view"][1] < end < 5000 and end % 50 == 0
+        # The text says where the undrawn rows are, between the last drawn row
+        # and what follows the list, and not for the list that draws every row.
+        lines = snap["text"].splitlines()
+        mark = lines.index(
+            f"[about {100 - end // 50} more rows of this list below here, not drawn: "
+            "the page draws them only when they are scrolled into view]"
+        )
+        assert lines[mark - 1] == f"Row {end // 50}" and lines[mark + 1] == "End of list"
+        assert sum("not drawn" in line for line in lines) == 1
+        p.eval("window.scrollTo(0, 2500); window.draw(); 0")
+        mid_snap = p.snap()
+        (mid,) = mid_snap["lists"]
+        assert mid["drawn"][0][0] <= mid["view"][0] < mid["view"][1] <= mid["drawn"][-1][1]
+        assert 2000 < mid["view"][0] < 2600
+        assert "of this list above here, not drawn" in mid_snap["above"]
+        assert "of this list below here, not drawn" in mid_snap["text"]
 
 
 def _by_label(snap, label):

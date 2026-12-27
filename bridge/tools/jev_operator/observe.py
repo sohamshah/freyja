@@ -168,6 +168,11 @@ class Observation:
     # A web page's whole text, in view first, then below and above the view.
     # Empty where the surface reads no more than screen_text.
     page_text: str = ""
+    # Lists on a web page that draw only the rows near the view, each as
+    # {"key", "h", "row", "drawn": [[top, bottom], ...], "view": [top, bottom]}
+    # in the list's own pixels; the key names the page and the list. Rows far
+    # from the view are not in the page, so page_text never holds them.
+    drawn_lists: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def full_text(self) -> str:
@@ -280,7 +285,12 @@ class Observation:
             h.update(e.fingerprint().encode())
         return h.hexdigest()[:16]
 
-    def to_state(self, history: list[dict[str, Any]], subgoal: str | None) -> dict[str, Any]:
+    def to_state(
+        self,
+        history: list[dict[str, Any]],
+        subgoal: str | None,
+        subgoal_actions: list[str] | None = None,
+    ) -> dict[str, Any]:
         state: dict[str, Any] = {
             "app": {
                 "name": self.app_name,
@@ -301,6 +311,11 @@ class Observation:
             state["elements_truncated"] = True
         if subgoal:
             state["current_subgoal"] = subgoal
+            # What ran since the planner set it: recent_actions alone showed the
+            # "Load more reviews" click from before it, and Jev called the
+            # sub-goal "Click Load more reviews" done without clicking (17 times
+            # in live runs, 4 in one eval run).
+            state["actions_since_subgoal"] = list(subgoal_actions or [])[-8:] or "none yet"
         return state
 
 

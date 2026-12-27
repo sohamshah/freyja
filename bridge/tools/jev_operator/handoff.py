@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import os
 import re
@@ -103,9 +104,22 @@ def completer_from_provider(
     used here. ``on_call`` hears each call's tokens, in the shape of the
     runner's on_llm_call."""
 
+    # A door call is one message that no later call continues: writing it to the
+    # prompt cache billed 2.4M tokens at 1.25x input in one run of the 75 eval
+    # tasks, and none of it was read. The system prompt stays cached.
+    try:
+        takes = "cache_tail" in inspect.signature(provider.complete).parameters
+    except (TypeError, ValueError):
+        takes = False
+    one_off = {"cache_tail": False} if takes else {}
+
     async def run(messages: list[Message], system_prompt: str, max_tokens: int) -> str:
         resp = await asyncio.to_thread(
-            provider.complete, messages, system_prompt=system_prompt, max_tokens=max_tokens
+            provider.complete,
+            messages,
+            system_prompt=system_prompt,
+            max_tokens=max_tokens,
+            **one_off,
         )
         text = getattr(resp, "content", "") or ""
         usage = getattr(resp, "usage", None)
@@ -188,6 +202,7 @@ class LLMHelper:
                 "ms": ms,
                 "stop_reason": stop,
                 "input_tokens": usage[0],
+                "cache_read_tokens": cache[0],
                 "cache_write_tokens": cache[1],
                 "output_tokens": usage[1],
                 "raw": text[:2000],
@@ -281,6 +296,7 @@ class LLMHelper:
         start_screen: str = "",
         pixels: bool = False,
         earlier_text: str = "",
+        unread_lists: list[str] | None = None,
     ) -> dict[str, Any] | None:
         if surface == "dom" and pixels and screenshot is not None:
             # A page that draws its own controls (a canvas, an embedded
@@ -403,7 +419,11 @@ class LLMHelper:
             "operator does its first step again. "
             "Use done only when the goal is met: the screen shows it, or, for a goal that "
             "only asks to read or report, screen_text and earlier_screens_text together hold "
-            "all it asks for. Use give_up when the goal cannot be achieved from here "
+            "all it asks for. unread_list_parts, when present, names parts of a list that "
+            "draws only the rows near the view and that no screen ever held: a goal about "
+            "every item of a kind there (a count, a list, a total) is not met while it names "
+            "one, and the subgoal is to scroll to the nearest. "
+            "Use give_up when the goal cannot be achieved from here "
             "(login, missing data, destructive step needing a human). note is one short sentence. "
             "Stay inside the goal: never change settings or preferences, or do anything the goal "
             "did not ask for. Never switch a view just to read it (a Finder window to list view "
@@ -428,6 +448,8 @@ class LLMHelper:
             payload["start_screen_text"] = start_screen[:START_SCREEN_CHARS]
         if earlier_text:
             payload["earlier_screens_text"] = earlier_text
+        if unread_lists:
+            payload["unread_list_parts"] = list(unread_lists)
         if app_notes:
             payload[NOTES_LABEL] = app_notes
         if screenshot and screenshot_size:
@@ -465,6 +487,7 @@ class LLMHelper:
         run_seconds: int | None = None,
         screenshot: bytes | None = None,
         media_type: str = "image/jpeg",
+        unread_lists: list[str] | None = None,
     ) -> dict[str, Any] | None:
         system = (
             "You judge whether a desktop automation achieved its goal, from the final screen and the action log. "
@@ -511,6 +534,10 @@ class LLMHelper:
             "smart quotes or dashes, autocorrected spelling) counts as entered; "
             "say so in the summary. If the operator entered text it composed itself (a count, "
             "a date, a summary), check it against the screen; a wrong value means not satisfied. "
+            "unread_list_parts, when present, names parts of a list that draws only the rows "
+            "near the view and that no screen ever held: a count, list or total of that list's "
+            "items is not satisfied while it names one, because those rows were never read; the "
+            "subgoal is to scroll to the nearest part it names. "
             "A subgoal must stay inside the goal: never propose changing settings or preferences, "
             "or anything else the goal did not ask for, and never a view switch just to read what "
             "the table lists. "
@@ -531,6 +558,8 @@ class LLMHelper:
         }
         if earlier_text:
             payload["earlier_screens_text"] = earlier_text
+        if unread_lists:
+            payload["unread_list_parts"] = list(unread_lists)
         if planner_notes:
             payload["planner_notes"] = list(planner_notes)
         if run_seconds is not None:

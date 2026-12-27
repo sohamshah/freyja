@@ -768,6 +768,7 @@ class DOMSurface:
             truncated=truncated,
             raw_tree=None,
             page_text=page_text,
+            drawn_lists=_drawn_lists(url, snap.get("lists")),
         )
         self._viewport_h = int((snap.get("viewport") or {}).get("h") or 0)
         return obs
@@ -945,6 +946,25 @@ def _dialog(d: Any) -> dict[str, str] | None:
         "title": _clip(str(d.get("title") or ""), 120),
         "text": _clip(str(d.get("text") or ""), 600),
     }
+
+
+def _drawn_lists(url: str, lists: Any) -> list[dict[str, Any]]:
+    """The snapshot's partly drawn lists, each keyed by its page (the address
+    without its fragment) and its place on it."""
+    page = url.split("#", 1)[0]
+    out: list[dict[str, Any]] = []
+    for item in lists if isinstance(lists, list) else []:
+        try:
+            out.append({
+                "key": f"{page} {item['key']}",
+                "h": int(item["h"]),
+                "row": int(item.get("row") or 0),
+                "drawn": [(int(a), int(b)) for a, b in item.get("drawn") or []],
+                "view": tuple(int(x) for x in item.get("view") or (0, 0)),
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
 
 
 def _frame_line(f: dict[str, Any]) -> str:

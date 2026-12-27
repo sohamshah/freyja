@@ -566,6 +566,7 @@ class AnthropicProvider:
         thinking: ThinkingConfig | None = None,
         tool_choice: dict | str | None = None,
         reply_effort: str | None = None,
+        cache_tail: bool = True,
     ) -> ProviderResponse:
         """
         Send a completion request to Claude (synchronous).
@@ -581,6 +582,9 @@ class AnthropicProvider:
                 per-message effort change after the last message, so the
                 request keeps ``thinking``'s effort and reads a prompt cached
                 with it. Ignored unless ``takes_reply_effort(thinking)``.
+            cache_tail: Write the conversation up to its end to the prompt
+                cache. False for a one-off request that no later request
+                continues: the write bills 1.25x input and is never read.
 
         Returns:
             ProviderResponse with content, usage, and thinking blocks
@@ -597,6 +601,7 @@ class AnthropicProvider:
             thinking=thinking,
             tool_choice=tool_choice,
             reply_effort=reply_effort,
+            cache_tail=cache_tail,
         )
 
         # Make request
@@ -1119,6 +1124,7 @@ class AnthropicProvider:
         thinking: ThinkingConfig | None = None,
         tool_choice: dict | str | None = None,
         reply_effort: str | None = None,
+        cache_tail: bool = True,
     ) -> dict[str, Any]:
         """Build the API request kwargs."""
         # Convert messages to Anthropic format
@@ -1182,7 +1188,8 @@ class AnthropicProvider:
         # the cache, so every turn re-processed the entire transcript at full
         # input rate — by far the largest recurring cost in a long session, and
         # the reason a forked session couldn't reuse its parent's prefix.
-        _try_cache_conversation_tail(anthropic_messages)
+        if cache_tail:
+            _try_cache_conversation_tail(anthropic_messages)
 
         # Anthropic format: {"type": "tool", "name": "..."}. "none" is the
         # provider-neutral spelling the compactor uses.
