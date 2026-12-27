@@ -178,8 +178,8 @@ async def test_config_defaults_pick_the_live_seat_and_report_missing_keys(tmp_pa
     (ev,) = events_of(events, "voice_config")
     cfg = ev["config"]
     assert cfg["enabled"] is True
-    assert cfg["model"] == "gpt-live-1"  # the default transport is the GPT-Live seat
-    assert cfg["liveBackend"] == "gpt-6.1-sol"
+    assert cfg["model"] == "gpt-live-1.2"  # the default transport is the GPT-Live seat
+    assert cfg["liveBackend"] == "gpt-6.2-sol"
     assert cfg["model"] in cfg["available"]["models"]
     assert cfg["liveBackend"] in cfg["available"]["backends"]
     assert cfg["voice"] in cfg["available"]["voices"]
@@ -199,7 +199,7 @@ async def test_config_roundtrip_persists(tmp_path, monkeypatch):
     await svc.handle_set_config(
         {
             "patch": {
-                "model": "gpt-realtime",
+                "model": "gpt-realtime-2.1",
                 "voice": "cedar",
                 "idleTimeoutSec": 40,
                 "proactiveVoice": True,
@@ -208,7 +208,7 @@ async def test_config_roundtrip_persists(tmp_path, monkeypatch):
         }
     )
     (ev,) = events_of(events, "voice_config")
-    assert ev["config"]["model"] == "gpt-realtime"
+    assert ev["config"]["model"] == "gpt-realtime-2.1"
     assert ev["config"]["voice"] == "cedar"
     assert ev["config"]["idleTimeoutSec"] == 40
     assert ev["config"]["proactiveVoice"] is True
@@ -220,11 +220,34 @@ async def test_config_roundtrip_persists(tmp_path, monkeypatch):
     await svc2.start()
     await svc2.handle_get_config({})
     (ev2,) = events_of(events2, "voice_config")
-    assert ev2["config"]["model"] == "gpt-realtime"
+    assert ev2["config"]["model"] == "gpt-realtime-2.1"
     assert ev2["config"]["voice"] == "cedar"
     assert ev2["config"]["idleTimeoutSec"] == 40
     assert ev2["config"]["proactiveVoice"] is True
     assert ev2["config"]["quietHours"] == {"start": 23, "end": 7}
+
+
+async def test_retiring_voice_seats_move_to_their_replacements(tmp_path):
+    """OpenAI shuts down gpt-realtime and gpt-realtime-mini on 2027-01-20 and
+    gpt-live-1 on 2027-06-01. The saved config holds every key, so the old
+    default is pinned for anyone who ever changed a voice setting; it must
+    load as the replacement, and a patch naming an old seat lands there too."""
+    for old, new in (
+        ("gpt-realtime", "gpt-realtime-2.1"),
+        ("gpt-realtime-mini", "gpt-realtime-2.1-mini"),
+        ("gpt-live-1", "gpt-live-1.2"),
+    ):
+        base = tmp_path / old
+        svc, events = make_service(base, model=old)
+        await svc.start()
+        assert svc.get_config()["model"] == new, old
+        assert old not in svc.get_config()["available"]["models"]
+        await svc.handle_set_config({"patch": {"model": "gpt-live-1.1"}})
+        await svc.handle_set_config({"patch": {"model": old}})
+        assert svc.get_config()["model"] == new, old
+        # A version that is not retiring stays exactly as chosen.
+        await svc.handle_set_config({"patch": {"model": "gpt-live-1.1"}})
+        assert svc.get_config()["model"] == "gpt-live-1.1"
 
 
 async def test_config_patch_validation(tmp_path):
@@ -1459,7 +1482,7 @@ def _verb_cmd(voice_session_id, call_id, tool, args=None, heard=""):
 
 async def test_live_session_start_skips_the_mint(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    svc, events = make_service(tmp_path, model="gpt-live-1")
+    svc, events = make_service(tmp_path, model="gpt-live-1.2")
     await svc.start()
     calls = install_fake_httpx(monkeypatch, [])
     await svc.handle_session_start({})
@@ -1467,15 +1490,15 @@ async def test_live_session_start_skips_the_mint(tmp_path, monkeypatch):
     (ready,) = events_of(events, "voice_session_ready")
     assert ready["transport"] == "live"
     assert ready["clientSecret"] == ""
-    assert ready["model"] == "gpt-live-1"
-    assert ready["backendModel"] == "gpt-6.1-sol"
+    assert ready["model"] == "gpt-live-1.2"
+    assert ready["backendModel"] == "gpt-6.2-sol"
     assert ready["voiceSessionId"] == svc._active_session_id
 
 
 async def test_live_connect_creates_the_session(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     svc, events = make_service(
-        tmp_path, verbs=[FakeVerb("spotify.play", run=None)], model="gpt-live-1"
+        tmp_path, verbs=[FakeVerb("spotify.play", run=None)], model="gpt-live-1.2"
     )
     await svc.start()
     await svc.handle_set_config({"patch": {"liveBackend": "gpt-6-luna", "voice": "cedar"}})
@@ -1506,7 +1529,7 @@ async def test_live_connect_creates_the_session(tmp_path, monkeypatch):
     session = body["session"]
     # strict schema: only the fields GPT-Live accepts at startup
     assert set(session) == {"model", "instructions", "audio", "delegation"}
-    assert session["model"] == "gpt-live-1"
+    assert session["model"] == "gpt-live-1.2"
     assert session["audio"] == {"output": {"voice": "cedar"}}
     assert "You are Freyja" in session["instructions"]
     assert "with gpt-6-luna doing the thinking" in session["instructions"]
@@ -1532,7 +1555,7 @@ async def test_live_connect_creates_the_session(tmp_path, monkeypatch):
 
 async def test_live_connect_refuses_a_stale_session(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    svc, events = make_service(tmp_path, model="gpt-live-1")
+    svc, events = make_service(tmp_path, model="gpt-live-1.2")
     calls = install_fake_httpx(monkeypatch, [])
     await svc.handle_live_connect({"voiceSessionId": "voice-000000000000", "sdp": "v=0"})
     assert calls == []
@@ -1543,7 +1566,7 @@ async def test_live_connect_refuses_a_stale_session(tmp_path, monkeypatch):
 
 async def test_live_connect_4xx_answers_not_ok(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    svc, events = make_service(tmp_path, model="gpt-live-1")
+    svc, events = make_service(tmp_path, model="gpt-live-1.2")
     await svc.handle_session_start({})
     sid = svc._active_session_id
     calls = install_fake_httpx(

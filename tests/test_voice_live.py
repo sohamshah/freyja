@@ -78,6 +78,10 @@ class _LiveRegistry:
 
 
 def _make_service(tmp_path):
+    """The realtime seat, pinned in memory and on disk (svc.start() reloads
+    the file). The default seat is GPT-Live, which mints through a different
+    endpoint and needs the full verb registry; since that default landed
+    (e5efeaa, 2026-09-28) these realtime tests minted the wrong seat."""
     events: list[dict] = []
     svc = VoiceService(
         SimpleNamespace(default_model="test-model"),
@@ -85,6 +89,10 @@ def _make_service(tmp_path):
         registry=_LiveRegistry(),
         emit_fn=events.append,
     )
+    cfg_path = tmp_path / "voice" / "config.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps({"model": _LIVE_MODEL}))
+    svc._config["model"] = _LIVE_MODEL
     return svc, events
 
 
@@ -238,7 +246,7 @@ async def test_gpt_live_accepts_the_production_session_config(tmp_path):
     svc = VoiceService(SimpleNamespace(), base_dir=tmp_path / "voice", emit_fn=lambda e: None)
     svc._log = lambda *a: None
     config = svc._build_live_session_config(svc._ensure_registry())
-    assert config["model"] == "gpt-live-1"
+    assert config["model"] == "gpt-live-1.2"
     async with websockets.connect(
         "wss://api.openai.com/v1/live/sessions",
         additional_headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"},

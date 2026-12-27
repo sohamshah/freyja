@@ -19,8 +19,9 @@ Ask only read-only things: the verbs really run on this Mac.
     # --electron runs the page on the app's own Electron/Chromium
     # (node_modules/electron) instead of system Chrome
 
-    # --model gpt-live-1.2 runs another GPT-Live seat than the default, and
-    # --port 8766 lets two runs share the machine
+    # --model gpt-live-1.1 runs another GPT-Live seat than the default,
+    # --backend gpt-6.2-sol another Responses backend, and --port 8766 lets
+    # two runs share the machine
 
     # multi-monitor without touching the real screens: a synthetic
     # three-display desk (laptop + two monitors above it), distinct
@@ -74,16 +75,27 @@ def load_key() -> None:
 async def speech_wav(text: str, path: Path, tail_sec: float = 2.0) -> float:
     # gpt-4o-mini-tts shuts down 2027-01-06; the announcements' Realtime TTS
     # reads the utterance instead (24 kHz PCM, as before).
-    pcm, _said = await _realtime_speak(
-        os.environ["OPENAI_API_KEY"], "gpt-realtime-2.1-mini", "alloy", text
-    )
     import array
     import random
+
+    # The TTS take is sometimes silent: 5.5 s of PCM with no sample above the
+    # noise floor (2026-12-27). The session then hears nothing and the run
+    # fails as if the voice seat were deaf. Retake instead, and say so if
+    # every take is silent.
+    for _take in range(3):
+        pcm, _said = await _realtime_speak(
+            os.environ["OPENAI_API_KEY"], "gpt-realtime-2.1-mini", "alloy", text
+        )
+        speech = array.array("h", pcm)
+        if speech and max(abs(v) for v in speech) > 2000:
+            break
+        print("  tts take was silent; asking again")
+    else:
+        raise SystemExit("e2e: the TTS returned silence three times; no utterance to play")
 
     # A real mic never sends digital zeros: lay the speech over a faint
     # (~-60 dBFS) noise floor that runs for the whole capture.
     rnd = random.Random(3)
-    speech = array.array("h", pcm)
     lead, tail = 24000 * 3, int(24000 * tail_sec)
     samples = array.array("h", (rnd.randint(-30, 30) for _ in range(lead + len(speech) + tail)))
     for i, v in enumerate(speech):
@@ -223,6 +235,7 @@ async def main(
     fake_desk: bool = False,
     model: str | None = None,
     port: int = PORT,
+    backend: str | None = None,
 ) -> int:
     load_key()
     work = Path(tempfile.mkdtemp(prefix="galdr-live-e2e-"))
@@ -254,7 +267,10 @@ async def main(
     await svc.start()
     if model:
         await svc.handle_set_config({"patch": {"model": model}})
-    print(f"  voice model: {svc.get_config()['model']}")
+    if backend:
+        await svc.handle_set_config({"patch": {"liveBackend": backend}})
+    cfg = svc.get_config()
+    print(f"  voice model: {cfg['model']} · backend: {cfg['liveBackend']}")
     if fake_desk:
         install_fake_desk()
         print("  fake desk: 3 synthetic displays (laptop + two monitors above)")
@@ -400,7 +416,7 @@ if __name__ == "__main__":
     fake_desk = "--fake-desk" in argv
     argv = [a for a in argv if a not in ("--fake-screen", "--electron", "--fake-desk")]
     options: dict[str, str] = {}
-    for name in ("--model", "--port"):
+    for name in ("--model", "--port", "--backend"):
         if name in argv:
             at = argv.index(name)
             options[name] = argv[at + 1]
@@ -411,5 +427,6 @@ if __name__ == "__main__":
         main(
             utterance, listen, fake, electron, fake_desk,
             model=options.get("--model"), port=int(options.get("--port", PORT)),
+            backend=options.get("--backend"),
         )
     ))

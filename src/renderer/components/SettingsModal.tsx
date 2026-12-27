@@ -405,7 +405,7 @@ function VoiceSettings() {
   // GPT-Live (docs/GALDR-LIVE.md) is full duplex — no turn detection to
   // pick — and delegates reasoning + tools to a backend model instead.
   const live = config.model.startsWith('gpt-live')
-  const liveBackend = config.liveBackend ?? 'gpt-6.1-sol'
+  const liveBackend = config.liveBackend ?? 'gpt-6.2-sol'
   const backendOptions = config.available.backends ?? [liveBackend]
   const backends = backendOptions.includes(liveBackend)
     ? backendOptions

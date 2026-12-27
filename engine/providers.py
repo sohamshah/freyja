@@ -558,7 +558,9 @@ class ModelFallbackChain:
 MODEL_REGISTRY: dict[str, dict[str, object]] = {
     # Anthropic models
     "claude-fable-5-2": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
-    "claude-fable-5-2-fast": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
+    "claude-fable-5-2-fast": {
+        "provider": "anthropic", "context_window": 1_000_000, "thinking": True,
+    },
     "claude-fable-5-1": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
     "claude-fable-5": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},
     "claude-opus-5-6": {"provider": "anthropic", "context_window": 1_000_000, "thinking": True},

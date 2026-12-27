@@ -78,9 +78,7 @@ export type VoiceUsage = {
 type Rate = { textIn: number; textOut: number; audioIn: number; audioOut: number; cached: number }
 const VOICE_RATES: Record<string, Rate> = {
   'gpt-realtime-2.1': { textIn: 4, textOut: 16, audioIn: 32, audioOut: 64, cached: 0.4 },
-  'gpt-realtime': { textIn: 4, textOut: 16, audioIn: 32, audioOut: 64, cached: 0.4 },
   'gpt-realtime-2.1-mini': { textIn: 0.6, textOut: 2.4, audioIn: 10, audioOut: 20, cached: 0.3 },
-  'gpt-realtime-mini': { textIn: 0.6, textOut: 2.4, audioIn: 10, audioOut: 20, cached: 0.3 },
 }
 const DEFAULT_RATE: Rate = VOICE_RATES['gpt-realtime-2.1-mini']
 
@@ -91,6 +89,7 @@ const DEFAULT_RATE: Rate = VOICE_RATES['gpt-realtime-2.1-mini']
 // mirroring engine/providers.py; unlisted backends price at sol's rates.
 const LIVE_USD_PER_MIN = 0.05
 const BACKEND_RATES: Record<string, { input: number; cached: number; output: number }> = {
+  'gpt-6.2-sol': { input: 2, cached: 0.1, output: 10 },
   'gpt-6.1-sol': { input: 2, cached: 0.1, output: 10 },
   'gpt-6-luna': { input: 0.1, cached: 0.01, output: 0.5 },
   'gpt-6-astra': { input: 10, cached: 1, output: 50 },
@@ -98,8 +97,8 @@ const BACKEND_RATES: Record<string, { input: number; cached: number; output: num
 
 function priceUsage(u: Omit<VoiceUsage, 'estCostUsd'>, model: string | undefined): number {
   if (model?.startsWith('gpt-live')) {
-    const backend = useVoiceStore.getState().config?.liveBackend ?? 'gpt-6.1-sol'
-    const b = BACKEND_RATES[backend] ?? BACKEND_RATES['gpt-6.1-sol']
+    const backend = useVoiceStore.getState().config?.liveBackend ?? 'gpt-6.2-sol'
+    const b = BACKEND_RATES[backend] ?? BACKEND_RATES['gpt-6.2-sol']
     return (
       ((u.liveSeconds ?? 0) / 60) * LIVE_USD_PER_MIN +
       (u.inputText * b.input + u.inputCached * b.cached + u.outputText * b.output) / 1_000_000
@@ -276,7 +275,7 @@ function projectRegister(firstUtterance?: string): void {
     // No real parent — a root row, operator-initiated (wokenBy 'operator').
     parentSessionId: '',
     title: firstUtterance ? voiceTitleFrom(firstUtterance) : 'Voice exchange',
-    model: cfg?.model || 'gpt-realtime',
+    model: cfg?.model || 'gpt-live-1.2',
     // agentType is the sidebar's badge hook — SessionRow renders a small
     // "voice" kicker on rows whose agentType is this marker.
     agentType: VOICE_SESSION_MARKER,

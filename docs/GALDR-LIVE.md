@@ -3,6 +3,8 @@
 *2026-09-28. Supersedes the August "no switch" call (GPT-Live was
 consumer-only then). Contract doc: `docs/GALDR-BUILD.md`.*
 
+**Current defaults (2026-12-27).** The voice seat is `gpt-live-1.2` and the backend is `gpt-6.2-sol`. The plan below names `gpt-live-1` and `gpt-6.1-sol` because those were the defaults when it was written. The seat list is `gpt-live-1.2`, `gpt-live-1.1`, `gpt-realtime-2.1-mini` and `gpt-realtime-2.1`. A saved config that names a seat OpenAI is shutting down loads as its replacement: `gpt-realtime` → `gpt-realtime-2.1` and `gpt-realtime-mini` → `gpt-realtime-2.1-mini` (shutdown 2027-01-20), `gpt-live-1` → `gpt-live-1.2` (shutdown 2027-06-01). The mapping is needed because the saved file holds every key, so anyone who changed any voice setting has the old default model pinned in it.
+
 ## Verdict: switch, keep realtime as a fallback seat
 
 GPT-Live (`gpt-live-1`, API GA 2026-09-11) splits the voice agent in two:
@@ -28,7 +30,8 @@ backend answers a `see_screen` tool with a PNG):
 | `gpt-6-luna` | 2.2 s | $0.10/$0.50 per M |
 | `gpt-6-sol` | 2.3 s | $2/$10 per M |
 | `gpt-6-astra` | 4.7 s | slower; τ-Voice leader; $10/$50 per M |
-| `gpt-6.1-sol` | — | added 2026-09-29; 2.3–2.7 s to read a screenshot with all tools loaded (sol: 3.0 s); $2/$10 — **default** |
+| `gpt-6.1-sol` | — | added 2026-09-29; 2.3–2.7 s to read a screenshot with all tools loaded (sol: 3.0 s); $2/$10; default until 2026-12-27 |
+| `gpt-6.2-sol` | 2.0–2.1 s | 2026-12-27 on `gpt-live-1.2`: 1.6 s from the screenshot call to the backend's answer, against 1.9–2.1 s for 6.1 Sol in the same runs (2.7–2.9 s from end of speech); $2/$10 — **default** |
 
 The voice layer covers backend latency itself ("Let me check…") and
 backchannels mid-utterance. Confirm tokens survive across delegations —
@@ -40,7 +43,7 @@ audio+video sessions cap at 2 min, the base model scores 30% on τ-Voice
 (Extended Thinking 68.6% ≈ GPT-Live-Astra 67.9%), and it's a new vendor,
 key, and WebSocket PCM transport in the renderer. Watch item, not a move.
 
-**Newer versions (2026-12-27).** `gpt-live-1.1` (Nov 19) has better pronunciation, steadier accents and better multilingual transcription. `gpt-live-1.2` (Dec 18) adds live video, ten more voices and a `speech_eagerness` setting. Both cost the same $0.05/min and take the session object below unchanged: `scripts/e2e_galdr_live.py --fake-screen --model <id>` passed on each. Freyja does not send video or `speech_eagerness`. OpenAI shuts down `gpt-live-1` on 2027-06-01, so the default must move before then.
+**Newer versions (2026-12-27).** `gpt-live-1.1` (Nov 19) has better pronunciation, steadier accents and better multilingual transcription. `gpt-live-1.2` (Dec 18) adds live video, ten more voices and a `speech_eagerness` setting. Both cost the same $0.05/min and take the session object below unchanged: `scripts/e2e_galdr_live.py --fake-screen --model <id>` passed on each. Freyja does not send video or `speech_eagerness`. OpenAI shuts down `gpt-live-1` on 2027-06-01; the default moved to `gpt-live-1.2` on 2026-12-27. `--backend <id>` picks the Responses backend for a run, which is how the 6.2 Sol timings above were taken.
 
 ## Protocol facts we build on (all verified live)
 

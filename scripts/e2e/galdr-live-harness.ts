@@ -70,7 +70,7 @@ engine.on('toolCall', async (callId, name, argumentsJson) => {
 engine
   .start({
     transport: 'live',
-    model: 'gpt-live-1',
+    model: 'gpt-live-1.2',
     exchangeSdp: async (sdp) => {
       const res = await fetch('/connect', { method: 'POST', body: JSON.stringify({ sdp }) })
       const ev = await res.json()

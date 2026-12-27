@@ -131,7 +131,10 @@ _CONFIG_KEYS = (
 )
 _CONFIG_DEFAULTS: dict[str, Any] = {
     "enabled": True,
-    "model": "gpt-live-1",
+    # gpt-live-1.2 (Dec 18): same $0.05/min and session object as gpt-live-1,
+    # with better pronunciation and transcription (1.1) plus video and more
+    # voices Freyja does not use yet. e2e_galdr_live.py passed on it.
+    "model": "gpt-live-1.2",
     "voice": "marin",
     "vadMode": "semantic_vad",
     "idleTimeoutSec": 25,
@@ -144,11 +147,13 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     # [start, end) treating wrap-around (22..8 spans midnight).
     "quietHours": {"start": 22, "end": 8},
     # The Responses model a GPT-Live session delegates reasoning and tool
-    # calls to. Ignored by the realtime seats. gpt-6.1-sol reads a
-    # screenshot tool result in 2.3–2.7 s with all 49 verb tools loaded
-    # (gpt-6-sol 3.0 s at the same price; luna faster but weaker; astra
-    # ~2x slower and 5x the price). Probes 2026-09-28/29.
-    "liveBackend": "gpt-6.1-sol",
+    # calls to. Ignored by the realtime seats. gpt-6.2-sol answers a
+    # screenshot tool result in 1.6 s with all verb tools loaded, against
+    # 1.9–2.1 s for gpt-6.1-sol at the same $2/$10 (e2e_galdr_live.py
+    # --fake-screen on gpt-live-1.2, two runs each, 2026-12-27). Earlier
+    # probes (2026-09-28/29): gpt-6-sol 3.0 s; luna faster but weaker;
+    # astra ~2x slower and 5x the price.
+    "liveBackend": "gpt-6.2-sol",
 }
 
 
@@ -160,19 +165,24 @@ def _default_config() -> dict[str, Any]:
     return cfg
 
 
-# OpenAI's shutdown dates (deprecations page, 2026-12-27): gpt-realtime and
-# gpt-realtime-mini on 2027-01-20, gpt-live-1 on 2027-06-01.
 _AVAILABLE_MODELS = (
     "gpt-live-1.2",
     "gpt-live-1.1",
-    "gpt-live-1",
     "gpt-realtime-2.1-mini",
     "gpt-realtime-2.1",
-    "gpt-realtime",
-    "gpt-realtime-mini",
 )
+# Seats OpenAI is shutting down (deprecations page, 2026-12-27): gpt-realtime
+# and gpt-realtime-mini on 2027-01-20, gpt-live-1 on 2027-06-01. Each maps to
+# its named replacement, on load and on every patch: the saved config holds
+# every key, the model included, so anyone who ever changed a voice setting
+# has the old default pinned, and a new default alone would never reach them.
+_RETIRED_VOICE_MODELS = {
+    "gpt-realtime": "gpt-realtime-2.1",
+    "gpt-realtime-mini": "gpt-realtime-2.1-mini",
+    "gpt-live-1": "gpt-live-1.2",
+}
 _AVAILABLE_VOICES = ("marin", "cedar", "alloy", "echo", "shimmer", "coral")
-_AVAILABLE_BACKENDS = ("gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra")
+_AVAILABLE_BACKENDS = ("gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra")
 # Verbs a GPT-Live backend doesn't get as tools. screen.look sends the
 # screen to a SECOND vision model; a vision backend reads computer.see's
 # screenshot itself, and given both it called screen_look first — one
@@ -526,7 +536,8 @@ class VoiceService:
         # `model` is deliberately a free string (contract §10 reserves the
         # key for future non-OpenAI seats) — no allowlist check.
         if isinstance(patch.get("model"), str) and patch["model"].strip():
-            cfg["model"] = patch["model"].strip()
+            model = patch["model"].strip()
+            cfg["model"] = _RETIRED_VOICE_MODELS.get(model, model)
         if isinstance(patch.get("voice"), str) and patch["voice"].strip():
             cfg["voice"] = patch["voice"].strip()
         if patch.get("vadMode") in _VAD_MODES:
@@ -621,7 +632,7 @@ class VoiceService:
         backend gets the operating manual and one function tool per verb.
         Sequential tool calls: GUI actions must land in order, and each
         returns the screenshot the next one is chosen from."""
-        backend = str(self._config.get("liveBackend") or "gpt-6.1-sol")
+        backend = str(self._config.get("liveBackend") or _CONFIG_DEFAULTS["liveBackend"])
         return {
             "model": str(self._config["model"]),
             "instructions": build_live_instructions(backend),
