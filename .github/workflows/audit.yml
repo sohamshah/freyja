@@ -17,6 +17,18 @@ permissions:
 jobs:
   python:
     runs-on: ubuntu-latest
+    env:
+      # Advisories with no fixed release yet, each with the reason it cannot
+      # reach this app. Drop an entry the day a fix ships — the step after
+      # pip-audit fails when one does, so nobody has to remember.
+      #
+      # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9, 2026-12-22), pillow 13.0.0, the
+      # newest release: ImageMath's integer divide and modulo trap on
+      # INT32_MIN / -1, so a crafted mode-"I" TIFF crashes the process of an
+      # app that runs one of those operators against -1. Freyja never imports
+      # ImageMath (`git grep ImageMath` is empty); it uses Pillow to resize
+      # and re-encode screenshots and pasted images.
+      IGNORED_VULNS: CVE-2026-137940
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,7 +39,32 @@ jobs:
       - name: pip-audit uv.lock
         run: |
           uv export --frozen --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"
-          uvx pip-audit==2.10.1 --disable-pip --require-hashes -r "$RUNNER_TEMP/requirements.txt"
+          uvx pip-audit==2.10.1 --disable-pip --require-hashes -r "$RUNNER_TEMP/requirements.txt" \
+            $(for v in $IGNORED_VULNS; do printf -- '--ignore-vuln %s ' "$v"; done)
+      # Keeps the list above honest: the same audit without the ignores, which
+      # fails only when an ignored advisory has gained a fixed version. Then
+      # the fix is to bump the package and delete its entry.
+      - name: ignored advisories still have no fix
+        run: |
+          uvx pip-audit==2.10.1 --disable-pip --require-hashes -r "$RUNNER_TEMP/requirements.txt" \
+            --format json --output "$RUNNER_TEMP/pip-audit.json" || true
+          if [ ! -s "$RUNNER_TEMP/pip-audit.json" ]; then
+            echo "::notice::pip-audit wrote no report; skipping the fix check"
+            exit 0
+          fi
+          fixed=$(jq -r --arg ids "$IGNORED_VULNS" '
+            ($ids | split(" ")) as $ignored
+            | [ .dependencies[]? as $d
+                | $d.vulns[]?
+                | select(.id as $i | $ignored | index($i))
+                | select((.fix_versions // []) | length > 0)
+                | "\($d.name) \($d.version) \(.id) fixed in \(.fix_versions | join(", "))" ]
+            | join("; ")
+          ' "$RUNNER_TEMP/pip-audit.json")
+          if [ -n "$fixed" ]; then
+            echo "::error::upgrade and drop the ignore: $fixed"
+            exit 1
+          fi
 
   npm:
     runs-on: ubuntu-latest
