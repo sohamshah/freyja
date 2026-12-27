@@ -5393,6 +5393,9 @@ class _BridgeSession:
         # pricing and silently undercounted by 5× on Opus and other
         # providers, and ignored cache reads + cache writes entirely).
         self.cumulative_cost: float = 0.0
+        # Last (requested model, model that actually answered) pair this
+        # session told the operator about — see _on_llm_call.
+        self._served_by_notice: tuple[str, str] | None = None
         # The tokens of those same calls, summed. The runner's usage is
         # reset at each turn, so it holds the turn's tokens, not the
         # session's.
@@ -13304,6 +13307,36 @@ class _BridgeSession:
                             "category": str(category),
                             "explanation": explanation or None,
                             "model": model,
+                            "provider": provider,
+                            "chatVisible": True,
+                        },
+                    }
+                )
+
+            # Another model answered this turn. Anthropic's server-side
+            # refusal fallback retries a declined request on a target from
+            # REFUSAL_FALLBACK_TARGETS, and then keeps serving the thread on
+            # it (sticky routing). Both used to be log-only: a turn the
+            # operator sent to Opus 5.6 could come back from Opus 5.5 with
+            # nothing in the chat to say so. Said once per (requested,
+            # served_by) pair, because sticky routing repeats it every turn.
+            served_by = str(payload.get("served_by") or "").strip()
+            if served_by and (model, served_by) != self._served_by_notice:
+                self._served_by_notice = (model, served_by)
+                emit(
+                    {
+                        "type": "system_event",
+                        "sessionId": self.id,
+                        "subtype": "model_substituted",
+                        "message": (
+                            f"{served_by} answered this turn, not {model}: "
+                            "safeguards on the model you picked declined the "
+                            "request, so the API retried it on the fallback "
+                            "model. Later turns may stay on it."
+                        ),
+                        "details": {
+                            "model": model,
+                            "servedBy": served_by,
                             "provider": provider,
                             "chatVisible": True,
                         },

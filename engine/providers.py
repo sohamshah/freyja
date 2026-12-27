@@ -69,6 +69,14 @@ class ProviderResponse:
     model: str | None = None
     """The model that generated this response."""
 
+    served_by: str | None = None
+    """Set when a DIFFERENT model answered than the one requested: the id
+    that served the turn. A server-side refusal fallback (the API retries a
+    declined request on a target from REFUSAL_FALLBACK_TARGETS) and its
+    sticky routing both do this, and the only other sign is the bridge log.
+    The bridge turns this into a chat-visible notice — an operator who asked
+    for Opus 5.6 and was answered by Opus 5.5 can see which model replied."""
+
     thinking_blocks: list[ThinkingBlock | RedactedThinkingBlock] | None = None
     """Extended thinking blocks from the response, if any."""
 

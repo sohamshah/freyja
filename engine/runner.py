@@ -2822,6 +2822,10 @@ class AsyncAgentRunner:
             "cache_write_tokens": usage.cache_write_tokens if usage else 0,
             "reasoning_tokens": usage.reasoning_tokens if usage else 0,
             "stop_reason": response.stop_reason if response else None,
+            # Set when another model answered: a server-side refusal
+            # fallback or its sticky routing. The bridge says so in the
+            # chat — otherwise the swap shows up only in the log.
+            "served_by": getattr(response, "served_by", None) if response else None,
             # `stop_details` is the structured refusal categorization
             # Anthropic Opus 4.7+ returns alongside stop_reason="refusal".
             # Surfaced here so a consumer (the bridge) can route a refusal

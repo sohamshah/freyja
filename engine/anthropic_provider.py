@@ -1566,14 +1566,17 @@ class AnthropicProvider:
                 to_model = (raw.get("to") or {}).get("model", "?")
                 fallback_switches.append(f"{from_model} declined → {to_model}")
 
+        served_by: str | None = None
         if fallback_switches:
+            served_by = str(getattr(response, "model", "") or "") or None
             logger.warning(
                 "refusal fallback engaged | requested=%s | %s | served_by=%s",
                 self._model,
                 "; ".join(fallback_switches),
-                getattr(response, "model", "?"),
+                served_by or "?",
             )
         elif getattr(response, "model", None) and self._model not in str(response.model):
+            served_by = str(response.model)
             # Sticky fallback routing serves the turn directly on the
             # fallback model with no fallback block — the model name on
             # the response is the only signal.
@@ -1634,6 +1637,7 @@ class AnthropicProvider:
             stop_reason=response.stop_reason,
             stop_details=stop_details,
             model=response.model,
+            served_by=served_by,
             thinking_blocks=thinking_blocks if thinking_blocks else None,
         )
 
