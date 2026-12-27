@@ -11522,9 +11522,10 @@ class _BridgeSession:
             _new_id,
             parse_goal_verdict,
         )
+        from bridge.tools.sub_agent_registry import take_final_messages
         from engine.types import Message
 
-        investigator_messages = list(getattr(record, "final_messages", []) or [])
+        investigator_messages = take_final_messages(record)
         iterations = int(getattr(record, "iterations", 0) or 0)
         investigator_empty = not investigator_text.strip() or investigator_text.strip() == "(no output)"
         hit_safety_net = iterations >= _DEEP_JUDGE_SAFETY_NET_ITERATIONS
@@ -11703,9 +11704,10 @@ class _BridgeSession:
             JUDGE_CALIBRATOR_SYSTEM_PROMPT,
             parse_calibrator_response,
         )
+        from bridge.tools.sub_agent_registry import take_final_messages
         from engine.types import Message
 
-        investigator_messages = list(getattr(record, "final_messages", []) or [])
+        investigator_messages = take_final_messages(record)
         synth_prompt = (
             "Re-render the judge configuration as strict JSON now. Do not "
             "call any tools. The schema is provider-enforced; every "
@@ -15131,6 +15133,89 @@ def _drop_job_session_copies(state: Any) -> None:
         log("info", f"dropped the copy of {sid}: this process takes the scheduler's tick")
 
 
+def _message_bytes(messages: Any) -> tuple[int, int]:
+    """(text chars, base64 chars) a message list holds in memory."""
+    text = b64 = 0
+
+    def walk(content: Any) -> None:
+        nonlocal text, b64
+        if isinstance(content, str):
+            text += len(content)
+            return
+        for block in content or []:
+            data = getattr(block, "data", None)
+            if isinstance(data, str):
+                b64 += len(data)
+            for name in ("text", "thinking"):
+                value = getattr(block, name, None)
+                if isinstance(value, str):
+                    text += len(value)
+            inner = getattr(block, "content", None)
+            if inner is not None and inner is not content:
+                walk(inner)
+
+    for message in messages or []:
+        walk(getattr(message, "content", None))
+        for call in getattr(message, "tool_calls", None) or []:
+            text += len(json.dumps(getattr(call, "arguments", None) or {}, default=str))
+    return text, b64
+
+
+def _diagnose_memory(state: Any) -> str:
+    """What the bridge holds, for /diagnose: the process's RSS and, per
+    loaded session, the text and base64 its messages and its finished
+    sub-agents' transcript snapshots keep in memory."""
+    import collections
+    import gc
+    import resource
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["ps", "-o", "rss=", "-p", str(os.getpid())],
+            capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+        rss_mb = int(out or 0) / 1024
+    except Exception:  # noqa: BLE001
+        rss_mb = 0.0
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peak_mb = peak / 1e6 if sys.platform == "darwin" else peak / 1024
+    lines = ["=== memory ===", f"rss {rss_mb:.0f} MB (peak {peak_mb:.0f} MB)"]
+    total_text = total_b64 = 0
+    for sid, sess in list(getattr(state, "sessions", {}).items()):
+        engine_session = getattr(sess, "session", None)
+        messages = engine_session.get_messages() if engine_session is not None else []
+        text, b64 = _message_bytes(messages)
+        registry = getattr(sess, "subagent_registry", None)
+        records = registry.list_all() if registry is not None else []
+        held = [r for r in records if getattr(r, "final_messages", None)]
+        snap_text = snap_b64 = 0
+        for r in held:
+            t, b = _message_bytes(r.final_messages)
+            snap_text += t
+            snap_b64 += b
+        total_text += text + snap_text
+        total_b64 += b64 + snap_b64
+        lines.append(
+            f"  {sid}: {len(messages)} messages, {text / 1e6:.1f} MB text, "
+            f"{b64 / 1e6:.1f} MB base64; {len(records)} sub-agents, "
+            f"{len(held)} snapshots held ({(snap_text + snap_b64) / 1e6:.1f} MB)"
+        )
+    lines.insert(
+        2,
+        f"{len(getattr(state, 'sessions', {}))} sessions loaded: "
+        f"{total_text / 1e6:.1f} MB text, {total_b64 / 1e6:.1f} MB base64",
+    )
+    counts: collections.Counter[str] = collections.Counter(
+        type(o).__name__ for o in gc.get_objects()
+    )
+    lines.append(
+        f"gc tracks {sum(counts.values())} objects; most: "
+        + ", ".join(f"{name} {n}" for name, n in counts.most_common(12))
+    )
+    return "\n".join(lines)
+
+
 def _refuse_held_elsewhere(
     state: Any, sid: str, cmd: dict[str, Any], what: str, refused: str | None = None
 ) -> bool:
@@ -16810,6 +16895,8 @@ async def _handle_command(state: _BridgeState, cmd: dict[str, Any]) -> None:
         buf.write(f"active_session: {state.active_session_id}\n")
         buf.write(f"permission_tier: {state.permission_tier}\n")
         buf.write(f"computer_enabled: {state.computer_enabled}\n\n")
+        memory = _diagnose_memory(state)
+        buf.write(memory + "\n\n")
 
         # Sub-agent registry state per session
         for sess_id, sess in state.sessions.items():
@@ -16882,7 +16969,7 @@ async def _handle_command(state: _BridgeState, cmd: dict[str, Any]) -> None:
         log(
             "info",
             f"diagnose: {len(state.sessions)} sessions, "
-            f"{len(asyncio.all_tasks())} tasks, "
+            f"{len(asyncio.all_tasks())} tasks, {memory.splitlines()[1]}, "
             f"dumped to ~/.freyja/bridge-diagnose.txt",
         )
         # And emit the full dump as a system event so the UI logs get

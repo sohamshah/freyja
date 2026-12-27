@@ -43,6 +43,7 @@ from bridge.tools.sub_agent_registry import (
     SubAgentRecord,
     SubAgentRegistry,
     SubAgentState,
+    take_final_messages,
 )
 from bridge.project_paths import project_output_dir, project_output_guidance
 from bridge.session_ledger import render_ledger_reminder
@@ -1121,14 +1122,18 @@ Parameters:
     async def _notify_terminal(self, record: SubAgentRecord) -> None:
         """Hand a finished model-spawned child to the parent (memo)."""
         cb = self._spec.on_child_terminal
-        if cb is None or not record.notify_parent or record.is_running:
+        if not record.notify_parent or record.is_running:
             return
         try:
-            result = cb(record)
-            if asyncio.iscoroutine(result):
-                await result
+            if cb is not None:
+                result = cb(record)
+                if asyncio.iscoroutine(result):
+                    await result
         except Exception:  # noqa: BLE001
             logger.exception("on_child_terminal failed for %s", record.id)
+        finally:
+            # The memo was the last reader of the transcript snapshot.
+            take_final_messages(record)
 
     async def _run_child(self, record: SubAgentRecord) -> str:
         """Run a real AsyncAgentRunner for this sub-agent and return its final text."""

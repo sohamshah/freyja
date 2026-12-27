@@ -256,6 +256,45 @@ async def test_sub_agent_returns_immediately_and_memos_on_finish(monkeypatch):
     assert finished == [rec]
 
 
+async def test_a_finished_childs_transcript_is_let_go_once_read(monkeypatch):
+    """A record kept its child's whole conversation (screenshots as base64)
+    for the session's life; the bridge grew to 732 MB in 4 days. The memo
+    reads it, then the record lets go; a snapshot no reader takes goes
+    after FINAL_MESSAGES_TTL_S."""
+    from bridge.tools import sub_agent_registry as sar
+    from engine.types import Message
+
+    seen_by_memo: list[int] = []
+
+    async def fake_run_child(self, record):
+        record.final_messages = [Message(role="assistant", content="done")]
+        self._spec.registry.mark_done(record.id, "done", SubAgentState.DONE)
+        return "done"
+
+    tool, spec = _sub_tool(
+        monkeypatch,
+        on_terminal=lambda rec: seen_by_memo.append(len(rec.final_messages)),
+        run_child=fake_run_child,
+    )
+    await tool.execute("call-1", {"label": "scan", "task": "scan the repo"})
+    for _ in range(50):
+        if seen_by_memo:
+            break
+        await asyncio.sleep(0.01)
+    (rec,) = spec.registry.list_all()
+    assert seen_by_memo == [1] and rec.final_messages == []
+
+    reg = SubAgentRegistry()
+    old, fresh = _record(reg, "sub_old", notify=False), _record(reg, "sub_new", notify=False)
+    for r in (old, fresh):
+        r.final_messages = [Message(role="assistant", content="x")]
+        reg.mark_done(r.id, "x", SubAgentState.DONE)
+    old.end_time -= sar.FINAL_MESSAGES_TTL_S + 1
+    reg.register(id="sub_next", label="next", task="t", mode="background")
+    assert old.final_messages == [] and len(fresh.final_messages) == 1
+    assert len(sar.take_final_messages(fresh)) == 1 and fresh.final_messages == []
+
+
 async def test_dispatcher_spawns_do_not_memo_the_parent(monkeypatch):
     finished: list = []
 

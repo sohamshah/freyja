@@ -17,6 +17,25 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any
 
+# How long a finished child's transcript snapshot (`final_messages`) stays
+# on its record for a reader that has not taken it. Each reader takes it
+# moments after the end: the parent's memo, a judge's synthesis pass, the
+# calibrator. Records live as long as their session, so a snapshot no one
+# took held the child's whole conversation, screenshots as base64
+# included, until the bridge restarted.
+FINAL_MESSAGES_TTL_S = 600.0
+
+
+def take_final_messages(record: Any) -> list[Any]:
+    """A finished child's transcript snapshot, for its one reader: the
+    record lets go of it."""
+    messages = list(getattr(record, "final_messages", None) or [])
+    try:
+        record.final_messages = []
+    except AttributeError:
+        pass
+    return messages
+
 
 class SubAgentState(Enum):
     """Lifecycle state of a sub-agent."""
@@ -139,6 +158,7 @@ class SubAgentRegistry:
         )
         with self._lock:
             self._records[id] = record
+            self._expire_final_messages(time.time())
         return record
 
     def get(self, id: str) -> SubAgentRecord | None:
@@ -185,7 +205,15 @@ class SubAgentRegistry:
                 record.iterations = iterations
             if tools_called is not None:
                 record.tools_called = tools_called
+            self._expire_final_messages(record.end_time)
             record.done_event.set()
+
+    def _expire_final_messages(self, now: float) -> None:
+        """Drop snapshots no reader took in FINAL_MESSAGES_TTL_S (lock held)."""
+        for record in self._records.values():
+            end = record.end_time
+            if record.final_messages and end is not None and now - end > FINAL_MESSAGES_TTL_S:
+                record.final_messages = []
 
     def kill(self, id: str) -> bool:
         """
