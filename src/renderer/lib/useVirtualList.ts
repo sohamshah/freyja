@@ -27,6 +27,13 @@ export interface WindowRange {
   offsetY: number
 }
 
+/** Chromium cuts an element off at about 33.5 million device pixels, which is
+ *  half as many CSS pixels on a Retina screen and fewer when zoomed in, so the
+ *  end of a longer list could not be scrolled to. Past this height the
+ *  scrollbar covers the list in proportion: every row stays reachable, and one
+ *  pixel of scroll moves by more than one pixel of list. */
+export const MAX_SCROLL_HEIGHT = 8_000_000
+
 /**
  * Which slice of a uniform-height list is on screen.
  *
@@ -43,7 +50,8 @@ export function windowRange(opts: {
 }): WindowRange {
   const { count, rowHeight } = opts
   const overscan = opts.overscan ?? 8
-  const totalHeight = Math.max(0, count * rowHeight)
+  const listHeight = Math.max(0, count * rowHeight)
+  const totalHeight = Math.min(listHeight, MAX_SCROLL_HEIGHT)
 
   if (count <= 0 || rowHeight <= 0) {
     return { start: 0, end: 0, totalHeight: 0, offsetY: 0 }
@@ -55,13 +63,19 @@ export function windowRange(opts: {
   const viewportHeight = opts.viewportHeight > 0 ? opts.viewportHeight : rowHeight * 12
   const scrollTop = Math.max(0, Math.min(opts.scrollTop, Math.max(0, totalHeight - viewportHeight)))
 
-  const firstVisible = Math.floor(scrollTop / rowHeight)
-  const lastVisible = Math.ceil((scrollTop + viewportHeight) / rowHeight)
+  // Where the viewport's top is in the list. The same as `scrollTop`, unless
+  // the list is taller than the scroll area.
+  const listTop = totalHeight < listHeight
+    ? (scrollTop / (totalHeight - viewportHeight)) * (listHeight - viewportHeight)
+    : scrollTop
+
+  const firstVisible = Math.floor(listTop / rowHeight)
+  const lastVisible = Math.ceil((listTop + viewportHeight) / rowHeight)
 
   const start = Math.max(0, firstVisible - overscan)
   const end = Math.min(count, lastVisible + overscan)
 
-  return { start, end, totalHeight, offsetY: start * rowHeight }
+  return { start, end, totalHeight, offsetY: scrollTop + start * rowHeight - listTop }
 }
 
 export interface VirtualList extends WindowRange {

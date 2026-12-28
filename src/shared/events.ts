@@ -2420,17 +2420,29 @@ export type CompactionTelemetryRow =
       model?: string
     }
 
+/** A text artifact up to this size is read whole; a larger one in parts. */
+export const ARTIFACT_WHOLE_BYTES = 32 * 1024 * 1024
+/** The size of one part of a larger text artifact. */
+export const ARTIFACT_PART_BYTES = 8 * 1024 * 1024
+
 /** Response from the artifact:read IPC. */
 export interface ArtifactReadResult {
   ok: boolean
-  /** Plain text content (decoded utf-8). Null when binary. */
+  /** Text content (decoded utf-8): the whole file, or `part` of it. Null when
+   *  binary. */
   content: string | null
-  /** Base64-encoded bytes for binary files (images, etc). Null otherwise. */
-  binary: string | null
+  /** True for bytes (images, media, archives). They are not sent: a viewer
+   *  loads them from the preview origin (`artifact:serveUrl`). */
+  binary: boolean
   /** MIME type inferred from extension. */
   mimeType: string
   /** Size in bytes. */
   size: number
+  /** When the file last changed (ms). */
+  modifiedAt?: number
+  /** Set when the file is too long to send whole: `content` holds the bytes
+   *  from `start` to `end`, and `firstLine` is its first line's number. */
+  part?: { start: number; end: number; firstLine: number }
   /** Hash of exactly what was returned. The editor sends it back on save as
    *  an optimistic-concurrency guard. */
   sha256?: string

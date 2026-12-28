@@ -29,7 +29,7 @@ const EVIL_SVG =
 const commands = []
 window.harness = {
   sendCommand: async (cmd) => { commands.push(cmd); return { ok: true } },
-  artifactRead: async () => ({ ok: true, content: EVIL_SVG, binary: null, mimeType: 'image/svg+xml', size: EVIL_SVG.length }),
+  artifactRead: async () => ({ ok: true, content: EVIL_SVG, binary: false, mimeType: 'image/svg+xml', size: EVIL_SVG.length }),
   artifactServeUrl: async () => ({ ok: false }),
 }
 

@@ -4,11 +4,11 @@ import type { ArtifactIndexRow } from '../../../../shared/events'
 import { revealInFinder } from '../../../lib/paletteData'
 import { Btn, Frame, Note, Pending, Slot, Well, relTime, useAsync, type WidgetProps } from '../chrome'
 
-type ReadResult = { ok: boolean; content: string | null; binary: string | null; mimeType: string; size?: number; error?: string }
+type ReadResult = { ok: boolean; content: string | null; binary: boolean; mimeType: string; size?: number; error?: string }
 
 async function readArtifact(path: string): Promise<{ read: ReadResult; url?: string }> {
   const api = (window as any).harness
-  if (!api?.artifactRead) return { read: { ok: false, content: null, binary: null, mimeType: '', error: 'not available outside the app' } }
+  if (!api?.artifactRead) return { read: { ok: false, content: null, binary: false, mimeType: '', error: 'not available outside the app' } }
   const read: ReadResult = await api.artifactRead(path)
   let url: string | undefined
   if (api.artifactServeUrl && (read.mimeType.startsWith('image/') || read.mimeType === 'text/html' || read.mimeType === 'application/pdf' || read.mimeType.startsWith('video/'))) {
@@ -84,7 +84,7 @@ export function ArtifactPreview({ context, slots, crumbs, onClose, onToast }: Wi
       {read && !read.ok && <Note tone="warn">{read.error ?? 'Could not read the file'}</Note>}
       {isHtml && data?.url && (
         <div className="relative h-[220px] overflow-hidden rounded-lg ring-hairline">
-          <iframe title={filename} src={data.url} sandbox="allow-same-origin" className="pointer-events-none h-[880px] w-[2480px] origin-top-left scale-[0.25] bg-white" />
+          <iframe title={filename} src={data.url} sandbox="allow-same-origin" className="pointer-events-none h-[880px] w-[2480px] origin-top-left scale-[0.25] bg-[#fff]" />
         </div>
       )}
       {isImage && data?.url && (

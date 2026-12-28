@@ -34,6 +34,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { HarnessBridge } from './bridge.js'
 import { startCaptureProxy, type CaptureProxy } from './captureProxy.js'
+import { artifactReadError, readArtifactFile, type ArtifactPartRequest } from './artifactFile.js'
 import { startArtifactServer, type ArtifactServer } from './artifactServer.js'
 import { startInputProxy, type InputProxy } from './inputProxy.js'
 import { IPC, type AppInfo, type BridgeCommand } from '../shared/events.js'
@@ -45,7 +46,6 @@ import { externalizeEventMedia, storedMediaPath } from './mediaStore.js'
 import { parseMediaUrl } from '../shared/media.js'
 import { createCrashReloader } from './crashReload.js'
 import { externalUrlAction, isRiskyToOpen, settingsPatchProblem, tierRank } from './linkPolicy.js'
-import { isBinaryType, isStreamableType, mimeTypeForPath } from '../shared/mime.js'
 import {
   deleteSession as persistDeleteSession,
   hideSession as persistHideSession,
@@ -998,95 +998,14 @@ function setupIpc() {
   })
 
   // Read an artifact file from disk. Only indexed artifacts, by real path
-  // (resolveArtifactPath): never any file under home. Returns text for text
-  // files, base64 for binary (images, etc).
-  handle(IPC.artifactRead, async (_event, filePath: string) => {
+  // (resolveArtifactPath): never any file under home.
+  handle(IPC.artifactRead, async (_event, filePath: string, part?: ArtifactPartRequest) => {
     try {
       const resolved = await resolveArtifactPath(filePath)
-      if (!resolved) {
-        return {
-          ok: false,
-          content: null,
-          binary: null,
-          mimeType: '',
-          size: 0,
-          error: 'Not an artifact Freyja knows about',
-        }
-      }
-      const stat = fs.statSync(resolved)
-      if (!stat.isFile()) {
-        return {
-          ok: false,
-          content: null,
-          binary: null,
-          mimeType: '',
-          size: 0,
-          error: 'Not a regular file',
-        }
-      }
-      // One shared table (src/shared/mime.ts) rather than a second copy here.
-      // The copy this replaces had no pdf / mp4 / mov / wav / mp3 entries, so
-      // every media artifact came back as `text/plain` — which is why the
-      // preview's `mimeType.startsWith('video/')` checks could never fire and
-      // a generated video showed as an opaque "binary file" card.
-      //
-      // Unknown extensions still fall back to text, as before: a `.foo` file
-      // full of prose should read as prose, not as bytes.
-      const mimeType = mimeTypeForPath(resolved, 'text/plain')
-
-      // Streamed types are never read here. The preview plays them from the
-      // local artifact origin, which supports Range — base64-ing a video
-      // through IPC cannot seek, and would move the whole file through the
-      // renderer's memory to play it from the start. So they also skip the
-      // size cap below, which exists for things we actually load.
-      if (isStreamableType(mimeType) || mimeType === 'application/pdf') {
-        return { ok: true, content: null, binary: null, mimeType, size: stat.size }
-      }
-
-      // 5MB cap — don't try to load giant files into the preview pane.
-      const MAX = 5 * 1024 * 1024
-      if (stat.size > MAX) {
-        return {
-          ok: false,
-          content: null,
-          binary: null,
-          mimeType,
-          size: stat.size,
-          error: `File too large (${Math.round(stat.size / 1024 / 1024)}MB > 5MB)`,
-        }
-      }
-
-      if (isBinaryType(mimeType)) {
-        const buf = fs.readFileSync(resolved)
-        return {
-          ok: true,
-          content: null,
-          binary: buf.toString('base64'),
-          mimeType,
-          size: stat.size,
-          sha256: crypto.createHash('sha256').update(buf).digest('hex'),
-        }
-      }
-      const content = fs.readFileSync(resolved, 'utf8')
-      return {
-        ok: true,
-        content,
-        binary: null,
-        mimeType,
-        size: stat.size,
-        // The editor sends this back on save so a write that would clobber an
-        // agent's concurrent change is refused instead of silently winning.
-        sha256: crypto.createHash('sha256').update(content, 'utf8').digest('hex'),
-      }
+      if (!resolved) return artifactReadError('Not an artifact Freyja knows about')
+      return await readArtifactFile(resolved, part)
     } catch (err) {
-      return {
-        ok: false,
-        content: null,
-        binary: null,
-        mimeType: '',
-        size: 0,
-        error: String(err),
-      }
+      return artifactReadError(String(err))
     }
   })
 

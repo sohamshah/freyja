@@ -4,7 +4,7 @@
 // else, neither of which works for a scrollable list of thousands of
 // interactive rows. Run from the repo root:
 //   npx tsx test-virtual-list.mjs
-import { windowRange } from './src/renderer/lib/useVirtualList.ts'
+import { MAX_SCROLL_HEIGHT, windowRange } from './src/renderer/lib/useVirtualList.ts'
 
 let failures = 0
 function check(name, actual, expected) {
@@ -48,6 +48,20 @@ console.log('\nwindowRange — overscan')
     count: 2000, rowHeight: ROW, scrollTop: 2000 * ROW - VIEW, viewportHeight: VIEW, overscan: 8,
   })
   check('overscan clamps at the end', bottom.end, 2000)
+}
+
+console.log('\nwindowRange — a list taller than the browser can lay out')
+{
+  // 5 million rows are 280 million pixels, far past what Chromium lays out.
+  const count = 5_000_000
+  const at = (scrollTop) => windowRange({ count, rowHeight: ROW, scrollTop, viewportHeight: VIEW, overscan: 0 })
+  const { totalHeight } = at(0)
+  check('the scroll area stays within the limit', totalHeight, MAX_SCROLL_HEIGHT)
+  check('the first row is at the top', [at(0).start, at(0).offsetY], [0, 0])
+  const bottom = at(totalHeight - VIEW)
+  check('the last row is at the bottom', [bottom.end, bottom.offsetY + (bottom.end - bottom.start) * ROW], [count, totalHeight])
+  const middle = at((totalHeight - VIEW) / 2)
+  check('the middle is in the middle', Math.round(middle.start / 100_000), 25)
 }
 
 console.log('\nwindowRange — partial rows')

@@ -185,8 +185,12 @@ const api = {
   ): Promise<{ ok: boolean; settings?: any; error?: string }> {
     return ipcRenderer.invoke(IPC.settingsUpdate, patch)
   },
-  async artifactRead(filePath: string): Promise<ArtifactReadResult> {
-    return ipcRenderer.invoke(IPC.artifactRead, filePath)
+  async artifactRead(
+    filePath: string,
+    /** Which part of a large text file: from a byte on, or up to a byte. */
+    part?: { from?: number; before?: number },
+  ): Promise<ArtifactReadResult> {
+    return ipcRenderer.invoke(IPC.artifactRead, filePath, part)
   },
   async artifactWrite(
     filePath: string,

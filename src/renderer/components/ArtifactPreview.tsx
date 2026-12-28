@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import { renderMarkdown } from '../lib/markdown'
 import { openLocalFile } from '../lib/openLocalFile'
+import { textRows } from '../lib/textRows'
+import { useVirtualList } from '../lib/useVirtualList'
+import { ArtifactPartBar, formatBytes, type ArtifactPartRequest } from './ArtifactPartBar'
 import type { ArtifactReadResult } from '@shared/events'
 
 /**
@@ -51,50 +54,52 @@ export function ArtifactPreview({
   path: string
   fileType: string
 }) {
-  const [state, setState] = useState<
-    | { kind: 'loading' }
-    | { kind: 'error'; message: string }
-    | { kind: 'ready'; result: ArtifactReadResult }
-  >({ kind: 'loading' })
+  const [loaded, setLoaded] = useState<
+    | { path: string; kind: 'error'; message: string }
+    | { path: string; kind: 'ready'; result: ArtifactReadResult }
+    | null
+  >(null)
+  // Which part of a very large text file is shown.
+  const [request, setRequest] = useState<{ path: string; part: ArtifactPartRequest } | null>(null)
+  const part = request?.path === path ? request.part : undefined
 
   useEffect(() => {
     let cancelled = false
     const api = (window as any).harness
     if (!api?.artifactRead) {
-      setState({ kind: 'error', message: 'Artifact IPC unavailable' })
+      setLoaded({ path, kind: 'error', message: 'Artifact IPC unavailable' })
       return
     }
-    setState({ kind: 'loading' })
-    api.artifactRead(path).then((result: ArtifactReadResult) => {
+    setLoaded(null)
+    api.artifactRead(path, part).then((result: ArtifactReadResult) => {
       if (cancelled) return
       if (!result.ok) {
-        setState({ kind: 'error', message: result.error ?? 'Unknown error' })
+        setLoaded({ path, kind: 'error', message: result.error ?? 'Unknown error' })
       } else {
-        setState({ kind: 'ready', result })
+        setLoaded({ path, kind: 'ready', result })
       }
     })
     return () => {
       cancelled = true
     }
-  }, [path])
+  }, [path, part])
 
-  if (state.kind === 'loading') {
+  // On the first render after the selection moves, what is loaded is still the
+  // last file. Drawing it as the new file's type can freeze the window: a large
+  // JSON file read as a CSV is one row of millions of columns.
+  if (!loaded || loaded.path !== path) {
     return <LoadingPane />
   }
-  if (state.kind === 'error') {
-    return <ErrorPane message={state.message} path={path} />
+  if (loaded.kind === 'error') {
+    return <ErrorPane message={loaded.message} path={path} />
   }
 
-  const { result } = state
+  const { result } = loaded
   const ft = fileType.toLowerCase()
 
-  // Binary types. Video, audio and PDF are streamed from the local preview
-  // origin rather than carried as base64 through IPC — a base64 blob cannot
-  // seek, and moving a whole video through the renderer's memory to play it
-  // from the start is the wrong trade.
-  // Streamed types first: these arrive with no payload at all — main returns
-  // type + size and the player pulls the bytes from the local origin, so a
-  // 400 MB video never touches the renderer's memory.
+  // Bytes are loaded from the local preview origin, never carried as base64
+  // through IPC: a base64 blob cannot seek, and a whole file would go through
+  // the renderer's memory. So a file of any size opens.
   if (result.mimeType.startsWith('video/')) {
     return <VideoRenderer path={path} mimeType={result.mimeType} size={result.size} />
   }
@@ -109,10 +114,10 @@ export function ArtifactPreview({
     if (result.mimeType.startsWith('image/')) {
       return (
         <ImageRenderer
-          base64={result.binary}
           mimeType={result.mimeType}
           path={path}
           size={result.size}
+          modifiedAt={result.modifiedAt}
         />
       )
     }
@@ -120,6 +125,26 @@ export function ArtifactPreview({
   }
 
   const content = result.content ?? ''
+
+  if (result.part) {
+    // Too long to load whole, so there is no complete document to format.
+    if (ft === 'svg') {
+      return (
+        <ImageRenderer mimeType={result.mimeType} path={path} size={result.size} modifiedAt={result.modifiedAt} />
+      )
+    }
+    if (ft === 'html' || ft === 'htm') return <HtmlRenderer path={path} />
+    return (
+      <div className="flex h-full flex-col">
+        <ArtifactPartBar
+          size={result.size}
+          part={result.part}
+          onPart={(next) => setRequest({ path, part: next })}
+        />
+        <WindowedText key={result.part.start} content={content} firstLine={result.part.firstLine} />
+      </div>
+    )
+  }
 
   // Route to specialized renderer by file type
   if (ft === 'md' || ft === 'markdown') return <MarkdownRenderer content={content} />
@@ -186,10 +211,75 @@ function BinaryFallback({
   )
 }
 
+// ─── Long text ──────────────────────────────────────────────────────
+
+/** Above this many characters a view draws only the lines on screen: one
+ *  element per token of a longer file freezes the window. */
+const FORMAT_ALL_CHARS = 300_000
+
+const TEXT_ROW_HEIGHT = 18
+
+/** Text of any length, one row per line, only the visible rows in the DOM. */
+function WindowedText({
+  content,
+  firstLine = 1,
+  highlight,
+}: {
+  content: string
+  firstLine?: number
+  highlight?: (text: string) => JSX.Element[]
+}) {
+  const lines = useMemo(() => content.split('\n'), [content])
+  const rows = useMemo(() => textRows(lines), [lines])
+  const list = useVirtualList({ count: rows.length, rowHeight: TEXT_ROW_HEIGHT, overscan: 20 })
+  return (
+    <div
+      ref={list.ref}
+      onScroll={list.onScroll}
+      data-windowed-text
+      className="h-full min-h-0 flex-1 overflow-auto bg-bg-0 py-2"
+    >
+      <div style={{ height: list.totalHeight, position: 'relative' }}>
+        <div className="selectable w-max min-w-full" style={{ transform: `translateY(${list.offsetY}px)` }}>
+          {rows.slice(list.start, list.end).map((row, i) => {
+            const text = lines[row.line].slice(row.from, row.to)
+            return (
+              <div key={list.start + i} className="flex" style={{ height: TEXT_ROW_HEIGHT }}>
+                <span className="min-w-[60px] shrink-0 select-none pr-3 text-right font-mono text-[10px] leading-[18px] text-fg-3">
+                  {row.from === 0 ? firstLine + row.line : ''}
+                </span>
+                <pre className="whitespace-pre pr-6 font-mono text-[11.5px] leading-[18px] text-fg-1">
+                  {highlight ? highlight(text) : text}
+                </pre>
+              </div>
+            )
+          })}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // ─── Markdown ───────────────────────────────────────────────────────
 
 function MarkdownRenderer({ content }: { content: string }) {
-  const html = useMemo(() => renderMarkdown(content), [content])
+  // Formatting a very long document draws all of it at once, which can hold
+  // the window for a while. Show the text first, and format it on request.
+  const [format, setFormat] = useState(content.length <= FORMAT_ALL_CHARS)
+  const html = useMemo(() => (format ? renderMarkdown(content) : ''), [content, format])
+  if (!format) {
+    return (
+      <div className="flex h-full flex-col">
+        <PreviewNotice>
+          long document, shown as plain text ·{' '}
+          <button onClick={() => setFormat(true)} className="uppercase text-accent hover:underline">
+            format it
+          </button>
+        </PreviewNotice>
+        <WindowedText content={content} />
+      </div>
+    )
+  }
   return (
     <div className="h-full overflow-y-auto p-6">
       <div className="mx-auto max-w-[820px]">
@@ -347,7 +437,7 @@ function SvgRenderer({ content, path }: { content: string; path: string }) {
           </PreviewNotice>
           <iframe
             src={served}
-            className="min-h-0 flex-1 border-0 bg-white"
+            className="min-h-0 flex-1 border-0 bg-[#fff]"
             sandbox="allow-scripts"
             title="SVG preview"
           />
@@ -360,7 +450,7 @@ function SvgRenderer({ content, path }: { content: string; path: string }) {
     <div className="flex h-full flex-col">
       <div className="flex-1 overflow-auto bg-[#fafafa] p-8">
         <div className="mx-auto max-w-[960px]">
-          <div className="flex items-center justify-center rounded-xl bg-white p-8 shadow-sm ring-hairline">
+          <div className="flex items-center justify-center rounded-xl bg-[#fff] p-8 shadow-sm ring-hairline">
             <img src={src} alt={path} className="block h-auto max-h-[80vh] w-full object-contain" draggable={false} />
           </div>
         </div>
@@ -380,14 +470,24 @@ function JsonRenderer({ content }: { content: string }) {
       return { formatted: content, error: String(e) }
     }
   }, [content])
+  const parseError = error && (
+    <div className="mb-3 rounded-md bg-warn/[0.08] p-2 font-mono text-[10px] text-warn ring-1 ring-warn/30">
+      Parse error: {error}
+    </div>
+  )
+
+  if (formatted.length > FORMAT_ALL_CHARS) {
+    return (
+      <div className="flex h-full flex-col">
+        {parseError}
+        <WindowedText content={formatted} highlight={highlightJson} />
+      </div>
+    )
+  }
 
   return (
     <div className="h-full overflow-y-auto bg-bg-0 p-6">
-      {error && (
-        <div className="mb-3 rounded-md bg-warn/[0.08] p-2 font-mono text-[10px] text-warn ring-1 ring-warn/30">
-          Parse error: {error}
-        </div>
-      )}
+      {parseError}
       <pre className="font-mono text-[11.5px] leading-[1.6] text-fg-1">
         <code>{highlightJson(formatted)}</code>
       </pre>
@@ -445,7 +545,10 @@ function highlightJson(src: string): JSX.Element[] {
 function CsvRenderer({ content, separator }: { content: string; separator: string }) {
   const rows = useMemo(() => parseCsv(content, separator), [content, separator])
   const header = rows[0] ?? []
-  const body = rows.slice(1)
+  const body = useMemo(() => rows.slice(1), [rows])
+
+  if (header.length > CSV_MAX_COLUMNS) return <WindowedText content={content} />
+  if (body.length > CSV_ALL_ROWS) return <WindowedCsv header={header} body={body} />
 
   return (
     <div className="h-full overflow-auto p-6">
@@ -483,6 +586,64 @@ function CsvRenderer({ content, separator }: { content: string; separator: strin
               ))}
             </tbody>
           </table>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** Above this many rows only the ones on screen are drawn. */
+const CSV_ALL_ROWS = 1000
+/** A file with more columns than this reads better as text. */
+const CSV_MAX_COLUMNS = 500
+const CSV_ROW_HEIGHT = 28
+
+function WindowedCsv({ header, body }: { header: string[]; body: string[][] }) {
+  const list = useVirtualList({ count: body.length, rowHeight: CSV_ROW_HEIGHT, overscan: 20 })
+  // Fixed widths, from the header and rows spread over the file: a table that
+  // sizes itself to the rows on screen would shift its columns on every scroll.
+  const widths = useMemo(() => {
+    const step = Math.max(1, Math.floor(body.length / 300))
+    const sample = [header, ...body.filter((_, i) => i % step === 0), body[body.length - 1]]
+    const columns = sample.reduce((n, row) => Math.max(n, row.length), 0)
+    return Array.from({ length: columns }, (_, c) => {
+      const longest = sample.reduce((n, row) => Math.max(n, row[c]?.length ?? 0), 0)
+      return Math.min(380, Math.max(64, longest * 7.5 + 26))
+    })
+  }, [header, body])
+  const width = widths.reduce((sum, w) => sum + w, 0)
+  const cells = (row: string[], cls: string) =>
+    widths.map((w, c) => (
+      <div key={c} style={{ width: w }} className={`shrink-0 truncate px-3 ${cls}`} title={row[c]}>
+        {row[c]}
+      </div>
+    ))
+  return (
+    <div className="flex h-full flex-col">
+      <PreviewNotice>
+        {body.length.toLocaleString()} rows · {header.length} col{header.length !== 1 ? 's' : ''}
+      </PreviewNotice>
+      <div ref={list.ref} onScroll={list.onScroll} data-windowed-csv className="min-h-0 flex-1 overflow-auto">
+        <div
+          style={{ minWidth: width, height: CSV_ROW_HEIGHT }}
+          className="sticky top-0 z-10 flex items-center border-b border-white/[0.08] bg-bg-2 font-mono text-[10px] font-bold uppercase tracking-[0.04em] text-fg-2"
+        >
+          {cells(header, '')}
+        </div>
+        <div style={{ height: list.totalHeight, minWidth: width, position: 'relative' }}>
+          <div className="selectable" style={{ transform: `translateY(${list.offsetY}px)` }}>
+            {body.slice(list.start, list.end).map((row, i) => (
+              <div
+                key={list.start + i}
+                style={{ height: CSV_ROW_HEIGHT }}
+                className={`flex items-center border-b border-white/[0.04] font-mono text-[11.5px] text-fg-1 ${
+                  (list.start + i) % 2 === 0 ? 'bg-white/[0.02]' : ''
+                }`}
+              >
+                {cells(row, '')}
+              </div>
+            ))}
+          </div>
         </div>
       </div>
     </div>
@@ -541,7 +702,7 @@ function HtmlRenderer({ path }: { path: string }) {
     return (
       <iframe
         src={served}
-        className="h-full w-full border-0 bg-white"
+        className="h-full w-full border-0 bg-[#fff]"
         // `allow-scripts` WITHOUT `allow-same-origin`, deliberately.
         //
         // The page previously had `allow-same-origin` and no `allow-scripts`,
@@ -571,23 +732,31 @@ function HtmlRenderer({ path }: { path: string }) {
 // ─── Image ──────────────────────────────────────────────────────────
 
 function ImageRenderer({
-  base64,
   mimeType,
   path,
   size,
+  modifiedAt,
 }: {
-  base64: string
   mimeType: string
   path: string
   size: number
+  modifiedAt?: number
 }) {
-  const src = `data:${mimeType};base64,${base64}`
+  const served = useServedUrl(path)
+  // The image that did not draw, by address: the next one gets its own try.
+  const [failed, setFailed] = useState<string | null>(null)
+  if (served === undefined) return <LoadingPane />
+  if (!served) return <MediaUnavailable path={path} size={size} what="Image" />
+  // The change time makes an edited image a new address, so it is drawn again.
+  const src = modifiedAt ? `${served}?v=${Math.round(modifiedAt)}` : served
+  if (failed === src) return <ErrorPane message="This image could not be drawn" path={path} />
   return (
     <div className="flex h-full flex-col">
       <div className="flex-1 overflow-auto bg-[url('data:image/svg+xml;utf8,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%2216%22%20height=%2216%22%3E%3Crect%20width=%228%22%20height=%228%22%20fill=%22%23111%22/%3E%3Crect%20x=%228%22%20y=%228%22%20width=%228%22%20height=%228%22%20fill=%22%23111%22/%3E%3C/svg%3E')] p-6">
         <img
           src={src}
           alt={path}
+          onError={() => setFailed(src)}
           className="mx-auto max-w-full rounded-lg shadow-xl ring-1 ring-white/10"
           style={{ imageRendering: 'auto' }}
         />
@@ -602,6 +771,9 @@ function ImageRenderer({
 // ─── Code ───────────────────────────────────────────────────────────
 
 function CodeRenderer({ content, language }: { content: string; language: string }) {
+  if (content.length > FORMAT_ALL_CHARS) {
+    return <WindowedText content={content} highlight={(text) => highlightCode(text, language)} />
+  }
   const lines = content.split('\n')
   return (
     <div className="h-full overflow-auto bg-bg-0">
@@ -741,6 +913,7 @@ function highlightCode(src: string, language: string): JSX.Element[] {
 // ─── Plain text ─────────────────────────────────────────────────────
 
 function TextRenderer({ content }: { content: string }) {
+  if (content.length > FORMAT_ALL_CHARS) return <WindowedText content={content} />
   return (
     <div className="h-full overflow-y-auto p-6">
       <div className="mx-auto max-w-[820px]">
@@ -750,12 +923,4 @@ function TextRenderer({ content }: { content: string }) {
       </div>
     </div>
   )
-}
-
-// ─── Utilities ──────────────────────────────────────────────────────
-
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
-  return `${(n / 1024 / 1024).toFixed(2)} MB`
 }

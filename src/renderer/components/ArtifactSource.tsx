@@ -1,5 +1,7 @@
 import { forwardRef, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { textRows } from '../lib/textRows'
 import { useVirtualList } from '../lib/useVirtualList'
+import { ArtifactPartBar, type ArtifactPartRequest } from './ArtifactPartBar'
 import type { ArtifactIndexRow, ArtifactReadResult } from '@shared/events'
 
 /**
@@ -49,8 +51,19 @@ export function ArtifactSource({
   const [state, setState] = useState<
     | { kind: 'loading' }
     | { kind: 'error'; message: string }
-    | { kind: 'ready'; content: string; sha256: string | null; binary: boolean }
+    | {
+        kind: 'ready'
+        content: string
+        sha256: string | null
+        binary: boolean
+        /** Set when the file is too long to load whole: `content` is this part
+         *  of it, and it cannot be edited here. */
+        part?: ArtifactReadResult['part']
+        size?: number
+      }
   >({ kind: 'loading' })
+  const [request, setRequest] = useState<{ path: string; part: ArtifactPartRequest } | null>(null)
+  const wantedPart = request?.path === row.path ? request.part : undefined
 
   const [draft, setDraft] = useState('')
   const [saving, setSaving] = useState(false)
@@ -79,7 +92,7 @@ export function ArtifactSource({
     setComposing(false)
     setSendResult(null)
     setSaveError(null)
-    api.artifactRead(row.path).then((result: ArtifactReadResult) => {
+    api.artifactRead(row.path, wantedPart).then((result: ArtifactReadResult) => {
       if (cancelled) return
       if (!result.ok) {
         setState({ kind: 'error', message: result.error ?? 'Unknown error' })
@@ -90,17 +103,36 @@ export function ArtifactSource({
         return
       }
       const content = result.content ?? ''
-      setState({ kind: 'ready', content, sha256: result.sha256 ?? null, binary: false })
+      setState({
+        kind: 'ready',
+        content,
+        sha256: result.sha256 ?? null,
+        binary: false,
+        part: result.part,
+        size: result.size,
+      })
       setDraft(content)
     })
     return () => {
       cancelled = true
     }
-  }, [row.path])
+  }, [row.path, wantedPart])
 
   const content = state.kind === 'ready' ? state.content : ''
   const lines = useMemo(() => content.split('\n'), [content])
-  const dirty = editing && state.kind === 'ready' && draft !== state.content
+  const rows = useMemo(() => textRows(lines), [lines])
+  const part = state.kind === 'ready' ? state.part : undefined
+  // The number of the first line shown. Lines are selected by their index in
+  // `lines`; a comment names them by their number in the file.
+  const firstLine = part?.firstLine ?? 1
+  // A part of a file cannot be edited: saving it would replace the whole file.
+  const canEdit = state.kind === 'ready' && !state.binary && !part
+  const dirty = editing && canEdit && draft !== state.content
+
+  // ⌘E is the browser's key, so it can ask to edit a file that is not editable.
+  useEffect(() => {
+    if (editing && state.kind === 'ready' && !canEdit) onEditing(false)
+  }, [editing, state.kind, canEdit, onEditing])
 
   // Report upward so the list can lock while there is unsaved text, and always
   // clear on unmount — a pane that unmounts dirty would otherwise leave the
@@ -114,7 +146,7 @@ export function ArtifactSource({
 
   // ── save ───────────────────────────────────────────────────────
   const save = useCallback(async () => {
-    if (state.kind !== 'ready' || saving) return
+    if (state.kind !== 'ready' || !canEdit || saving) return
     const api = (window as any).harness
     if (!api?.artifactWrite) {
       setSaveError('Artifact write IPC unavailable')
@@ -136,7 +168,7 @@ export function ArtifactSource({
     } finally {
       setSaving(false)
     }
-  }, [state, draft, row.path, saving, onEditing, onSaved])
+  }, [state, canEdit, draft, row.path, saving, onEditing, onSaved])
 
   useEffect(() => {
     if (!editing) return
@@ -189,7 +221,7 @@ export function ArtifactSource({
         artifactPath: row.path,
         body: comment.trim(),
         anchor: range
-          ? { startLine: range.start + 1, endLine: range.end + 1, quote }
+          ? { startLine: firstLine + range.start, endLine: firstLine + range.end, quote }
           : null,
       })
       if (!res?.ok) {
@@ -214,7 +246,7 @@ export function ArtifactSource({
     } finally {
       setSending(false)
     }
-  }, [comment, range, quote, row.path, sending, onNoteCreated])
+  }, [comment, range, quote, firstLine, row.path, sending, onNoteCreated])
 
   useEffect(() => {
     if (composing) commentRef.current?.focus()
@@ -243,9 +275,9 @@ export function ArtifactSource({
   }, [escapeSlot, composing, anchor])
 
   // ── virtualization ─────────────────────────────────────────────
-  const virtualize = lines.length > VIRTUALIZE_ABOVE && !editing
+  const virtualize = rows.length > VIRTUALIZE_ABOVE && !editing
   const list = useVirtualList({
-    count: virtualize ? lines.length : 0,
+    count: virtualize ? rows.length : 0,
     rowHeight: LINE_HEIGHT,
     overscan: 20,
   })
@@ -297,19 +329,41 @@ export function ArtifactSource({
     )
   }
 
+  const rangeLabel = !range
+    ? 'the whole file'
+    : range.start === range.end
+      ? `line ${firstLine + range.start}`
+      : `lines ${firstLine + range.start}–${firstLine + range.end}`
+  const sourceRow = (index: number) => {
+    const { line, from, to } = rows[index]
+    return (
+      <SourceLine
+        key={index}
+        index={line}
+        label={from === 0 ? firstLine + line : null}
+        text={lines[line].slice(from, to)}
+        selected={range != null && line >= range.start && line <= range.end}
+        onSelect={selectLine}
+      />
+    )
+  }
+
   return (
     <div className="flex h-full flex-col">
+      {part && (
+        <ArtifactPartBar
+          size={state.size ?? 0}
+          part={part}
+          onPart={(next) => setRequest({ path: row.path, part: next })}
+        />
+      )}
       {/* Toolbar */}
       <div className="flex shrink-0 items-center gap-2 border-b border-white/[0.06] px-4 py-1.5">
         <span className="font-mono text-[9px] uppercase tracking-[0.08em] text-fg-3">
-          {lines.length} lines
+          {part ? `lines ${firstLine}–${firstLine + lines.length - 1}` : `${lines.length} lines`}
         </span>
         {range && !editing && (
-          <span className="font-mono text-[9px] text-accent">
-            {range.start === range.end
-              ? `line ${range.start + 1}`
-              : `lines ${range.start + 1}–${range.end + 1}`}
-          </span>
+          <span className="font-mono text-[9px] text-accent">{rangeLabel}</span>
         )}
         {range && !editing && !composing && (
           <button
@@ -352,7 +406,7 @@ export function ArtifactSource({
                 {saving ? 'saving…' : 'save ⌘S'}
               </button>
             </>
-          ) : (
+          ) : !canEdit ? null : (
             <button
               onClick={() => onEditing(true)}
               className="rounded bg-white/[0.04] px-2 py-[2px] font-mono text-[9px] uppercase tracking-[0.08em] text-fg-2 ring-hairline hover:bg-white/[0.08] hover:text-fg-0"
@@ -379,31 +433,13 @@ export function ArtifactSource({
         >
           <div style={{ height: list.totalHeight, position: 'relative' }}>
             <div style={{ transform: `translateY(${list.offsetY}px)` }}>
-              {lines.slice(list.start, list.end).map((line, i) => (
-                <SourceLine
-                  key={list.start + i}
-                  index={list.start + i}
-                  text={line}
-                  selected={
-                    range != null && list.start + i >= range.start && list.start + i <= range.end
-                  }
-                  onSelect={selectLine}
-                />
-              ))}
+              {rows.slice(list.start, list.end).map((_, i) => sourceRow(list.start + i))}
             </div>
           </div>
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-auto py-2">
-          {lines.map((line, i) => (
-            <SourceLine
-              key={i}
-              index={i}
-              text={line}
-              selected={range != null && i >= range.start && i <= range.end}
-              onSelect={selectLine}
-            />
-          ))}
+          {rows.map((_, i) => sourceRow(i))}
         </div>
       )}
 
@@ -416,13 +452,7 @@ export function ArtifactSource({
           onSubmit={submitComment}
           sending={sending}
           targetLabel={row.sessionTitle || row.sessionId}
-          rangeLabel={
-            range
-              ? range.start === range.end
-                ? `line ${range.start + 1}`
-                : `lines ${range.start + 1}–${range.end + 1}`
-              : 'the whole file'
-          }
+          rangeLabel={rangeLabel}
         />
       )}
     </div>
@@ -431,11 +461,14 @@ export function ArtifactSource({
 
 function SourceLine({
   index,
+  label,
   text,
   selected,
   onSelect,
 }: {
   index: number
+  /** The line number to show. Null on the later rows of a long line. */
+  label: number | null
   text: string
   selected: boolean
   onSelect: (index: number, extend: boolean) => void
@@ -448,8 +481,8 @@ function SourceLine({
         selected ? 'bg-accent/[0.14]' : 'hover:bg-white/[0.025]'
       }`}
     >
-      <span className="w-[52px] shrink-0 select-none pr-3 text-right font-mono text-[10px] leading-[18px] text-fg-3">
-        {index + 1}
+      <span className="min-w-[52px] shrink-0 select-none pr-3 text-right font-mono text-[10px] leading-[18px] text-fg-3">
+        {label}
       </span>
       <pre className="flex-1 whitespace-pre pr-6 font-mono text-[11.5px] leading-[18px] text-fg-1">
         {text || ' '}
