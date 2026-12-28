@@ -97,7 +97,12 @@ def _cmdline_matches(recorded: str, live: str) -> bool:
     live = " ".join(live.split())
     if not recorded or not live:
         return False
-    return recorded == live or recorded in live or live in recorded
+    if recorded in live or live in recorded:
+        return True
+    # A framework build of Python starts itself again from another path a few
+    # milliseconds after launch: only the program differs then.
+    _program, _, arguments = recorded.partition(" ")
+    return bool(arguments) and live.endswith(f" {arguments}")
 
 
 def sweep_stale_pidfiles(run_dir: Path | str) -> list[int]:
