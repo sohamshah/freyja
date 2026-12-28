@@ -61,6 +61,7 @@ def _isolated_freyja_home(tmp_path_factory, monkeypatch):
     # the key is set. Tests that started sessions passed only when the shell
     # had a key or an earlier test had left one behind.
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    monkeypatch.setenv("FIREWORKS_API_KEY", "test")
     # emit() asks the state a process sets as it starts. A test that starts
     # a gateway sets it, and later tests would ask that one.
     bridge = sys.modules.get("bridge.freyja_bridge")

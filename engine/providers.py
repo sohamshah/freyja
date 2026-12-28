@@ -291,6 +291,8 @@ class ModelProvider(Protocol):
         tools: list["ToolDefinition"] | None = None,
         system_prompt: str | None = None,
         max_tokens: int | None = None,
+        thinking: Any = None,
+        tool_choice: dict | str | None = None,
     ) -> ProviderResponse:
         """
         Send a completion request to the model.
@@ -300,6 +302,10 @@ class ModelProvider(Protocol):
             tools: Available tool definitions
             system_prompt: System prompt to prepend
             max_tokens: Maximum tokens to generate
+            thinking: Reasoning for this call (a ThinkingConfig); None keeps
+                the provider's own setting
+            tool_choice: "none" to turn tool use off for this call. A summary
+                sends both of these, so every provider must take them.
 
         Returns:
             ProviderResponse with content and usage

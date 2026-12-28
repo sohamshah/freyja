@@ -86,6 +86,51 @@ def test_every_completion_method_binds_the_reasoning_param_it_forwards():
     )
 
 
+def test_every_complete_takes_what_a_summary_sends():
+    # Until 2026-12-28 Gemini and Cerebras refused `thinking`, so a summary
+    # there was written from a cut-down digest and never checked. The second
+    # try, with tool use off, failed on Fireworks and Z.ai too.
+    lacking = {
+        f"{cls}: {sorted(missing)}"
+        for _, cls, fn in _provider_methods()
+        if fn.name == "complete" and (missing := {"thinking", "tool_choice"} - _declared(fn))
+    }
+    assert lacking == set()
+
+
+def test_gemini_continues_the_session_for_a_summary(monkeypatch):
+    from types import SimpleNamespace
+
+    from engine.compaction import PromptPrefix, SummaryCompaction
+    from engine.google_provider import GoogleConfig, GoogleProvider
+    from engine.providers import APIUsage, ProviderResponse, ToolCallResponse
+    from engine.tools import ToolDefinition
+    from engine.types import Message, ThinkingConfig
+
+    provider = GoogleProvider(GoogleConfig(model="gemini-4-neon", api_key="dummy-key"))
+    sent: list = []
+    provider._client = SimpleNamespace(models=SimpleNamespace(
+        generate_content=lambda **kw: sent.append(kw["config"]),
+    ))
+    call = ToolCallResponse(id="c", name="read", arguments={})
+    replies = [
+        ProviderResponse(content="", stop_reason="tool_use", usage=APIUsage(), tool_calls=[call]),
+        ProviderResponse(content="<summary>ok</summary>", stop_reason="end_turn", usage=APIUsage()),
+    ]
+    monkeypatch.setattr(provider, "_parse_response", lambda _r: replies.pop(0))
+    response, _ = SummaryCompaction._continue_prompt(PromptPrefix(
+        provider=provider, system_prompt="s",
+        tools=[ToolDefinition(name="read", description="d", summary="s")],
+        messages=[Message(role="user", content="hi")],
+        thinking=ThinkingConfig(enabled=True, effort="high"), max_tokens=9_000,
+    ), "summarize")
+
+    assert response.content == "<summary>ok</summary>"
+    first, again = sent
+    assert first.thinking_config.thinking_level.value == "HIGH" and first.tool_config is None
+    assert again.tool_config.function_calling_config.mode.value == "NONE"
+
+
 def test_fireworks_complete_accepts_the_kwargs_compaction_passes(monkeypatch):
     """The exact two-call shape from engine/compaction.py:1036-1046."""
     import openai

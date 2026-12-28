@@ -238,6 +238,8 @@ class GoogleProvider:
         tools: list[ToolDefinition] | None = None,
         system_prompt: str | None = None,
         max_tokens: int | None = None,
+        thinking: Any = None,
+        tool_choice: dict | str | None = None,
     ) -> ProviderResponse:
         """Send a synchronous completion request."""
         contents = self._convert_messages(messages)
@@ -245,6 +247,8 @@ class GoogleProvider:
             tools=tools,
             system_prompt=system_prompt,
             max_tokens=max_tokens,
+            thinking=thinking,
+            tool_choice=tool_choice,
         )
         self._log_request(contents, tools, max_tokens, method="complete")
 
@@ -267,7 +271,7 @@ class GoogleProvider:
         system_prompt: str | None = None,
         max_tokens: int | None = None,
         thinking: Any = None,
-        tool_choice: dict | None = None,
+        tool_choice: dict | str | None = None,
     ) -> ProviderResponse:
         """Send an async completion request."""
         contents = self._convert_messages(messages)
@@ -576,7 +580,7 @@ class GoogleProvider:
         system_prompt: str | None,
         max_tokens: int | None,
         thinking: Any = None,
-        tool_choice: dict | None = None,
+        tool_choice: dict | str | None = None,
     ) -> gtypes.GenerateContentConfig:
         kwargs: dict[str, Any] = {
             "max_output_tokens": max_tokens or self._config.max_tokens,
@@ -680,11 +684,13 @@ class GoogleProvider:
         return None
 
     @staticmethod
-    def _resolve_tool_mode(tool_choice: dict | None) -> str | None:
-        """Translate the engine's tool_choice dict to Gemini's mode string."""
+    def _resolve_tool_mode(tool_choice: dict | str | None) -> str | None:
+        """Translate the engine's tool_choice to Gemini's mode string."""
         if not tool_choice:
             return None
-        kind = str(tool_choice.get("type", "")).lower()
+        kind = str(
+            tool_choice if isinstance(tool_choice, str) else tool_choice.get("type", "")
+        ).lower()
         if kind == "any" or kind == "required":
             return "ANY"
         if kind == "auto":

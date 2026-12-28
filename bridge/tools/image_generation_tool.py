@@ -725,7 +725,9 @@ image per call; make parallel calls for variants.""",
                         "enum": ["2K", "4K", "8K"],
                         "description": (
                             "Enlarge one input image without changing it (gemini-nano-banana-3). "
-                            "The prompt is not sent. 8K needs an input of about 2K."
+                            "The prompt is not sent. 2K doubles each side and 4K makes it four "
+                            "times as long, so a small input stays below the named size. 8K "
+                            "needs an input of about 2K."
                         ),
                     },
                     "output_compression": {

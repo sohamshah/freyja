@@ -148,6 +148,8 @@ class CerebrasProvider:
         tools: list[ToolDefinition] | None = None,
         system_prompt: str | None = None,
         max_tokens: int | None = None,
+        thinking: Any = None,
+        tool_choice: dict | str | None = None,
     ) -> ProviderResponse:
         """Send a synchronous completion request."""
         request_kwargs = self._build_request(
@@ -155,6 +157,8 @@ class CerebrasProvider:
             tools=tools,
             system_prompt=system_prompt,
             max_tokens=max_tokens,
+            tool_choice=tool_choice,
+            thinking=thinking,
         )
 
         try:
@@ -176,7 +180,7 @@ class CerebrasProvider:
         system_prompt: str | None = None,
         max_tokens: int | None = None,
         thinking: Any = None,
-        tool_choice: dict | None = None,
+        tool_choice: dict | str | None = None,
     ) -> ProviderResponse:
         """Send an async completion request.
 
@@ -551,7 +555,7 @@ class CerebrasProvider:
         tools: list[ToolDefinition] | None = None,
         system_prompt: str | None = None,
         max_tokens: int | None = None,
-        tool_choice: dict | None = None,
+        tool_choice: dict | str | None = None,
         thinking: Any = None,
     ) -> dict[str, Any]:
         """Build the OpenAI-compatible request kwargs."""
