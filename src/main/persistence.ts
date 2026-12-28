@@ -2,7 +2,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { Worker } from 'node:worker_threads'
-import { imageBlockBase64, inlineStoredImages } from './mediaStore'
+import {
+  externalizeEventMedia,
+  externalizeSliceMedia,
+  imageBlockUrl,
+  inlineStoredImages,
+  messagesWithMedia,
+  toolCallWithMedia,
+} from './mediaStore'
 import { buildTurnLedger, type LedgerTurn } from '../shared/turnLedger.js'
 import { stripAppshotBlocks } from '../shared/appshot.js'
 import { readCompactionTelemetry } from './telemetryReader.js'
@@ -773,6 +780,8 @@ export function loadSession(id: string): PersistedSession | null {
       if (typeof sliceCost === 'number') parsed.totalCost = sliceCost
     }
     if (parsed.agentType === 'gateway-slack') addJournalKanbanCards(id, parsed)
+    // Sessions saved before 2026-12-28 hold their images inline.
+    externalizeSliceMedia(parsed.slice)
     return parsed
   } catch {
     // Fall back to synthesizing a read-only PersistedSession from the
@@ -783,6 +792,66 @@ export function loadSession(id: string): PersistedSession | null {
     // sidebar row would fire a "Session not found" toast even though
     // the conversation exists on disk.
     return synthesizeSessionFromTranscript(id)
+  }
+}
+
+const EVENTS_CHUNK_BYTES = 4 * 1024 * 1024
+/** More than this since the last save is not a turn the window missed. */
+const MAX_MISSED_EVENTS_BYTES = 128 * 1024 * 1024
+
+/**
+ * The events in a session's `.events.jsonl` that its saved slice does not
+ * hold: those numbered after the slice's `lastEventSeq`. The bridge writes
+ * every event there, so when the window crashed, reloaded or closed during a
+ * turn, the rest of that turn is here. Reads back from the end of the file
+ * and stops at the first event the slice has, so a session that missed
+ * nothing costs one small read.
+ */
+export function missedSessionEvents(id: string, slice: unknown): Array<Record<string, unknown>> {
+  const since = (slice as { lastEventSeq?: unknown } | undefined)?.lastEventSeq
+  if (typeof since !== 'number') return []
+  const missed: Array<Record<string, unknown>> = []
+  let fd: number | null = null
+  try {
+    fd = fs.openSync(resolveSessionPath(id, '.events.jsonl'), 'r')
+    let end = fs.fstatSync(fd).size
+    const oldest = Math.max(0, end - MAX_MISSED_EVENTS_BYTES)
+    // Bytes of a line whose start is in the chunk before.
+    let rest: Buffer = Buffer.alloc(0)
+    while (end > 0) {
+      if (end <= oldest) return []
+      const start = Math.max(0, end - EVENTS_CHUNK_BYTES)
+      const chunk = Buffer.alloc(end - start)
+      fs.readSync(fd, chunk, 0, chunk.length, start)
+      const bytes = Buffer.concat([chunk, rest])
+      end = start
+      const firstLine = start === 0 ? 0 : bytes.indexOf(10) + 1
+      if (start > 0 && firstLine === 0) {
+        rest = bytes
+        continue
+      }
+      rest = bytes.subarray(0, firstLine)
+      const lines = bytes.subarray(firstLine).toString('utf8').split('\n')
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (!lines[i].trim()) continue
+        let event: Record<string, unknown>
+        try {
+          event = JSON.parse(lines[i])
+        } catch {
+          continue // cut off by a kill mid-write
+        }
+        if (typeof event._seq !== 'number') continue
+        if (event._seq <= since) return missed.reverse()
+        event.receivedAt = event._t
+        externalizeEventMedia(event)
+        missed.push(event)
+      }
+    }
+    return missed.reverse()
+  } catch {
+    return []
+  } finally {
+    if (fd !== null) fs.closeSync(fd)
   }
 }
 
@@ -880,14 +949,14 @@ function synthesizeSessionFromTranscript(id: string): PersistedSession | null {
           // pane reads `message.attachments[]` and renders preview
           // chips next to the message body.
           const mime = String(block.media_type || 'image/png')
-          const data = imageBlockBase64(block)
-          if (data) {
+          const image = imageBlockUrl(block, mime)
+          if (image) {
             attachments.push({
               id: `attach-${e.id || ''}-${attachmentSeq++}`,
               type: 'image',
-              previewUrl: `data:${mime};base64,${data}`,
+              previewUrl: image.url,
               mimeType: mime,
-              sizeBytes: Math.floor(data.length * 0.75), // base64 → bytes ≈ 3/4
+              sizeBytes: image.byteSize,
             })
           }
         } else if (block?.type === 'tool_use') {
@@ -1204,7 +1273,12 @@ function addJournalKanbanCards(id: string, session: PersistedSession): void {
   slice.kanbanCards = cards
 }
 
-export async function saveSession(data: PersistedSession): Promise<number> {
+/** Save a session. `previews` are the new addresses of the attachments that
+ *  still held their bytes inline (externalizeSliceMedia). */
+export async function saveSession(
+  data: PersistedSession,
+): Promise<{ bytes: number; previews: Record<string, string> }> {
+  const previews = externalizeSliceMedia(data.slice)
   const bytes = await writeJsonAtomic(sessionFile(data.id), data)
   await enqueueIndexWrite(async () => {
     const indexed = (await readIndexAsync()) ?? []
@@ -1213,7 +1287,7 @@ export async function saveSession(data: PersistedSession): Promise<number> {
       ...indexed.filter((row) => row.id !== data.id),
     ])
   })
-  return bytes
+  return { bytes, previews }
 }
 
 export async function saveSessionIndex(rows: PersistedSessionMeta[]): Promise<number> {
@@ -1667,7 +1741,7 @@ async function sessionTelemetry(id: string): Promise<Record<string, unknown[]>> 
  *  tool ran with. */
 function withWholeResult(tc: any, raw: RawRecord): any {
   const call = exportToolCall(tc, raw)
-  const out = { ...tc }
+  const out = toolCallWithMedia({ ...tc })
   if (call.result !== undefined) {
     out.result = call.result
     out.resultSource = call.resultSource
@@ -1682,8 +1756,8 @@ function withWholeResult(tc: any, raw: RawRecord): any {
   return out
 }
 
-/** The saved session, with its tool results whole. Its tool calls are read
- *  one at a time as the file is written. */
+/** The saved session, with its tool results whole and its images inline. Its
+ *  tool calls are read one at a time as the file is written. */
 function sessionWithWholeResults(sess: PersistedSession, raw: RawRecord): unknown {
   const slice = (sess as any).slice
   const toolCalls = slice?.toolCalls
@@ -1692,6 +1766,7 @@ function sessionWithWholeResults(sess: PersistedSession, raw: RawRecord): unknow
     ...sess,
     slice: {
       ...slice,
+      messages: messagesWithMedia(slice.messages),
       toolCalls: new LazyObject(function* () {
         for (const [callId, tc] of Object.entries(toolCalls)) yield [callId, withWholeResult(tc, raw)]
       }),
@@ -1748,7 +1823,7 @@ async function sessionBundle(sess: PersistedSession, raw: RawRecord): Promise<un
     },
     raw_transcript: rawRowsWithImages(raw),
     full_tool_results: raw.restoredResults(),
-    live_transcript: Array.isArray(slice.messages) ? slice.messages : [],
+    live_transcript: messagesWithMedia(slice.messages),
     telemetry: await sessionTelemetry(sess.id),
     compactions: readCompactions(sess.id),
   }
@@ -1818,6 +1893,7 @@ export async function writeSessionDownload(
     )
     writeJsonFile(destPath, {
       ...built,
+      messages: messagesWithMedia(built.messages),
       rawTranscript: rawRowsWithImages(raw),
       telemetry: await sessionTelemetry(id),
       compactions: readCompactions(id),

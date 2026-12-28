@@ -226,6 +226,9 @@ export interface SessionSlice {
     /** Tool count registered in this session. */
     toolCount?: number
   }
+  /** Number of the last bridge event in this slice (`_seq`). A session read
+   *  back from disk takes the later ones from its events file. */
+  lastEventSeq?: number
   systemEvents: SystemEventRecord[]
   /** Durable per-card kanban snapshot. Keyed by `card_NNN` id; value
    *  is the raw `details.task` dict from the most recent `kanban_*`
@@ -1715,6 +1718,8 @@ function emptySlice(
     reasoningLevel: normalizedReasoning,
     coordinationStrategy: normalizeCoordinationStrategy(coordinationStrategy),
     runtime,
+    // Named, so spreading a fresh slice over the state clears the old one's.
+    lastEventSeq: undefined,
   }
 }
 
@@ -1873,6 +1878,7 @@ function sliceFromState(s: HarnessState): SessionSlice {
     harnessSessionId: s.harnessSessionId,
     harnessModel: s.harnessModel,
     systemPrompt: s.systemPrompt,
+    lastEventSeq: s.lastEventSeq,
   }
 }
 
@@ -2191,6 +2197,7 @@ function normalizePersistedFrames(slice: SessionSlice): SessionSlice {
     // downstream consumers can `... ?? {}` cleanly.
     kanbanCards: slice.kanbanCards ?? {},
     widgets: slice.widgets ?? {},
+    lastEventSeq: slice.lastEventSeq,
     usage: {
       ...slice.usage,
       currentContextTokens,
@@ -2347,6 +2354,61 @@ const TRANSCRIPT_EVENTS = new Set<string>([
   'tool_input_end', 'tool_result', 'tool_use_start', 'turn_complete', 'turn_start',
   'usage_snapshot', 'usage', 'widget_render',
 ])
+function frameFromEvent(ev: Extract<BridgeEvent, { type: 'screenshot_frame' }>): FrameRef {
+  return registerFrame({
+    sha256: ev.pngSha256,
+    pngBase64: ev.pngBase64,
+    byteSize: ev.byteSize,
+    mimeType: ev.mimeType ?? 'image/png',
+    width: ev.width,
+    height: ev.height,
+    takenAt: ev.takenAt,
+    reason: ev.reason,
+  }, ev.sessionId)
+}
+
+/** Put a screenshot on the session's running tool call, so its chip shows it
+ *  inline: the most recent running one, or the most recent of all, since the
+ *  tool may have returned by the time its frame lands. */
+function attachFrameToLatestTool(
+  toolCalls: Record<string, ToolCallRecord>,
+  toolCallOrder: string[],
+  frame: FrameRef,
+): Record<string, ToolCallRecord> {
+  const newestFirst = [...toolCallOrder].reverse()
+  const targetId = newestFirst.find((id) => toolCalls[id]?.status === 'running') ?? newestFirst[0]
+  const target = targetId ? toolCalls[targetId] : undefined
+  if (!targetId || !target) return toolCalls
+  releaseFrame(target.frame as FrameRef | undefined)
+  retainFrame(frame)
+  return { ...toolCalls, [targetId]: { ...target, frame } }
+}
+
+/** Apply an event, and keep its number so a saved slice says what it holds. */
+function foldEvent(slice: SessionSlice, ev: BridgeEvent): SessionSlice {
+  const next = applyEventToSlice(slice, ev)
+  if (ev._seq) next.lastEventSeq = Math.max(ev._seq, slice.lastEventSeq ?? 0)
+  return next
+}
+
+/** Bring a slice read from disk up to date with the events its window never
+ *  saved: it crashed, reloaded or closed during a turn. */
+function foldMissedEvents(slice: SessionSlice, missed: BridgeEvent[]): SessionSlice {
+  for (const ev of missed) {
+    if (ev.type === 'screenshot_frame') {
+      const toolCalls = attachFrameToLatestTool(slice.toolCalls, slice.toolCallOrder, frameFromEvent(ev))
+      slice = { ...slice, toolCalls }
+    } else if (TRANSCRIPT_EVENTS.has(ev.type)) {
+      slice = foldEvent(slice, ev)
+    }
+  }
+  return slice
+}
+
+/** The number of the last event each session read from disk came with. The
+ *  bridge may have sent some of those here as well; they apply once. */
+const loadedThroughSeq = new Map<string, number>()
+
 /** Events held for a session whose saved transcript is loading. */
 const eventsAwaitingLoad = new Map<string, BridgeEvent[]>()
 /** Sessions whose saved transcript could not be read. Their events apply
@@ -2359,6 +2421,45 @@ function mustLoadBeforeApplying(state: HarnessState, sessionId: string, ev: Brid
   if (unreadableSessions.has(sessionId)) return false
   const row = sessionTreeIndex(state.sessions).byId.get(sessionId)
   return !!row && (row.messageCount ?? 0) > 0
+}
+
+/** Reads of saved sessions now under way. A chat that is opened while its
+ *  events arrive is asked for twice; two reads would end at different events,
+ *  and the ones between them would show in only one of the copies. */
+const sessionLoads = new Map<string, Promise<boolean>>()
+
+async function readSessionIntoArchive(sessionId: string): Promise<boolean> {
+  const api = (window as any).harness
+  if (!api?.sessionLoad) return false
+  const res = await api.sessionLoad(sessionId)
+  if (!res?.ok || !res.session?.slice) return false
+  const saved = normalizePersistedFrames(res.session.slice as SessionSlice)
+  const missed: BridgeEvent[] = res.missed ?? []
+  const slice = endTurnIfFromOldBridge(foldMissedEvents(saved, missed))
+  // The one on screen (a fork reads its source again) goes by what it has
+  // applied, not by this copy.
+  if (slice.lastEventSeq && sessionId !== useHarness.getState().activeSessionId) {
+    loadedThroughSeq.set(sessionId, slice.lastEventSeq)
+  }
+  useHarness.setState((prev) => ({
+    sessionArchive: {
+      ...prev.sessionArchive,
+      [sessionId]: slice,
+    },
+    // Repair the snapshot row while we're here: rows hydrated from a
+    // pre-totalCost index have no spend, which zeroes this session out
+    // of every parent's cost roll-up.
+    sessions: prev.sessions.map((row) =>
+      row.id === sessionId && slice.usage?.totalCost != null
+        ? { ...row, totalCost: slice.usage.totalCost }
+        : row,
+    ),
+  }))
+  if (missed.length > 0) {
+    schedulePersistSession(sessionId)
+    schedulePersistIndex()
+  }
+  return true
 }
 
 async function loadThenApply(sessionId: string): Promise<void> {
@@ -2381,8 +2482,7 @@ async function loadThenApply(sessionId: string): Promise<void> {
 }
 
 /** When the running bridge said `ready`. A turn that began before it
- *  belongs to a bridge that is gone. 0 until the first `ready` (and after
- *  a renderer reload, which gets no new `ready`: the bridge kept running). */
+ *  belongs to a bridge that is gone. 0 until the first `ready`. */
 let bridgeReadyAt = 0
 
 /** End a slice's turn as `turn_complete` would, settling its spinning
@@ -2468,9 +2568,9 @@ function settleUnfinishedTools(
   toolCalls: Record<string, ToolCallRecord>,
   parts: MessagePart[],
   reason: string,
+  now = Date.now(),
 ): Record<string, ToolCallRecord> {
   let out = toolCalls
-  const now = Date.now()
   for (const part of parts) {
     if (part.type !== 'tool_call' || !part.toolCallId) continue
     const call = out[part.toolCallId]
@@ -2780,7 +2880,9 @@ function applyEventToSlice(slice: SessionSlice, ev: BridgeEvent): SessionSlice {
       if (!existing) return next
       const resultImages = ev.images?.map((image, index) => {
         const frame = registerFrame({
+          sha256: image.dataSha256,
           pngBase64: image.dataBase64,
+          byteSize: image.byteSize,
           mimeType: image.mimeType || 'image/png',
           width: image.width || 0,
           height: image.height || 0,
@@ -2935,7 +3037,7 @@ function applyEventToSlice(slice: SessionSlice, ev: BridgeEvent): SessionSlice {
               status: 'error',
               isError: true,
               result: c.started ? 'Interrupted — you cut in' : 'Not run — you cut in first',
-              durationMs: tc.durationMs ?? Math.max(0, Date.now() - tc.startedAt),
+              durationMs: tc.durationMs ?? Math.max(0, receivedAt(ev) - tc.startedAt),
             },
           }
         }
@@ -3222,7 +3324,9 @@ function applyEventToSlice(slice: SessionSlice, ev: BridgeEvent): SessionSlice {
           // when its turn ends never ran (a call cut off at the output
           // limit, an unfinished turn): settle it instead of spinning on.
           const message = slice.messages.find((m) => m.id === streamingId)
-          const toolCalls = settleUnfinishedTools(slice.toolCalls, message?.parts ?? [], 'Not run: the turn ended first')
+          const toolCalls = settleUnfinishedTools(
+            slice.toolCalls, message?.parts ?? [], 'Not run: the turn ended first', receivedAt(ev),
+          )
           if (toolCalls !== slice.toolCalls) next.toolCalls = toolCalls
         }
         next.currentStreamingMessageId = null
@@ -3265,6 +3369,31 @@ function applyEventToSlice(slice: SessionSlice, ev: BridgeEvent): SessionSlice {
 const PERSIST_DELAY_MS = 1000
 const pendingSessionSaves = new Map<string, ReturnType<typeof setTimeout>>()
 let pendingIndexSave: ReturnType<typeof setTimeout> | null = null
+
+/** Sessions whose last save failed. */
+const unsavedSessions = new Set<string>()
+
+/** Main stored the attachments that messages held inline: show them from
+ *  there, so the window and its next saves do not carry their bytes. */
+function showStoredPreviews(sessionId: string, previews: Record<string, string>): void {
+  useHarness.setState((prev) => {
+    const slice = sliceForSession(prev, sessionId)
+    if (!slice) return prev
+    const messages = slice.messages.map((m) => {
+      if (!m.attachments?.some((a) => previews[`${m.id}/${a.id}`])) return m
+      const stored: Message = {
+        ...m,
+        attachments: m.attachments.map((a) => ({ ...a, previewUrl: previews[`${m.id}/${a.id}`] ?? a.previewUrl })),
+      }
+      const refusable = refusableAttachments.get(m)
+      if (refusable) refusableAttachments.set(stored, refusable)
+      return stored
+    })
+    return sessionId === prev.activeSessionId
+      ? { messages }
+      : { sessionArchive: { ...prev.sessionArchive, [sessionId]: { ...slice, messages } } }
+  })
+}
 
 export function schedulePersistSession(sessionId: string | undefined | null): void {
   if (!sessionId || pendingSessionSaves.has(sessionId)) return
@@ -3392,6 +3521,7 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
         void loadThenApply(targetId)
         return
       }
+      if (ev._seq && ev._seq <= (loadedThroughSeq.get(targetId) ?? 0) && TRANSCRIPT_EVENTS.has(ev.type)) return
     }
     // The bridge said which of a session's sub-agents are really running:
     // settle the records it no longer has and save what changed.
@@ -3426,7 +3556,9 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
         // no turn of the old one will ever send turn_complete. End them
         // all, or they tick "thinking" forever and new sends queue as
         // follow-ups to a turn that is gone.
-        bridgeReadyAt = Date.now()
+        // When the bridge said it: after a page reload main repeats the
+        // last one, and a turn that began since then is still running.
+        bridgeReadyAt = ev.receivedAt ?? Date.now()
         prev = endTurnsOfOldBridge(prev)
         const models = (ev.capabilities?.models as ModelChoice[] | undefined) ?? []
         const capModel = (ev.capabilities?.model as string | undefined) ?? prev.model
@@ -4389,53 +4521,14 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
           }
         // The agent's own use resumes in a later turn; a run that ended stays ended.
         const status = existing.direct ? 'running' : existing.status
-        const frame = registerFrame({
-          pngBase64: ev.pngBase64,
-          mimeType: ev.mimeType ?? 'image/png',
-          width: ev.width,
-          height: ev.height,
-          takenAt: ev.takenAt,
-          reason: ev.reason,
-        }, sessionId)
-        // Find the currently-running tool call on THIS session (either
-        // the active slice or an archived one) and attach the frame to
-        // its record so the conversation chip can render it inline.
+        const frame = frameFromEvent(ev)
         const isActiveSession = sessionId === prev.activeSessionId
-        const attachFrameToLatestTool = (
-          toolCalls: Record<string, ToolCallRecord>,
-          toolCallOrder: string[],
-        ): Record<string, ToolCallRecord> => {
-          // Find the most recent running tool call. Fall back to the
-          // most recent overall if none are running (the tool may
-          // already have returned by the time the frame lands due to
-          // event ordering across the wire).
-          let targetId: string | undefined
-          for (let i = toolCallOrder.length - 1; i >= 0; i--) {
-            const tc = toolCalls[toolCallOrder[i]]
-            if (tc?.status === 'running') {
-              targetId = tc.id
-              break
-            }
-          }
-          if (!targetId && toolCallOrder.length > 0) {
-            targetId = toolCallOrder[toolCallOrder.length - 1]
-          }
-          if (!targetId) return toolCalls
-          const existingCall = toolCalls[targetId]
-          if (!existingCall) return toolCalls
-          releaseFrame(existingCall.frame as FrameRef | undefined)
-          retainFrame(frame)
-          return {
-            ...toolCalls,
-            [targetId]: { ...existingCall, frame },
-          }
-        }
         if (isActiveSession) {
           releaseFrame(existing.latestFrame)
           retainFrame(frame)
           return {
             ...prev,
-            toolCalls: attachFrameToLatestTool(prev.toolCalls, prev.toolCallOrder),
+            toolCalls: attachFrameToLatestTool(prev.toolCalls, prev.toolCallOrder, frame),
             computerSessions: {
               ...prev.computerSessions,
               [sessionId]: {
@@ -4458,6 +4551,7 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
                 toolCalls: attachFrameToLatestTool(
                   archivedSlice.toolCalls,
                   archivedSlice.toolCallOrder,
+                  frame,
                 ),
               },
             }
@@ -4930,7 +5024,7 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
       const isActive = !sessionId || sessionId === prev.activeSessionId
 
       if (isActive) {
-        const nextSlice = applyEventToSlice(sliceFromState(prev), routed)
+        const nextSlice = foldEvent(sliceFromState(prev), routed)
         // Update the session snapshot's summary numbers when usage lands.
         let sessions = prev.sessions
         if (ev.type === 'usage' || ev.type === 'usage_snapshot') {
@@ -4983,7 +5077,7 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
             sessionSnapshot?.coordinationStrategy || prev.coordinationStrategy,
           ),
         )
-      const updated = applyEventToSlice(existingArchive, routed)
+      const updated = foldEvent(existingArchive, routed)
       // Only replace the row when a number it shows actually moved. Most
       // background events are thinking/tool deltas that change none of
       // these; replacing the ~1.5k-row `sessions` array for each of them
@@ -5108,6 +5202,9 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
         messages: [...prev.messages, bubble],
         ...(keepComposer ? {} : { inputDraft: '', pendingAttachments: [] }),
       }))
+      // The bridge logs the reply but not this message: a window that dies
+      // during the turn would lose it.
+      schedulePersistSession(sessionId)
     }
     // Free the blob: URLs that backed the composer tray previews —
     // the sent-message attachment now references a fresh data: URL
@@ -6333,10 +6430,28 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
     // streamed since: saving it would replace that history.
     if (unreadableSessions.has(sessionId)) return
     const startedAt = performance.now()
-    const res = await api.sessionSave(persistedPayloadFromSession(session, slice))
+    let res: { ok: boolean; error?: string; previews?: Record<string, string> } | undefined
+    try {
+      res = await api.sessionSave(persistedPayloadFromSession(session, slice))
+    } catch (err) {
+      res = { ok: false, error: String(err) }
+    }
     const durationMs = performance.now() - startedAt
     if (!res?.ok) {
-      throw new Error(res?.error ?? 'session save failed')
+      const error = res?.error ?? 'session save failed'
+      // Every caller goes on without the save, so say it here: three turns
+      // of a chat once went unsaved with no sign of it (2026-12-28). Once
+      // per run of failures, and it stays up until it is clicked.
+      if (!unsavedSessions.has(sessionId)) {
+        unsavedSessions.add(sessionId)
+        const message = `“${session.title}” could not be saved: ${error.slice(0, 160)}`
+        set({ toast: { id: nextId('toast'), message, tone: 'danger', at: Date.now() } })
+      }
+      throw new Error(error)
+    }
+    unsavedSessions.delete(sessionId)
+    if (res.previews && Object.keys(res.previews).length > 0) {
+      showStoredPreviews(sessionId, res.previews)
     }
     if (durationMs > 100) {
       console.debug(
@@ -6394,27 +6509,14 @@ export const useHarness = create<HarnessState & HarnessActions>()(withBatchedNot
     await useHarness.getState().persistSessionIndex()
   },
 
-  async loadPersistedSessionIntoArchive(sessionId: string) {
-    const api = (window as any).harness
-    if (!api?.sessionLoad) return false
-    const res = await api.sessionLoad(sessionId)
-    if (!res?.ok || !res.session?.slice) return false
-    const slice = endTurnIfFromOldBridge(normalizePersistedFrames(res.session.slice as SessionSlice))
-    set((prev) => ({
-      sessionArchive: {
-        ...prev.sessionArchive,
-        [sessionId]: slice,
-      },
-      // Repair the snapshot row while we're here: rows hydrated from a
-      // pre-totalCost index have no spend, which zeroes this session out
-      // of every parent's cost roll-up.
-      sessions: prev.sessions.map((row) =>
-        row.id === sessionId && slice.usage?.totalCost != null
-          ? { ...row, totalCost: slice.usage.totalCost }
-          : row,
-      ),
-    }))
-    return true
+  loadPersistedSessionIntoArchive(sessionId: string) {
+    const running = sessionLoads.get(sessionId)
+    if (running) return running
+    const load = readSessionIntoArchive(sessionId)
+    const done = () => sessionLoads.delete(sessionId)
+    load.then(done, done)
+    sessionLoads.set(sessionId, load)
+    return load
   },
 
   toggleSettings(open) {

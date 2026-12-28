@@ -438,6 +438,20 @@ def notify_session_listeners(session_id: str, event: dict[str, Any]) -> None:
 # it, since a log line comes back through emit().
 _EMIT_LOCK = threading.Lock()
 
+# The last number _next_event_seq gave out.
+_last_event_seq = 0
+
+
+def _next_event_seq() -> int:
+    """The number of a session event: the time in microseconds, always above
+    the one before it. Call it holding _EMIT_LOCK. The app's saved session
+    says which number it reached, so an event it missed (its window crashed or
+    closed mid-turn) can be found in the session's events file and shown once.
+    """
+    global _last_event_seq  # noqa: PLW0603
+    _last_event_seq = max(_last_event_seq + 1, time.time_ns() // 1000)
+    return _last_event_seq
+
 # This process's state, set as it starts (_set_event_log_state): emit() asks
 # it whether another process holds a session. Unset, only a Slack session's
 # file is left to the gateway.
@@ -519,6 +533,11 @@ def emit(event: dict[str, Any]) -> None:
     try:
         line = json.dumps(event, ensure_ascii=False, default=str) + "\n"
         with _EMIT_LOCK:
+            if event.get("sessionId"):
+                # Numbered in the order the app reads them.
+                seq = _next_event_seq()
+                line = f'{{"_seq": {seq}, {line[1:]}'
+                event = {**event, "_seq": seq}
             _write_debug_log(event)
             sys.stdout.write(line)
             sys.stdout.flush()

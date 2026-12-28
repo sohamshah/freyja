@@ -142,6 +142,31 @@ function runPostEventEffects(event: any, api: any) {
   }
 }
 
+const OPEN_CHAT_KEY = 'freyja.openChat'
+
+/** After the page reloads (it crashed, or ⌘R), open the chat it was showing.
+ *  sessionStorage ends with the window, so a new launch starts fresh. A chat
+ *  is noted once it has been open for a while: one that crashes the page as
+ *  it opens is not opened again. */
+async function reopenChat(): Promise<void> {
+  const id = sessionStorage.getItem(OPEN_CHAT_KEY)
+  sessionStorage.removeItem(OPEN_CHAT_KEY)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const note = () => {
+    clearTimeout(timer)
+    timer = setTimeout(
+      () => sessionStorage.setItem(OPEN_CHAT_KEY, useHarness.getState().activeSessionId),
+      5000,
+    )
+  }
+  useHarness.subscribe((state, prev) => {
+    if (state.activeSessionId !== prev.activeSessionId) note()
+  })
+  note()
+  const { sessions, activeSessionId, switchSession } = useHarness.getState()
+  if (id && id !== activeSessionId && sessions.some((s) => s.id === id)) await switchSession(id)
+}
+
 export function App() {
   const toggleCommandPalette = useHarness((s) => s.toggleCommandPalette)
   const commandPaletteOpen = useHarness((s) => s.commandPaletteOpen)
@@ -286,6 +311,8 @@ export function App() {
       // before the page does.
       window.addEventListener('pagehide', flushScheduledPersists)
       api.getMode().then((mode: string) => {
+        // After a reload main has already repeated the bridge's own.
+        if (useHarness.getState().ready) return
         useHarness.getState().handleEvent({
           type: 'ready',
           sessionId: 'session-local',
@@ -297,7 +324,10 @@ export function App() {
       useHarness
         .getState()
         .hydrateFromDisk()
-        .then(() => useHarness.getState().persistSessionIndex())
+        .then(() => {
+          reopenChat().catch(() => {})
+          return useHarness.getState().persistSessionIndex()
+        })
         .catch(() => {})
       // Load settings from disk and push the permission policy to the bridge.
       hydrateSettings().catch(() => {})

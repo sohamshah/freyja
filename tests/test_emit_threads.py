@@ -125,3 +125,29 @@ def test_the_session_mirror_and_debug_log_keep_every_row_whole(stdout_pipe, tmp_
         bad = _broken(lines)
         assert not bad, f"{path.name}: {len(bad)} of {len(lines)} rows are not one JSON event: {bad[:2]}"
         assert len(lines) == THREADS * PER_THREAD, path.name
+
+
+def test_session_events_are_numbered_in_the_order_the_app_reads_them(monkeypatch, stdout_pipe, tmp_path):
+    """A saved session says which event it holds last. The app finds the ones
+    it missed by number, so the pipe and the events file must agree on them."""
+    out, close = stdout_pipe
+    monkeypatch.setattr(sys, "stdout", out)
+
+    def worker(n: int) -> None:
+        for i in range(PER_THREAD):
+            fb.emit({"type": "text_delta", "sessionId": "s1", "text": f"{n}-{i}"})
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(THREADS)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    fb.emit({"type": "log", "level": "info", "message": "not a session's"})
+    monkeypatch.undo()
+
+    sent = [json.loads(line) for line in close().splitlines()]
+    assert "_seq" not in sent.pop()
+    numbers = [ev["_seq"] for ev in sent]
+    assert numbers == sorted(set(numbers)) and len(numbers) == THREADS * PER_THREAD
+    kept = [json.loads(line) for line in (tmp_path / "sessions" / "s1.events.jsonl").read_text().splitlines()]
+    assert {ev["_seq"]: ev["text"] for ev in kept} == {ev["_seq"]: ev["text"] for ev in sent}

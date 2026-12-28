@@ -24,6 +24,17 @@ Other guards stop a problem where it starts, so it never reaches the history:
 
 `/repair` does not change the tool list, the saved model, or messages that should not be in the history. If the error names a tool (`tools.27.custom.name: ...` from Anthropic, `Invalid 'tools[27].name'` from OpenAI), the history is fine and `/repair` cannot help. That is a bug in Freyja.
 
+## The chat as the app shows it
+
+The history above is what the model gets. What you see in the chat is a second file, `~/.freyja/sessions/<session id>.json`, which the app writes after you send a message and after each turn.
+
+- **Images.** This file names each image by its SHA-256. The bytes are in `~/.freyja/media/images`, and the window shows them by a `freyja-media:` address. Before 2026-12-28 the file held every image inline. A chat that made many images then outgrew what the app can write (about 512 MB) and later crashed the window. Older files still open: the app moves their images to the store as it reads them.
+- **A save that fails.** The app shows a red message that stays until you click it, and writes the error to `~/.freyja/main-events.jsonl`.
+- **A window that crashes.** The window reloads and opens the same chat. If it crashes three times within a minute, it asks first. The bridge keeps working in the meantime.
+- **A turn the window missed.** The bridge numbers each event of a session (`_seq`) and writes it to `<session id>.events.jsonl`. The chat file keeps the number of the last event it holds (`lastEventSeq`). When the app opens a chat, it applies the later events.
+
+`<session id>.events.jsonl` holds the replies but not your messages. If the chat file lost those too, they are in the transcript, or in `sessions/compactions/<session id>-<time>-before.json` for turns that were summarized since.
+
 ## Fixing a transcript by hand
 
 Do this only when the history itself is wrong in a way no fix knows: messages that should not be there, or a wrong saved model.

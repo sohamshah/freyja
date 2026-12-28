@@ -1,14 +1,21 @@
 import { useMemo } from 'react'
+import { mediaUrl } from '@shared/media'
 
+/**
+ * A tool call's image. `sha256` names it in the media store, which the
+ * window shows it from; the window holds no bytes. Only an image main could
+ * not store has them here, in `frames`, by `frameId`.
+ */
 export interface FrameRef {
   frameId?: string
+  sha256?: string
   mimeType: string
   width: number
   height: number
   takenAt: number
   reason?: string
   byteSize?: number
-  /** Legacy/persisted payload. Hot renderer state should not rely on it. */
+  /** The bytes of an image that is not in the media store, as saved. */
   pngBase64?: string
 }
 
@@ -47,11 +54,12 @@ function base64ToBlob(dataBase64: string, mimeType: string): Blob {
   return new Blob([bytes], { type: mimeType })
 }
 
-export function registerFrame(
-  frame: FrameRef & { pngBase64: string },
-  prefix?: string,
-): FrameRef {
+export function registerFrame(frame: FrameRef, prefix?: string): FrameRef {
   const mimeType = frame.mimeType || 'image/png'
+  if (frame.sha256 || !frame.pngBase64) {
+    const { frameId: _frameId, pngBase64: _pngBase64, ...ref } = frame
+    return { ...ref, mimeType }
+  }
   const frameId = frame.frameId || nextFrameId(prefix, frame.takenAt)
   const byteSize = frame.byteSize ?? approxBase64Bytes(frame.pngBase64)
   const existing = frames.get(frameId)
@@ -80,7 +88,7 @@ export function registerFrame(
 
 export function normalizeFrame(frame?: FrameRef): FrameRef | undefined {
   if (!frame) return undefined
-  if (frame.pngBase64) return registerFrame(frame as FrameRef & { pngBase64: string })
+  if (frame.pngBase64) return registerFrame(frame)
   return frame
 }
 
@@ -102,6 +110,7 @@ export function releaseFrame(frame?: FrameRef | null): void {
 
 export function getFrameObjectUrl(frame?: FrameRef | null): string | undefined {
   if (!frame) return undefined
+  if (frame.sha256) return mediaUrl(frame.sha256, frame.mimeType || 'image/png')
   if (frame.frameId) {
     const entry = frames.get(frame.frameId)
     if (entry) {
@@ -122,12 +131,13 @@ export function getFrameObjectUrl(frame?: FrameRef | null): string | undefined {
 export function useFrameObjectUrl(frame?: FrameRef | null): string | undefined {
   return useMemo(
     () => getFrameObjectUrl(frame),
-    [frame?.frameId, frame?.pngBase64, frame?.takenAt],
+    [frame?.sha256, frame?.frameId, frame?.pngBase64, frame?.takenAt],
   )
 }
 
 export function getPersistableFrame(frame?: FrameRef | null): FrameRef | undefined {
   if (!frame) return undefined
+  if (frame.sha256) return frame
   const entry = frame.frameId ? frames.get(frame.frameId) : undefined
   if (entry) {
     return {

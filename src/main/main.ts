@@ -39,7 +39,11 @@ import { startInputProxy, type InputProxy } from './inputProxy.js'
 import { IPC, type AppInfo, type BridgeCommand } from '../shared/events.js'
 import { configureAppPages, handle, trustWebContents } from './ipcGuard.js'
 import { installPermissionHandlers, installWindowGuards } from './windowGuards.js'
-import { handleWidgetScheme, registerWidgetScheme, serveWidget } from './widgetServer.js'
+import { handleWidgetScheme, serveWidget } from './widgetServer.js'
+import { handleMediaScheme, registerAppSchemes } from './mediaServer.js'
+import { externalizeEventMedia, storedMediaPath } from './mediaStore.js'
+import { parseMediaUrl } from '../shared/media.js'
+import { createCrashReloader } from './crashReload.js'
 import { externalUrlAction, isRiskyToOpen, settingsPatchProblem, tierRank } from './linkPolicy.js'
 import { isBinaryType, isStreamableType, mimeTypeForPath } from '../shared/mime.js'
 import {
@@ -49,6 +53,7 @@ import {
   writeSessionDownload as persistWriteSessionDownload,
   listSessions as persistListSessions,
   loadSession as persistLoadSession,
+  missedSessionEvents,
   readActionLedger as persistReadActionLedger,
   readTurnLedger as persistReadTurnLedger,
   readWorkingMemory as persistReadWorkingMemory,
@@ -184,7 +189,7 @@ const APP_PAGES = {
 }
 configureAppPages(APP_PAGES)
 installWindowGuards(APP_PAGES)
-registerWidgetScheme()
+registerAppSchemes()
 
 // Freyja is self-contained: engine/ and bridge/ live inside the app root.
 // When packaged, the asar archive is at Resources/app.asar/, and Python
@@ -328,6 +333,9 @@ let sessionSearcher: SessionSearcher | null = null
 // sees the model capabilities and falls back to 3 hardcoded Claudes.
 let rendererReady = false
 const earlyEvents: any[] = []
+// The bridge's last `ready`: a page that reloads needs its model list again,
+// and the bridge says it only once.
+let lastReadyEvent: any = null
 const WINDOW_VIBRANCY =
   (process.env.FREYJA_VIBRANCY as Electron.BrowserWindowConstructorOptions['vibrancy'] | undefined) ??
   'fullscreen-ui'
@@ -381,6 +389,7 @@ function createWindow() {
 
   trustWebContents(mainWindow.webContents, 'main')
   desktopLog('window created')
+  reloadAfterCrash(mainWindow)
   // Show the window on its first paint (ready-to-show), so it never
   // flashes empty. If that event has not come after a few seconds, show the
   // window anyway: a window that stays hidden leaves a running app with no
@@ -424,6 +433,45 @@ function createWindow() {
   })
 }
 
+/**
+ * Bring the page back when its process dies. The window used to stay blank
+ * until the app was restarted, while the bridge kept working behind it
+ * (2026-12-28). Events wait in `earlyEvents` until the new page asks for
+ * them, and each session reads what it missed from its events file
+ * (missedSessionEvents). A page that keeps dying asks before it reloads.
+ */
+function reloadAfterCrash(win: BrowserWindow): void {
+  const reloader = createCrashReloader()
+  // Any reload (⌘R too): the page that is leaving must not be sent events
+  // the next one needs.
+  win.webContents.on('did-start-navigation', (details) => {
+    if (details.isMainFrame && !details.isSameDocument) rendererReady = false
+  })
+  win.webContents.on('render-process-gone', (_event, details) => {
+    if (details.reason === 'clean-exit' || win.isDestroyed()) return
+    rendererReady = false
+    if (reloader.mayReload()) {
+      desktopLog(`page process gone (${details.reason}), reloading`)
+      win.webContents.reload()
+      return
+    }
+    desktopLog(`page process gone (${details.reason}) again, asking`)
+    void dialog
+      .showMessageBox(win, {
+        type: 'error',
+        buttons: ['Reload', 'Quit Freyja'],
+        defaultId: 0,
+        cancelId: 0,
+        message: 'Freyja’s window keeps crashing',
+        detail: 'Your chats stay on disk. Details are in ~/.freyja/main-events.jsonl.',
+      })
+      .then(({ response }) => {
+        if (response === 1) app.quit()
+        else if (!win.isDestroyed()) win.webContents.reload()
+      })
+  })
+}
+
 function forwardBridgeEvent(event: any): void {
   // A hotkey appshot lands in the composer, and the operator types the
   // question next. Bring the window forward only now that the capture is
@@ -438,6 +486,8 @@ function forwardBridgeEvent(event: any): void {
   if (event && typeof event === 'object' && typeof event.receivedAt !== 'number') {
     event.receivedAt = Date.now()
   }
+  externalizeEventMedia(event)
+  if (event?.type === 'ready') lastReadyEvent = event
   if (rendererReady) {
     mainWindow?.webContents.send(IPC.bridgeEvent, event)
   } else {
@@ -757,6 +807,15 @@ function setupIpc() {
     // before the renderer's event listener was registered.
     if (!rendererReady) {
       rendererReady = true
+      if (lastReadyEvent && !earlyEvents.includes(lastReadyEvent)) {
+        // A page that reloaded starts on an empty chat of its own. The id
+        // the bridge named at its start is by now a chat with a history, and
+        // an empty one under that id would be saved over it.
+        mainWindow?.webContents.send(IPC.bridgeEvent, {
+          ...lastReadyEvent,
+          sessionId: `desktop-${Date.now().toString(16)}`,
+        })
+      }
       for (const ev of earlyEvents) {
         mainWindow?.webContents.send(IPC.bridgeEvent, ev)
       }
@@ -897,6 +956,22 @@ function setupIpc() {
   // Open a file on disk in its default app. A file the OS would run (an
   // app, a script, an installer, anything with an execute bit) is shown in
   // Finder instead, so one click on an agent-written path never runs code.
+  handle(IPC.mediaDownload, async (_event, url: unknown, name: unknown) => {
+    const ref = parseMediaUrl(String(url))
+    if (!ref) return { ok: false, error: 'not a stored image' }
+    try {
+      const options = { defaultPath: path.basename(String(name || 'image')) }
+      const picked = mainWindow
+        ? await dialog.showSaveDialog(mainWindow, options)
+        : await dialog.showSaveDialog(options)
+      if (picked.canceled || !picked.filePath) return { ok: false, error: 'cancelled' }
+      await fs.promises.copyFile(storedMediaPath(ref.sha256, ref.mimeType), picked.filePath)
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, error: String(err) }
+    }
+  })
+
   handle(IPC.openPath, async (_event, filePath: unknown) => {
     if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) {
       return { ok: false, error: 'not an absolute path' }
@@ -1237,7 +1312,8 @@ function setupIpc() {
 
   handle(IPC.sessionLoad, async (_event, id: string) => {
     try {
-      return { ok: true, session: persistLoadSession(id) }
+      const session = persistLoadSession(id)
+      return { ok: true, session, missed: missedSessionEvents(id, session?.slice) }
     } catch (err) {
       return { ok: false, error: String(err) }
     }
@@ -1246,13 +1322,18 @@ function setupIpc() {
   handle(IPC.sessionSave, async (_event, payload: PersistedSession) => {
     try {
       const start = Date.now()
-      const bytes = await persistSaveSession(payload)
+      const { bytes, previews } = await persistSaveSession(payload)
       const durationMs = Date.now() - start
       console.log(
         `[persistence] saved session ${payload.id} (${Math.round(bytes / 1024)}KB in ${durationMs}ms)`,
       )
-      return { ok: true, bytes, durationMs }
+      return { ok: true, bytes, durationMs, previews }
     } catch (err) {
+      logMainCrash({
+        event: { type: 'error', level: 'error', kind: 'session-save-failed' },
+        sessionId: payload?.id,
+        message: String(err),
+      })
       return { ok: false, error: String(err) }
     }
   })
@@ -1745,6 +1826,7 @@ app.whenReady().then(async () => {
   desktopLog('app ready')
   installPermissionHandlers()
   handleWidgetScheme()
+  handleMediaScheme()
   setupIpc()
   // This launch's key for the commands the gateway takes only from the app.
   try {

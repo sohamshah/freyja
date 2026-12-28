@@ -13,6 +13,8 @@
  * and no remote images, which were the easy way to carry data out.
  */
 
+import { MEDIA_SCHEME } from './media.js'
+
 /** The local artifact preview server listens on 127.0.0.1 on a random port. */
 const PREVIEW = 'http://127.0.0.1:*'
 
@@ -35,8 +37,8 @@ export function appContentSecurityPolicy(opts: AppCspOptions = {}): string {
     // React and KaTeX write style attributes; Fraunces comes from Google Fonts.
     'style-src': ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
     'font-src': ["'self'", 'data:', 'https://fonts.gstatic.com'],
-    'img-src': ["'self'", 'data:', 'blob:', PREVIEW],
-    'media-src': ["'self'", 'data:', 'blob:', PREVIEW],
+    'img-src': ["'self'", 'data:', 'blob:', `${MEDIA_SCHEME}:`, PREVIEW],
+    'media-src': ["'self'", 'data:', 'blob:', `${MEDIA_SCHEME}:`, PREVIEW],
     // Voice posts its WebRTC offer to OpenAI. Nothing else in the renderer
     // fetches: the bridge and the main process do the network work.
     'connect-src': ['https://api.openai.com', ...(dev && devWs ? [dev, devWs] : [])],

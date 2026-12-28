@@ -80,10 +80,16 @@ const api = {
   async sessionList(): Promise<{ ok: boolean; sessions?: any[]; error?: string }> {
     return ipcRenderer.invoke(IPC.sessionList)
   },
-  async sessionLoad(id: string): Promise<{ ok: boolean; session?: any; error?: string }> {
+  /** Save a stored image (its freyja-media: address) where the owner picks. */
+  async mediaDownload(url: string, name: string): Promise<{ ok: boolean; error?: string }> {
+    return ipcRenderer.invoke(IPC.mediaDownload, url, name)
+  },
+  /** `missed`: events the saved session does not hold yet (its window crashed or closed mid-turn). */
+  async sessionLoad(id: string): Promise<{ ok: boolean; session?: any; missed?: BridgeEvent[]; error?: string }> {
     return ipcRenderer.invoke(IPC.sessionLoad, id)
   },
-  async sessionSave(payload: any): Promise<{ ok: boolean; bytes?: number; durationMs?: number; error?: string }> {
+  /** `previews`: new addresses for attachment previews that were sent inline, by `<message id>/<attachment id>`. */
+  async sessionSave(payload: any): Promise<{ ok: boolean; bytes?: number; durationMs?: number; previews?: Record<string, string>; error?: string }> {
     return ipcRenderer.invoke(IPC.sessionSave, payload)
   },
   async sessionIndexSave(payload: any[]): Promise<{ ok: boolean; bytes?: number; durationMs?: number; error?: string }> {

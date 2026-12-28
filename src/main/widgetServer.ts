@@ -22,13 +22,6 @@ const MAX_DOC_BYTES = 8 * 1024 * 1024
 const docs = new Map<string, string>()
 let totalBytes = 0
 
-/** Call before app ready. */
-export function registerWidgetScheme(): void {
-  protocol.registerSchemesAsPrivileged([
-    { scheme: WIDGET_SCHEME, privileges: { standard: true, secure: true } },
-  ])
-}
-
 /** Call after app ready. */
 export function handleWidgetScheme(): void {
   protocol.handle(WIDGET_SCHEME, (request) => {

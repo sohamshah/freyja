@@ -7,6 +7,7 @@ import { useFrameObjectUrl } from '../lib/frameMedia'
 import { FileChangeBadge, FileChangeCard } from './FileChangeCard'
 import { SearchQueryContext, HighlightText } from './searchContext'
 import type { ToolCallRecord } from '@shared/events'
+import { parseMediaUrl } from '@shared/media'
 
 export function ToolCallChip({ id, record }: { id: string; record?: ToolCallRecord }) {
   const storeCall = useHarness((s) => s.toolCalls[id])
@@ -165,12 +166,7 @@ export function ToolCallChip({ id, record }: { id: string; record?: ToolCallReco
               {call.frame.width}×{call.frame.height}
             </span>
             <span>
-              {Math.round(
-                (call.frame.byteSize ??
-                  Math.floor(((call.frame.pngBase64?.length ?? 0) * 3) / 4)) /
-                  1024,
-              )}
-              KB{' '}
+              {call.frame.byteSize ? `${Math.round(call.frame.byteSize / 1024)}KB ` : ''}
               {imgExpanded ? '· click to shrink' : '· click to expand'}
             </span>
           </div>
@@ -434,6 +430,13 @@ function ToolResultImage({
             <a
               href={url}
               download={`${label.replace(/\s+/g, '-')}.${isSvg ? 'svg' : 'png'}`}
+              onClick={(e) => {
+                // A link cannot download from the media store's address.
+                const { harness } = window as any
+                if (!parseMediaUrl(url) || !harness?.mediaDownload) return
+                e.preventDefault()
+                void harness.mediaDownload(url, e.currentTarget.download)
+              }}
               className="font-mono text-[9px] uppercase tracking-wider text-fg-2 hover:text-fg-0"
               title="Download this result"
             >

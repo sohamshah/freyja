@@ -197,11 +197,12 @@ export interface ToolCallRecord {
    *  currently-running one on its session. Lets the conversation
    *  render a thumbnail inline at the point of the call.
    *
-   *  Modern renderer state stores a lightweight `frameId` and keeps the
-   *  heavy bytes in a renderer media cache. `pngBase64` remains optional
-   *  for persisted/legacy sessions. */
+   *  The bytes live in the media store under `sha256`. `pngBase64` is only
+   *  for an image main could not store: `frameId` then names its bytes in
+   *  the renderer's cache. */
   frame?: {
     frameId?: string
+    sha256?: string
     pngBase64?: string
     mimeType: string
     width: number
@@ -211,10 +212,11 @@ export interface ToolCallRecord {
     byteSize?: number
   }
   /** Images returned by non-screenshot tools, such as image generation.
-   *  Stored through the same renderer media cache as screenshot frames,
-   *  but rendered as creative output instead of captured screen state. */
+   *  Stored the same way as screenshot frames, but rendered as creative
+   *  output instead of captured screen state. */
   resultImages?: Array<{
     frameId?: string
+    sha256?: string
     pngBase64?: string
     mimeType: string
     width: number
@@ -299,9 +301,9 @@ export interface MessageAttachmentRef {
    *  family model. `appshot` is a text-only appshot (the image part of
    *  the capture failed); `previewUrl` is empty then. */
   type: 'image' | 'video' | 'appshot'
-  /** For images: a data: URL that <img> can render directly. For
-   *  videos: a blob: URL that <video> can play, or empty if the
-   *  renderer chose to show a glyph card instead of a real preview. */
+  /** A URL that <img> or <video> can show: a data: URL when just sent, the
+   *  media store's address (src/shared/media.ts) once the session is saved.
+   *  Empty when there is nothing to show. */
   previewUrl: string
   name?: string
   mimeType?: string
@@ -1111,7 +1113,12 @@ type SessionId = { sessionId?: string }
  * renderer applies events at its next animation frame, which a hidden window
  * can hold back for minutes: a reducer that stamps an event uses this.
  */
-type Received = { receivedAt?: number }
+type Received = {
+  receivedAt?: number
+  /** The bridge's number for a session event, rising in the order it sent
+   *  them. A saved session keeps the last one it holds (`lastEventSeq`). */
+  _seq?: number
+}
 
 export type BridgeEvent = Received & (
   | ({ type: 'ready'; mode: BridgeMode; capabilities: Record<string, unknown> } & SessionId)
@@ -1152,7 +1159,11 @@ export type BridgeEvent = Received & (
       durationMs: number
       images?: Array<{
         id?: string
-        dataBase64: string
+        /** Main stores the bytes and leaves their hash (externalizeEventMedia);
+         *  they stay inline only when it could not. */
+        dataBase64?: string
+        dataSha256?: string
+        byteSize?: number
         mimeType: string
         width: number
         height: number
@@ -1682,7 +1693,10 @@ export type BridgeEvent = Received & (
     } & SessionId)
   | ({
       type: 'screenshot_frame'
-      pngBase64: string // historical name -- may actually be JPEG data
+      // As for a tool result's images. Historical name: may be JPEG data.
+      pngBase64?: string
+      pngSha256?: string
+      byteSize?: number
       mimeType?: string // "image/png" or "image/jpeg"; defaults to png
       width: number
       height: number
@@ -1886,6 +1900,8 @@ export const IPC = {
   openPath: 'shell:open-path',
   /** Store a widget document in main and get the freyja-widget: URL that serves it. */
   widgetServe: 'widget:serve',
+  /** Save a stored image (its freyja-media: address) where the owner picks. */
+  mediaDownload: 'media:download',
   appInfo: 'app:info',
   sessionList: 'session:list',
   sessionLoad: 'session:load',
