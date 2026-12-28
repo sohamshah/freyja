@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from bridge.tools.recall_tool import RecallTool, _message_text
+from bridge.tools.recall_tool import RecallTool, _full_text, _message_text
 
 
 def _write_archive(tmp_path, rows):
@@ -55,6 +55,47 @@ async def test_timeline_lists_turns_with_their_first_line(tmp_path):
     payload = json.loads(res.content)
     assert payload["turn_count"] == 2
     assert payload["results"][0]["first_line"] == "first line"
+
+
+async def test_a_hit_is_read_in_full_with_its_neighbours(tmp_path):
+    # Why the tool was not used: a result was a 280-character snippet, and
+    # nothing returned the rest of it (7 calls against 82 compactions).
+    long = "".join(f"line {i} of the build log\n" for i in range(4_000))
+    rows = [
+        {"ts": 1.5, "message": {"role": "user", "content": "run the build"}},
+        {"ts": 2.5, "message": {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "name": "bash", "arguments": {"command": "make -j8 release"}}]}},
+        {"ts": 3.5, "message": {"role": "tool_result", "tool_call_id": "c1", "content": long}},
+        {"ts": 4.5, "message": {"role": "assistant", "content": "It built."}},
+    ]
+    # One log is read from its end, a log with recovered rows from its start.
+    for name, recovered in (("one", False), ("two", True)):
+        folder = tmp_path / name
+        folder.mkdir()
+        _write_archive(folder, rows)
+        if recovered:
+            (folder / "raw_messages.recovered.jsonl").write_text(
+                json.dumps({"ts": 0.5, "recovered": True, "message": {"role": "user", "content": "hi"}}) + "\n")
+        tool = RecallTool(session_id="s1", project_output_dir=folder)
+
+        # A call is found by its arguments, and by words that are not side by side.
+        for query in ("make -j8", "release make"):
+            found = json.loads((await tool.execute("c", {"query": query})).content)["results"]
+            assert [r["id"] for r in found] == ["2.5"]
+
+        read = (await tool.execute("c", {"action": "read", "id": "2.5", "around": 1})).content
+        assert [w in read for w in ("run the build", "make -j8 release", "line 0 of", "It built.")] == [
+            True, True, True, False]
+        assert read.index("run the build") < read.index("make -j8") < read.index("line 0 of")
+
+        first = (await tool.execute("c", {"action": "read", "id": "3.5", "around": 0})).content
+        offset = int(first.rsplit("offset=", 1)[1].rstrip("]"))
+        rest = (await tool.execute("c", {"action": "read", "id": "3.5", "around": 0, "offset": offset})).content
+        assert "line 3999 of" not in first and "run the build" not in first
+        body = first.split("===\n", 1)[1].split("\n[… ")[0] + rest.split("===\n", 1)[1].split("\n[… ")[0]
+        assert long.startswith(body) and len(body) == 80_000
+
+    assert (await tool.execute("c", {"action": "read", "id": "99"})).is_error
 
 
 # ─── Each session searches its own log ────────────────────────────────
@@ -220,7 +261,7 @@ async def test_recall_reads_the_recovered_rows_in_time_order_and_a_live_row_wins
     payload = json.loads((await tool.execute("c1", {"action": "timeline"})).content)
     assert payload["turn_count"] == 6
     assert [r["first_line"] for r in payload["results"]] == [
-        "before the restart", "", "live needle", "", "recovered needle", "after the fix",
+        "before the restart", "→ bash({})", "live needle", "→ bash({})", "recovered needle", "after the fix",
     ]
 
 
@@ -336,7 +377,7 @@ def _reference(logs, recovered, action, query, limit):
         return out
 
     def text(row):
-        return _message_text(msg(row))
+        return _full_text(msg(row))
 
     def ts(row):
         return row.get("ts") if isinstance(row.get("ts"), (int, float)) else 0
@@ -351,11 +392,14 @@ def _reference(logs, recovered, action, query, limit):
              (text(r).strip().splitlines() or [""])[0][:160])
             for r in timeline[-limit:]
         ]
-    hits = [
-        (r.get("turn_id"), msg(r).get("role"), r.get("ts"), _snippet(text(r), query))
-        for r in timeline
-        if query.lower() in text(r).lower()
-    ]
+    for needles in ([query.lower()], query.lower().split()):
+        hits = [
+            (r.get("turn_id"), msg(r).get("role"), str(r.get("ts")), _snippet(text(r), query))
+            for r in timeline
+            if all(needle in text(r).lower() for needle in needles)
+        ]
+        if hits:
+            break
     return len(hits[-limit:]), hits[-limit:]
 
 
@@ -440,5 +484,5 @@ async def test_a_streamed_recall_returns_what_reading_every_row_returns(
             got = [(r["turn_id"], r["role"], r["first_line"]) for r in payload["results"]]
             assert (payload["turn_count"], got) == (count, expected), (shape, action, limit)
         else:
-            got = [(r["turn_id"], r["role"], r["ts"], r["snippet"]) for r in payload["results"]]
+            got = [(r["turn_id"], r["role"], r["id"], r["snippet"]) for r in payload["results"]]
             assert got == expected, (shape, action, query, limit)

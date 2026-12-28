@@ -1,12 +1,10 @@
-"""`recall` — search this session's full pre-compaction transcript.
+"""`recall` — read this session's full history, also what compaction removed.
 
-Compaction (and the cheap pruning path) condense or evict old turns from the
-live transcript, but the runtime preserves every message verbatim in
-``<project_dir>/raw_messages.jsonl`` (see ``_append_raw_message_log``). Until
-now that archive was write-only — the agent had no way to look back at detail
-the summary dropped. ``recall`` closes that gap: grep the archive for a query
-and get back the matching turns, so dropped detail is *recoverable on demand*
-instead of permanently lost (the "evict + retrieve" half of Grounded Memory).
+A compaction takes old turns out of the live transcript, but the runtime
+preserves every message verbatim in ``<project_dir>/raw_messages.jsonl`` (see
+``_append_raw_message_log``). ``recall`` searches that archive, and reads the
+messages around a match in full, so a detail the summary dropped is one or two
+calls away (the "evict + retrieve" half of Grounded Memory).
 
 Cross-session: pass ``session_id`` to search another session's archive — the
 substrate for "resume a prior workstream" / answering "what did I find last
@@ -33,6 +31,7 @@ import heapq
 import json
 import logging
 import os
+import time
 from collections import deque
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -43,8 +42,21 @@ from bridge.tools.base import ToolDefinition, ToolResult, ToolTier
 
 logger = logging.getLogger(__name__)
 
-_MAX_SNIPPET = 280
+_MAX_SNIPPET = 700
 _DEFAULT_LIMIT = 12
+_DEFAULT_AROUND = 2
+_MAX_AROUND = 20
+_MAX_READ_CHARS = 40_000
+"""What one ``read`` returns, over all its messages. The message asked for
+comes first; ``offset`` reads on in a longer one."""
+
+RECALL_HINT = (
+    "Everything from the earlier part is still on disk, word for word. When you "
+    "need a detail that is not here, do not guess it and do not do the work "
+    "again: call recall (search with a few words, then read with the id of a "
+    "result)."
+)
+"""For the note after a compaction, when the agent has this tool."""
 # A log read from the end is read this many bytes at a time.
 _BLOCK = 1 << 20
 
@@ -71,6 +83,44 @@ def _message_text(message: dict[str, Any] | None) -> str:
             elif isinstance(block, str):
                 parts.append(block)
     return "\n".join(p for p in parts if p)
+
+
+def _full_text(message: dict[str, Any] | None) -> str:
+    """A message's text, its tool calls with their arguments, and the file of
+    each picture."""
+    message = message or {}
+    parts = [_message_text(message)]
+    for call in message.get("tool_calls") or []:
+        if isinstance(call, dict):
+            arguments = json.dumps(call.get("arguments"), ensure_ascii=False)
+            parts.append(f"→ {call.get('name')}({arguments})")
+    return "\n".join(p for p in parts if p)
+
+
+def _pictures(message: dict[str, Any]) -> list[str]:
+    from engine.media_store import image_path, put_image
+
+    paths = []
+    content = message.get("content")
+    for block in content if isinstance(content, list) else []:
+        if not isinstance(block, dict) or block.get("type") != "image":
+            continue
+        media_type = str(block.get("media_type") or "image/png")
+        sha = block.get("sha256") or (
+            put_image(block["data"], media_type) if block.get("data") else None
+        )
+        if sha:
+            paths.append(str(image_path(str(sha), media_type)))
+    return paths
+
+
+def _id(row: dict[str, Any]) -> str:
+    """A row's name in the results: its stamp, which no edit of the log moves."""
+    return str(row.get("ts"))
+
+
+def _at(row: dict[str, Any]) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(_ts(row)))
 
 
 def _ts(row: dict[str, Any]) -> float:
@@ -203,9 +253,11 @@ def _newest(
 
 
 def _snippet(text: str, query: str) -> str:
-    """A window of ``text`` centered on the first case-insensitive match."""
+    """A window of ``text`` around the first match, case aside: the whole
+    query, or the first of its words that is there."""
     lo = text.lower()
-    idx = lo.find(query.lower())
+    found = [lo.find(q) for q in (query.lower(), *query.lower().split())]
+    idx = next((i for i in found if i >= 0), -1)
     if idx < 0:
         return text[:_MAX_SNIPPET]
     start = max(0, idx - _MAX_SNIPPET // 3)
@@ -252,19 +304,26 @@ class RecallTool:
         )
         return ToolDefinition(
             name="recall",
-            summary="Search this session's full pre-compaction history",
-            tier=ToolTier.WARM,
+            summary="Read this session's full history, also what compaction removed",
+            # In every request: a WARM tool is found by a search, and an agent
+            # that lost a detail did the work again instead (7 recalls against
+            # 82 compactions in 60 days).
+            tier=ToolTier.HOT,
             description=(
-                "Search the complete, verbatim transcript of this session (or "
-                "another session) — including turns that compaction has since "
-                "condensed or removed from your active context. Use it to "
-                "recover detail you no longer see: an earlier tool result, what "
-                "a file looked like, a decision you made, what a web search "
-                "returned.\n\n"
+                "Search and read the complete, verbatim transcript of this session "
+                "(or another session), including the turns that compaction has "
+                "removed from your context. Use it whenever you need a detail you no "
+                "longer see: an earlier tool result, the arguments of a call, what a "
+                "file looked like, what the user said, what a web search returned. It "
+                "is cheaper and more exact than doing the work again.\n\n"
                 "ACTIONS:\n"
-                "  • search (default) — return turns matching `query`.\n"
-                "  • timeline — a compact index of recent turns (role + first "
-                "line) to orient yourself.\n\n"
+                "  • search (default): the newest messages and tool calls that hold "
+                "`query`, each with an `id` and a snippet. When none holds the whole "
+                "query, those that hold all its words.\n"
+                "  • read: the message with this `id` in full, and `around` messages "
+                "before and after it. Pictures come as file paths for view_image.\n"
+                "  • timeline: an index of messages (id, time, role, first line). "
+                "`since` and `until` (\"YYYY-MM-DD HH:MM\") pick a period.\n\n"
                 "Pass `session_id` to search a DIFFERENT session's history "
                 "(e.g. to continue related work). This complements the "
                 "`artifacts` tool (files you produced) and the runtime "
@@ -275,12 +334,23 @@ class RecallTool:
             parameters={
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["search", "timeline"]},
+                    "action": {"type": "string", "enum": ["search", "read", "timeline"]},
                     "query": {
                         "type": "string",
-                        "description": "Case-insensitive substring to search for.",
+                        "description": "What to search for, case aside. A few exact words do best.",
                     },
-                    "limit": {"type": "integer", "description": "Max turns (default 12)."},
+                    "id": {"type": "string", "description": "read: the id of a search or timeline result."},
+                    "around": {
+                        "type": "integer",
+                        "description": "read: messages to include before and after it (default 2, at most 20).",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "read: the character to start at, in a message too long for one read.",
+                    },
+                    "since": {"type": "string", "description": "timeline: from this time on."},
+                    "until": {"type": "string", "description": "timeline: up to this time."},
+                    "limit": {"type": "integer", "description": "Max results (default 12)."},
                     "session_id": {
                         "type": "string",
                         "description": "Optional: search another session's archive.",
@@ -299,12 +369,25 @@ class RecallTool:
         recovered = [p for p in map(_recovered_path, archives) if p.exists()]
         path = ", ".join(str(p) for p in paths + recovered) or str(archives[-1])
         query = str(arguments.get("query") or "").strip()
+        wanted = str(arguments.get("id") or "").strip()
+        around = arguments.get("around")
+        around = _DEFAULT_AROUND if around is None else max(0, min(_MAX_AROUND, int(around)))
+        try:
+            since, until = _moment(arguments.get("since")), _moment(arguments.get("until"))
+        except ValueError as exc:
+            return _err(call_id, f'{exc}. Write times as "YYYY-MM-DD HH:MM"')
         try:
             # A read of the 96 MB log takes 0.14 s: on the loop it would
             # hold the bridge for all of it.
-            rows, count, empty = await asyncio.to_thread(
-                _read, paths, recovered, action, query, limit
-            )
+            if action == "read":
+                rows, count = await asyncio.to_thread(
+                    _read_around, paths, recovered, wanted, around
+                )
+                empty = False
+            else:
+                rows, count, empty = await asyncio.to_thread(
+                    _read, paths, recovered, action, query, limit, since, until
+                )
         except Exception as exc:  # noqa: BLE001
             logger.debug("recall load failed", exc_info=True)
             return _err(call_id, f"recall failed to read archive: {exc}")
@@ -320,6 +403,9 @@ class RecallTool:
 
         if action == "timeline":
             return self._timeline(call_id, path, rows, count)
+        if action == "read":
+            offset = max(0, int(arguments.get("offset") or 0))
+            return self._messages(call_id, rows, count, wanted, offset)
         return self._search(call_id, path, query, rows)
 
     def _search(self, call_id, path, query, hits) -> ToolResult:
@@ -333,12 +419,41 @@ class RecallTool:
             "results": hits,
         })
 
+    def _messages(self, call_id, rows, position, wanted, offset) -> ToolResult:
+        """The rows as plain text (JSON would escape every line break of the
+        code in them). The one asked for is served first."""
+        if not rows:
+            return _err(call_id, f"no message with id {wanted!r}: use an id from search or timeline")
+        room = _MAX_READ_CHARS
+        texts: dict[int, str] = {}
+        for i in sorted(range(len(rows)), key=lambda i: abs(i - position)):
+            message = rows[i].get("message") or {}
+            start = offset if i == position else 0
+            whole = _full_text(message)
+            text = whole[start : start + room]
+            room -= len(text)
+            left = len(whole) - start - len(text)
+            if left > 0:
+                text += (
+                    f"\n[… {left:,} more characters: read id={_id(rows[i])} "
+                    f"offset={start + len(text)}]"
+                )
+            for picture in _pictures(message):
+                text += f"\n[picture: {picture}]"
+            texts[i] = (
+                f"=== {'▶ ' if i == position else ''}{message.get('role')} · "
+                f"{_at(rows[i])} · id={_id(rows[i])} ===\n{text}"
+            )
+        return ToolResult(call_id=call_id, content="\n\n".join(texts[i] for i in sorted(texts)))
+
     def _timeline(self, call_id, path, rows, count) -> ToolResult:
         out = []
         for row in rows:
             msg = row.get("message") or {}
-            text = _message_text(msg).strip().splitlines()
+            text = _full_text(msg).strip().splitlines()
             out.append({
+                "id": _id(row),
+                "at": _at(row),
                 "turn_id": row.get("turn_id"),
                 "role": msg.get("role"),
                 "first_line": (text[0][:160] if text else ""),
@@ -351,41 +466,100 @@ class RecallTool:
         })
 
 
+def _moment(value: Any) -> float | None:
+    text = str(value or "").strip().replace("T", " ")
+    if not text:
+        return None
+    for form in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return time.mktime(time.strptime(text, form))
+        except ValueError:
+            continue
+    raise ValueError(f"{text!r} is not a time")
+
+
 def _read(
-    paths: list[Path], recovered: list[Path], action: str, query: str, limit: int
+    paths: list[Path],
+    recovered: list[Path],
+    action: str,
+    query: str,
+    limit: int,
+    since: float | None = None,
+    until: float | None = None,
 ) -> tuple[list[Any], int, bool]:
     """What ``action`` returns from the live logs ``paths`` and the recovered
     ones: its rows, how many rows the timeline has (for a timeline), and
     whether the logs hold no row at all. It blocks while it reads."""
-    # The recovered rows are a transcript's worth at most.
-    recovered_rows = [
-        row for p in recovered for row in map(_parse, _lines(p)) if row is not None
-    ]
+    recovered_rows = _recovered_rows(recovered)
     if action == "timeline":
-        rows, count = _newest(paths, recovered_rows, lambda row: row, limit, count_all=True)
+        def in_period(row: dict[str, Any]) -> dict[str, Any] | None:
+            ts = _ts(row)
+            return row if (since or 0) <= ts and (until is None or ts <= until) else None
+
+        rows, count = _newest(paths, recovered_rows, in_period, limit, count_all=True)
         return rows, count, not count
     rows = []
     if query:
-        rows, _ = _newest(paths, recovered_rows, _hit(query), limit)
+        rows, _ = _newest(paths, recovered_rows, _hit(query, [query.lower()]), limit)
+        words = query.lower().split()
+        if not rows and len(words) > 1:
+            rows, _ = _newest(paths, recovered_rows, _hit(query, words), limit)
     empty = not rows and not recovered_rows and not any(
         _parse(line) is not None for p in paths for line in _lines(p)
     )
     return rows, 0, empty
 
 
-def _hit(query: str) -> Callable[[dict[str, Any]], dict[str, Any] | None]:
-    """A row as a search result, when its text holds ``query``, case aside."""
-    q = query.lower()
+def _recovered_rows(recovered: list[Path]) -> list[dict[str, Any]]:
+    # A transcript's worth at most.
+    return [row for p in recovered for row in map(_parse, _lines(p)) if row is not None]
+
+
+def _read_around(
+    paths: list[Path], recovered: list[Path], wanted: str, around: int
+) -> tuple[list[dict[str, Any]], int]:
+    """The row with the id ``wanted`` between its neighbours, and where it is
+    among them. No rows when there is none."""
+    before: deque[dict[str, Any]] = deque(maxlen=max(around, 1))
+    found: list[dict[str, Any]] = []
+    position = 0
+
+    def pick(row: dict[str, Any]) -> None:
+        # One log is read from its end, several from their start: either way
+        # the rows come in one order, and the two sides are taken as they pass.
+        nonlocal position
+        if found:
+            if len(found) < position + around + 1:
+                found.append(row)
+        elif _id(row) == wanted:
+            found.extend([*before, row] if around else [row])
+            position = len(found) - 1
+        else:
+            before.append(row)
+
+    recovered_rows = _recovered_rows(recovered)
+    _newest(paths, recovered_rows, pick, 1, count_all=True)
+    if found and len(paths) == 1 and not recovered_rows:
+        found.reverse()
+        position = len(found) - 1 - position
+    return found, position
+
+
+def _hit(query: str, needles: list[str]) -> Callable[[dict[str, Any]], dict[str, Any] | None]:
+    """A row as a search result, when its text and tool calls hold every one
+    of ``needles``, case aside."""
 
     def hit(row: dict[str, Any]) -> dict[str, Any] | None:
         msg = row.get("message") or {}
-        text = _message_text(msg)
-        if q not in text.lower():
+        text = _full_text(msg)
+        lowered = text.lower()
+        if not all(needle in lowered for needle in needles):
             return None
         return {
+            "id": _id(row),
+            "at": _at(row),
             "turn_id": row.get("turn_id"),
             "role": msg.get("role"),
-            "ts": row.get("ts"),
             "snippet": _snippet(text, query),
         }
 
@@ -397,4 +571,4 @@ def _err(call_id: str, message: str) -> ToolResult:
 
 
 def _ok(call_id: str, payload: dict[str, Any]) -> ToolResult:
-    return ToolResult(call_id=call_id, content=json.dumps(payload, indent=2))
+    return ToolResult(call_id=call_id, content=json.dumps(payload, indent=2, ensure_ascii=False))
