@@ -86,24 +86,24 @@ The engine itself is decoupled via a submission/event queue abstraction, followi
 | Episodes | Per-session + optionally persisted | 200-500 tokens each | When parent needs them |
 | FREYJA.md | Persistent, project file | Variable | Always in context |
 | Session transcript | Per-session, grows | Variable | Always (managed) |
-| Tool results | Per-turn | Variable, can be large | Inline, truncated under pressure |
+| Tool results | Per-turn | Variable, can be large | Inline; a very long one is cut on arrival and saved whole |
 | MCP tool schemas | Per-session | 300-800 tokens each | Deferred; on first use |
 
-The context manager monitors fill level using provider token counts from API responses (not heuristics) and triggers four eviction layers in sequence:
+The context manager reads the fill level from the provider's token counts, not from heuristics. One thing makes room: a summary, at 70% fill, near the provider's image limits, or when the agent calls `summarize_context`. Between summaries, history is not edited. Most sessions never reach a summary.
 
-| Layer | Trigger | Action | Information loss |
-|-------|---------|--------|-----------------|
-| 0 — Skill unload | 60% fill | Deactivate skills unreferenced in 5+ turns; keep descriptions, drop bodies | Near-zero; re-activatable |
-| 1 — Episode compression | 70% fill | Replace verbose sub-agent transcripts with episode summaries | Minimal; intentionally summarized |
-| 2 — Tool result truncation | 25% fill, while the prompt is not cached | Truncate each old tool result once to head (70%) + tail (25%); keep 3 most recent | Targeted |
-| 3 — Full compaction | 70% fill, or when the agent calls `summarize_context` | LLM summarization; re-attach recent skills (5K tokens each, 25K total budget) | Lossy but structured |
+What a summary keeps, and who keeps it:
 
-These thresholds are drawn from our engine constants (`CONTEXT_PRESSURE_THRESHOLD = 0.25`, `CONTEXT_COMPACTION_THRESHOLD = 0.70`) and from Claude Code's default of approximately 83.5%. Most sessions never reach Layer 3.
+| Kept | By | How exactly |
+|---|---|---|
+| The newest steps, about 80k tokens | Code | Unchanged |
+| The user's messages, facts the agent named, confirmed file changes, loaded skills, picture files | Code | Word for word, in a note after the newest steps |
+| Goals, decisions and reasons, values, errors, state of the work | The model | A summary in nine sections |
+| Everything else | Disk | `recall` searches it and reads it in full |
 
-Both layers are built around the provider's prompt cache, which reads an unchanged prompt prefix at 2.5-10% of the input rate:
+This is built around the provider's prompt cache, which reads an unchanged prompt prefix at 2.5-10% of the input rate:
 
-- **Truncation waits for a cold cache.** Truncating a tool result rewrites history at that result, and the provider re-reads everything after it at the cache-write rate. On Anthropic that can be the whole conversation after the last compaction summary. A smaller prompt saves only cache reads, so Layer 2 runs only when the cache has expired anyway (5 minutes on Anthropic, 30 on OpenAI's GPT-5.6 and later).
-- **The summary continues the cached prompt.** While the last call's prompt is still cached and unchanged, the summary request repeats it exactly (system prompt, tools, thinking type, messages) and adds the instruction as a new turn after the reply. The provider reads the whole conversation from its cache, and the summarizer sees all of it. Otherwise, for example after a restart or a context overflow, the summarizer reads a digest of the conversation, with long messages cut to 1,800 characters. The request also keeps the last call's effort and `tool_choice` (none). A different effort reads only the tools, the system prompt and the messages before the first assistant turn on Anthropic, and nothing on OpenAI. Anthropic models that take a per-message effort change lower the summary's effort that way, which keeps the cache. Other models, and OpenAI, summarize at the session's effort. The instruction asks for no tool calls. If the reply calls a tool anyway, the summary is asked for once more with tools off and a lower effort, which writes the prompt to the cache again.
+- **History is append-only.** A change to an old message makes the provider read everything after it again at the cache-write rate, and makes Claude drop its thinking from there on.
+- **The summary reads the session's own prompt.** On Claude the API writes it from the messages before the cut, which an earlier request already put in the cache, and signs it: the steps after it keep their thinking. On other models the summary request repeats the last call's prompt and adds the instruction as a new turn. After a context overflow the summarizer reads a digest of the conversation instead, with long messages cut to 1,800 characters.
 - **OpenAI: the system prompt carries an explicit breakpoint.** OpenAI finds a cached prefix only where an earlier request ended or at an explicit breakpoint, and the top-level `instructions` can't carry one. So on GPT-5.6 and later the system prompt goes in as the first developer message with a breakpoint, and so does the compaction summary after it. The first request after a compaction reads the system prompt and tools from the cache (it read nothing before).
 - **Anthropic: a keep-alive between turns.** Anthropic keeps a prompt 5 minutes, and people often take longer to reply. In sessions someone replies to, the runner re-reads the cached prompt one minute before it would expire, at most twice (`CACHE_KEEPALIVE_PINGS`), so a reply within about 13 minutes still finds it cached. Each keep-alive costs a cache read and writes only the turn's last reply. It sends the last call's thinking, effort and `tool_choice` with `max_tokens` 0: a keep-alive at a lower effort read only up to the first assistant turn and wrote the conversation under settings the next real call does not use. A 1-hour cache lifetime was measured and rejected: it doubles the price of every write within a turn, and a 1-hour breakpoint does not reuse the 5-minute entries, so it can't be switched on at a pause.
 
@@ -114,12 +114,12 @@ After compaction, the engine rebuilds the working context from surviving compone
 | FREYJA.md | Always survives | Re-read from disk |
 | Auto-memory (MEMORY.md) | First 200 lines / 25KB | Re-read from disk |
 | System prompt + environment | Always survives | Regenerated |
-| User's most recent message | Always survives | Kept in session |
-| Recently-invoked skills | 5K tokens each, 25K total budget, most-recent-first | Re-read from disk |
+| The user's messages | Always survive, word for word | The note after the summary |
+| Loaded skills | Named in the note; the agent loads them again | Re-read from disk |
 | Episode summaries | Always survive (already compressed) | Kept in session |
-| Old tool results | Dropped | — |
-| Conversation history | Replaced by LLM summary | — |
-| Thinking blocks | Dropped | — |
+| The newest steps, about 80k tokens | Unchanged | Kept in session |
+| Older history and tool results | Replaced by the summary; `recall` reads them in full | `raw_messages.jsonl` |
+| Thinking blocks | Kept in the newest steps when Claude's API signed the summary; dropped otherwise | Kept in session |
 | Nested FREYJA.md (subdirectories) | Dropped; reload on next file access | — |
 
 An anti-thrashing mechanism halts auto-compaction after three failed attempts in a single turn, surfacing an error rather than looping.

@@ -205,8 +205,8 @@ Key behavior:
 Context management exists in three places:
 
 - `engine/usage.py` tracks both cumulative billing-ish values and "last-call" context values so cache-read totals do not inflate the UI context meter.
-- `engine/session.py` can prune old tool results while preserving recent ones.
-- `engine/compaction.py` can summarize old transcript entries using the current provider, keeping recent messages verbatim.
+- `engine/compaction.py` summarizes the older steps with the current provider and keeps the newest ones unchanged.
+- `engine/carry.py` carries the user's messages, file changes and picture files over each summary, word for word.
 
 Important thresholds in `engine/constants.py`:
 
@@ -215,10 +215,8 @@ Important thresholds in `engine/constants.py`:
 | `DEFAULT_CONTEXT_WINDOW` | 200,000 | fallback model window |
 | `MAX_TOOL_RESULT_TOKENS` | 60,000 | hard cap before tool result truncation |
 | `DEFAULT_MAX_TOKENS` | 64,000 | default model output cap |
-| `CONTEXT_PRESSURE_THRESHOLD` | 0.80 | prune old tool results |
-| `CONTEXT_COMPACTION_THRESHOLD` | 0.90 | attempt summary compaction |
-| `KEEP_RECENT_TOOL_RESULTS` | 3 | recent tool outputs kept intact |
-| `KEEP_RECENT_MESSAGES` | 10 | recent messages kept through compaction |
+| `CONTEXT_COMPACTION_THRESHOLD` | 0.70 | summarize before the next request |
+| `KEEP_RECENT_TOKENS` | 80,000 | the newest steps, kept unchanged by a summary |
 | `MAX_COMPACTION_ATTEMPTS` | 3 | per-turn compaction retry cap |
 
 The compaction prompt explicitly preserves artifact paths like `~/.freyja/sessions/*/artifacts/*.md`, which matters because sub-agent summaries are stored externally.

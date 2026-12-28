@@ -69,7 +69,6 @@ flowchart LR
 | Hotkey | `src/main/main.ts` |
 | Card, tray and sent-message chip | `src/renderer/components/AppshotCard.tsx`, `src/renderer/lib/appshotAttachment.ts` |
 | Block format shared by both sides | `bridge/appshot.py`, `src/shared/appshot.ts` |
-| Old text removed under context pressure | `TranscriptManager.prune_old_appshot_text` in `engine/session.py` |
 
 ### Choosing the window
 
@@ -101,7 +100,6 @@ A new request for a different window cancels the running capture, and the old ca
 | Whole text part | 8 seconds | `TEXT_DEADLINE_S` |
 | Picture | 5 seconds, 2,000 pixels on the long edge, JPEG quality 85 | `IMAGE_DEADLINE_S`, `IMAGE_MAX_DIM` |
 | Cards in the composer | 4 appshots, and a second capture of one window replaces the first | `MAX_PENDING_APPSHOTS` |
-| Old text | The newest 2 appshots keep their text. Older ones, when over 1,500 characters, shrink to their header and a note, but only under context pressure, because the rewrite breaks the prompt cache. | `prune_old_appshot_text` |
 
 The numbers are starting points. Use `scripts/appshot_harness.py` on the windows you use every day to see the time and size of each read.
 

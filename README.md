@@ -270,10 +270,11 @@ Agents can render interactive HTML/SVG widgets directly in the conversation — 
 
 Long sessions are first-class. Freyja tracks context pressure, compaction events, image history, and request media policy:
 
-- Token pressure triggers pruning and LLM-based compaction automatically
-- The summary request continues the session's own cached prompt, so it reads the conversation at the cache-read rate and sees all of it, not a cut-down digest
+- Token pressure triggers a summary automatically, also in the middle of a long turn; the newest steps stay as they are
+- Your messages, file changes and picture files are carried over a summary by code, word for word; `recall` reads everything else in full
+- The summary reads the session's own cached prompt, so it sees the whole conversation at the cache-read rate, not a cut-down digest
 - Compactions are visible in the transcript with before/after token estimates and a summary
-- Computer-use tool-result images are pruned from provider requests after the most recent few frames, while the UI retains the visual trail
+- Screenshots stay in the agent's view until a summary; after it, the agent can reopen each one from its file
 - The mission dashboard shows compaction cards and image-history policy
 
 ### Memory and skills

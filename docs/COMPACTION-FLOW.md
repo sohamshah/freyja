@@ -1,8 +1,8 @@
 # Compaction flow — end-to-end stocktaking
 
-Last updated: 2026-11-06
+Last updated: 2026-12-28
 
-This doc says what the code does today to keep a session's context inside the model's window. It covers how the runtime measures the context, the cheap pruning it does first, every path to an LLM summary, what each path writes, and the telemetry fields. `COMPACTION-DECISION-DRAFT.md` is the old design log. Where the two disagree, this doc follows the code.
+This doc says what the code does today to keep a session's context inside the model's window. It covers how the runtime measures the context, how it handles images, every path to an LLM summary, what code carries over a summary, what each path writes, and the telemetry fields. `COMPACTION-DECISION-DRAFT.md` is the old design log. Where the two disagree, this doc follows the code.
 
 Use it when:
 
@@ -17,58 +17,47 @@ Sections 1–9 cover compaction. Section 10 covers `session_memory`, the agent's
 
 - The usable window is the model's context window minus `max_tokens_per_turn`, the output reserved for the reply. A provider rejects a request whose input plus `max_tokens` is larger than the window. Every threshold in this doc is a fraction of the usable window.
 - The measured size is the last call's input, cache-read, cache-write and output tokens (`UsageAccumulator.effective_context_tokens` in `engine/usage.py`).
-- The pre-request check reads `_current_context_tokens`: the larger of the measured size and the tokenizer's count. The tokenizer's count (`Session.estimate_tokens`) adds up the system prompt, the transcript and the tool definitions (estimated, times 2.5). For each message it counts the text, the name and arguments of each tool call, and the thinking text (`estimate_message_tokens`); it does not count images. On Claude it reads about three quarters of the measured size; on GPT about the same as the measured size.
+- The pre-request check reads `_current_context_tokens`: the larger of the measured size and the tokenizer's count. The tokenizer's count (`Session.estimate_tokens`) adds up the system prompt, the transcript and the tool definitions (estimated, times 2.5). For each message it counts the text, the name and arguments of each tool call, and the thinking text (`estimate_message_tokens`). It counts each image by its size: one token per 28 x 28 pixels, at most 4,784, or the provider's own fixed number per image (`MediaLimits.image_tokens`). On Claude it reads about three quarters of the measured size; on GPT about the same as the measured size.
 - The pressure readers read the measured size only: the Channel 1 tag, the Channel 2 note, the Channel 3 crossing check and the bridge's `pressure_signal` telemetry.
 - A call's usage goes into the accumulator before the call is reported to `on_llm_call`. So each `pressure_signal` row shows the call that wrote it.
 - A new turn keeps the last call's measure while the transcript still starts with what that call sent (`_continues_sent_prompt`), or with what a manual compaction or a restore left (`_continues_compacted`). After an edit or a delete the turn starts from zero, and the tokenizer's count stands until the first call reports. Between turns `context_outlook`, which the restore check and the Slack notice read, applies the same rule.
 - After a compaction the measure is the tokenizer's count of the compacted request (`_mark_context_compacted`). A manual compaction calls `mark_context_compacted`, which also records the transcript it left, so the next turn keeps that measure. A compaction the runner did not run, such as the agent's `summarize_context` in a tool call, is found before the next request: each request records the transcript's newest compaction entry, and when a new one appears the runner calls `mark_context_compacted` (`_remeasure_after_compaction`). A restore does the same with the tokenizer's count of what it restored, so its first turn does not read 0%.
-- After halving, the measure is lowered by the tokenizer's count of what halving removed (section 2).
 
 Thresholds:
 
 | Constant | Value | What happens past it |
 |---|---|---|
 | `CONTEXT_AWARENESS_THRESHOLD` | 0.25 | The Channel 1 tag starts. |
-| `CONTEXT_PRESSURE_THRESHOLD` (`AgentConfig.compaction_threshold`) | 0.40 | On a cold cache, old tool results are halved and old appshot text is removed. |
 | `CONTEXT_SOFT_SUGGEST_THRESHOLD` | 0.40 | The Channel 2 note starts. The tag suggests `summarize_context` at the next break. |
 | `CONTEXT_STRONG_SUGGEST_THRESHOLD` | 0.55 | The tag and the note recommend `summarize_context` before more tool calls. A rise into this band during a turn raises the Channel 3 advisory. |
 | `CONTEXT_COMPACTION_THRESHOLD` | 0.70 | The runtime compacts before its next request (path A). `CONTEXT_FALLBACK_THRESHOLD` has the same value. |
+| `MEDIA_COMPACTION_FRACTION` | 0.90 of the limit | Not a share of the window. The runtime compacts when the history holds more than this share of the images, or of the image bytes, the provider takes in one request (path A). |
 | `PRICE_STEP_COMPACTION_FRACTION` | 0.90 of the step | Not a share of the window. For a model that bills a whole call at a higher card past a prompt size (`MODEL_LONG_PROMPT_PRICING_PER_M`: GPT-6.x at 272k, Haiku 5.5 at 100k, Gemini 3.1 Pro at 200k), the runtime compacts before its next request past 90% of that size (path A). A compaction at the step that leaves the context still past it turns this off for the rest of the run. |
 
-## 2 — Cheap pruning before a summary
+## 2 — Between summaries, history is not edited
+
+A message that was sent stays as it was sent until a summary removes it. A provider reads its prompt cache only up to the first changed message, and Claude drops the thinking after a changed message. Until 2026-12-28 the runtime removed old screenshots, halved old tool results, cut old appshots and took out old skill text between summaries. Each of these took away something the agent could still need, and each cost a cache write.
 
 `_ensure_context_room` in `engine/runner.py` runs before every provider call. In order:
 
-1. `_ensure_media_room` drops old computer-use screenshots beyond the newest 4 (`KEEP_RECENT_COMPUTER_IMAGES`), 8 at a time (`SCREENSHOT_PRUNE_BATCH`). It also fits images to the provider's size limit. It emits `media_pruning`.
-2. Halving, when the context is past 40% and the last call's prompt is not in the provider's cache (`_cached_prompt` returns None). On a warm cache a rewrite of history makes the provider write everything after it to the cache again, which costs more than halving saves. So on a warm cache only compaction relieves the pressure.
-3. Compaction (path A), when the context is past 70%, or past 90% of the model's long-prompt price step.
+1. `_fit_media` makes a new image fit the provider's largest side (`MediaLimits.image_px`: 3,000 px on Claude, 8,000 by default) before it is first sent. An image that was sent already fits.
+2. It puts a waiting note in place (section 4).
+3. Compaction (path A), when the context is past 70%, past 90% of the model's long-prompt price step, or near the provider's image limits.
+4. `_drop_media_over_limit` takes out the oldest images only when the newest steps alone hold more than the provider takes. Without this the request would be refused. It emits `media_pruning`.
 
-How halving works (`TranscriptManager.prune_old_tool_results` in `engine/session.py`):
-
-- Every tool result except the newest 10 (`KEEP_RECENT_TOOL_RESULTS`) that is text of 2,000 characters or more (`MIN_TOOL_RESULT_CHARS_TO_HALVE`) is halved once. It keeps about the first 35% and the last 12.5%.
-- Before it halves a result, it saves the whole text through the truncator (`ToolResultTruncator.write_full_content` in `engine/tools.py`) to `~/.freyja/truncated/<tool>_<time>.txt`. The marker in the halved text names that file and says to read the removed part from it with grep or sed.
-- A result whose text could not be saved stays whole. A result that the marker would not make shorter stays whole.
-- A result that already carries a halving marker, the old one or the new one, is not halved again.
-- The text of old appshots goes too. The newest 2 keep their text, and bodies under 1,500 characters stay.
-- It emits `context_pruning` with `pruned_count`, `tokens_before`, `tokens_after`, `effective_window` and both pressure percentages. The size after is the measured size less the tokenizer's count of what was removed. The 70% check that follows uses that size.
-
-Halving rewrites only the live transcript. `raw_messages.jsonl` holds each result as it was appended, so exports still have the whole result.
-
-Why these numbers (2026-11-06). Until then halving started at 25%, kept the newest 3 results and halved anything over 500 characters. Before fcb23f1 a turn's first check read the tokenizer's count, about 0.67 of the measured size, so halving effectively started near 37% measured; that commit made it 25% measured. Over 21 days of transcripts, halving cut 2,587 results, median 1,200 characters, and removed about 1.9M tokens. It cut about 11 results per pass, at a median pressure of 34-40%. Results of 2,000 characters or more were 54% of the cuts but 92% of the characters removed. The savings were at most tens of dollars over the three weeks. So halving now starts at 40% measured, back near where it effectively started, keeps the newest 10 results whole, and leaves results under 2,000 characters alone.
-
-The sync `AgentRunner` (`_handle_context_pressure`) halves after each call past 40%, with no cache check, and compacts past 70%. The app does not use it.
+The agent can still ask for a cheap scope of `summarize_context` (section 3), which does edit history.
 
 ## 3 — Paths to an LLM summary
 
 | Path | Trigger label | Code | Fires when |
 |---|---|---|---|
-| **A** Pre-request | `pre_request` | `engine/runner.py:_ensure_context_room` | The context is past 70% before a call, or past 90% of the model's price step (the events then carry `price_step_tokens`). |
+| **A** Pre-request | `pre_request` | `engine/runner.py:_ensure_context_room` | The context is past 70% before a call, past 90% of the model's price step (the events then carry `price_step_tokens`), or near the provider's image limits (`media_pressure`). |
 | **B** Overflow | `overflow_cascade` | `engine/runner.py:_handle_overflow_cascade` | The provider rejected a request as too long. It first removes the oldest images when they hold the bytes (trigger `overflow_cascade_image_elision`), then summarizes, then moves down the fallback chain. Removing images runs no summary, so it reports `media_pruning` (strategy `cumulative_image_prune`), as the other image recoveries do. |
 | **C** Agent | `agent_summarize_context` | `bridge/tools/summarize_context_tool.py` | The agent calls `summarize_context` with scope `since_last_compaction`, `all` or `early`. |
 | **D** Manual | `manual` | `bridge/freyja_bridge.py:force_compact` | The user runs `/compact`. It is skipped while a turn runs. |
 | **E** Restore | `restore` | `bridge/freyja_bridge.py:try_restore_transcript` | A transcript is loaded from disk and the runner's measure (`context_outlook`) is past 70% of the usable window (reason `pressure`), not for the price step alone: switching to a session restores it, and the step costs only on a request. Or a Slack session was idle 6 hours or more and has more than 50 messages (reason `slack_idle_revisit`). |
 
-The agent's cheap scopes, `tool_results_only` and `exploration_only`, make no model call, but they rewrite history like the others, so the next request writes the whole prompt to the cache again. While the prompt is cached and pressure is under 50%, a cheap scope that would free less than 20% of the prompt is declined and nothing changes (`PRUNE_MIN_FREED_SHARE`). They replace each matching tool result with a one-line preview and end with `context_pruning`. Like halving, they first save each result whole through the truncator to `~/.freyja/truncated`, and the preview names that file and says to read it with grep or sed. A result that could not be saved, that the preview would not make shorter, or that was condensed before stays as it is. The file holds only a result's text: when the result also held images (or documents, videos), they leave the context with it, and the preview says how many and that the raw message log keeps them.
+The agent's cheap scopes, `tool_results_only` and `exploration_only`, make no model call, but they rewrite history like the others, so the next request writes the whole prompt to the cache again. While the prompt is cached and pressure is under 50%, a cheap scope that would free less than 20% of the prompt is declined and nothing changes (`PRUNE_MIN_FREED_SHARE`). They replace each matching tool result with a one-line preview and end with `context_pruning`. They first save each result whole through the truncator to `~/.freyja/truncated`, and the preview names that file and says to read it with grep or sed. A result that could not be saved, that the preview would not make shorter, or that was condensed before stays as it is. The file holds only a result's text: when the result also held images (or documents, videos), they leave the context with it, and the preview says how many and that the raw message log keeps them.
 
 Every path runs `SummaryCompaction.compact()` in a worker thread through `run_off_loop` (`engine/runner.py`), so the event loop keeps serving while the summary call blocks. A stop waits for the worker, because the worker rewrites the transcript when the summary returns.
 
@@ -76,21 +65,39 @@ Between turns the runner keeps the cached prompt alive: it re-reads it 60 s befo
 
 ## 4 — Inside `SummaryCompaction.compact()`
 
-1. It reads the messages and the tokenizer's count of the transcript (`tokens_before`).
-2. It stops when there are 10 messages or fewer (`KEEP_RECENT_MESSAGES`, the tail it keeps word for word). It also stops when there are fewer than 20 messages (`MIN_MESSAGES_TO_COMPACT`), the older part holds under 2,000 tokens (`MIN_TOKENS_TO_SUMMARIZE`, at 4 characters per token) and the older part holds under 512 KiB of images.
-3. It picks the split. `_find_safe_split` keeps each tool call with its result. `_honor_pins` keeps pinned entries in the kept tail. `_ensure_latest_user_message_kept` keeps the newest user message.
-4. If the transcript already has a summary, the new summary extends it (`resumed_from_previous`).
-5. It asks the runner for the last call's prompt (`prompt_source`, bound to `AsyncAgentRunner.cached_prompt_prefix`). The runner returns it while the provider still caches it and the summary request fits: the current size plus 4,096 tokens (`SUMMARY_REQUEST_HEADROOM_TOKENS`) inside the usable window. After an overflow there is none.
-6. Call A writes the summary.
-   - With the cached prompt, it sends that prompt unchanged, with the instruction (`CONTINUATION_SUMMARY_PROMPT`) as a new user turn after it. It keeps the last call's thinking, effort and `tool_choice`, because a different effort reads only up to the first assistant turn. Where the model takes a per-message effort change, the reply's effort is lowered to at most medium that way. The instruction asks for no tool calls; a reply that calls one is asked for once more with tools off. The provider reads the prompt from its cache.
-   - Without it, it sends a digest of the older messages (`_format_conversation`) with `SUMMARY_PROMPT`, or `SUMMARY_UPDATE_PROMPT` when it extends a summary. A message over 2,000 characters keeps its first 1,200 and last 600. A digest over 400,000 characters keeps its start and its end.
-   - When the caller passes the action ledger's confirmed actions (`ground_truth`), the instruction lists them.
-7. Call B extracts working memory (a summary, the actions completed, the entities) at the same time, when the caller passes a sink (`on_working_memory_upserts`). It is best effort and has 90 s (`WORKING_MEMORY_CALL_TIMEOUT_S`).
-8. Call A has `summary_call_timeout_s(tokens)`: 180 s plus 1 s per 1,000 tokens, at most 600 s. If it fails with an overflow error, a plain fallback summary is used. Any other error fails the compaction.
-9. `transcript.append_compaction` deletes the entries before the split from the live transcript and puts one compaction entry in front of the kept tail.
-10. It returns a `CompactionResult` (section 5).
+```mermaid
+flowchart LR
+  subgraph before[Before]
+    A[Earlier summary and note] --> B[Older steps] --> C[Newest steps]
+  end
+  subgraph after[After]
+    S[Summary] --> D[Newest steps, unchanged] --> N[Note: what code carried]
+  end
+  before --> after
+```
 
-Each summary and working-memory call goes to `on_summarizer_call`, with `call_kind` `summarizer` or `working_memory_extraction`. Every path forwards it to the session's `on_llm_call`, so it lands in `llm_call_metric` and in the session's spend. A report from a worker thread moves to the event loop first: the parent session's since 795a5ad, a sub-agent's since 2026-11-06. A sub-agent's own `summarize_context` forwards its calls to `_on_sub_llm_call` since 2026-11-06; before, they were not costed.
+1. **The cut** (`_choose_cut`). The newest steps stay as they are: 80,000 tokens of them (`KEEP_RECENT_TOKENS`), at most 20% of the window and 25% of the transcript, and always the last step. The cut goes between two steps, also inside a long turn. It never parts a tool call from its results, and pinned entries stay. Before 2026-12-28 everything from the newest user message on was kept, so in a turn of many hours a summary freed nothing: 32 of 412 compactions freed under 5%.
+2. It stops when there is no place to cut, or when the part before the cut holds under 2,000 tokens (`MIN_TOKENS_TO_SUMMARIZE`).
+3. If the transcript already has a summary, the new summary extends it (`resumed_from_previous`).
+4. It asks the runner for the session's prompt (`prompt_source`, bound to `AsyncAgentRunner.summary_prompt`). `PromptPrefix.cached` says whether the provider still has it. There is none after an overflow, or when the summary request would not fit.
+5. **Call A** writes the summary. It tries these in order:
+   - On Claude models with `compact-2026-09-04`, the API writes it (`AnthropicProvider.compact_messages`). The request is the messages before the cut with the session's own tools, system prompt and effort, so it reads the prompt cache. The API returns a signed block, which leads every later request byte for byte. With it, the steps after the summary keep their thinking; with a summary of our own they lose it. If the API refuses a block later, the provider sends its text from then on (`compaction_block_refused`).
+   - On other models, the session's prompt with the instruction (`CONTINUATION_SUMMARY_PROMPT`) as a new user turn, at the session's own effort. A reply that calls a tool is asked for once more with tools off.
+   - Without a prompt, or when both fail, a digest of the older messages (`_format_conversation`) with `SUMMARY_PROMPT` or `SUMMARY_UPDATE_PROMPT`. A message over 2,000 characters keeps its first 1,200 and last 600. A digest over 400,000 characters keeps its start and its end.
+6. **Call B** extracts working memory (a summary, the actions completed, the entities), when the caller passes a sink (`on_working_memory_upserts`). It runs at the same time as Call A, or after it when the cache is cold, because Call A then writes the cache that Call B reads. It is best effort and has 90 s (`WORKING_MEMORY_CALL_TIMEOUT_S`).
+7. Call A has `summary_call_timeout_s(tokens)`: 300 s plus 1 s per 1,000 tokens, at most 900 s. If it fails with an overflow error, a plain fallback summary is used. Any other error fails the compaction.
+8. **The check** (`_missing_from`). When the removed part holds 20,000 tokens or more (`SUMMARY_CHECK_MIN_TOKENS`), a second call reads it again next to the summary and lists what the summary left out. The list goes at the top of the note. It is best effort and has 180 s. On 96 questions about removed details of six real sessions, answered without tools, the agent got 82% before 2026-12-28, 93% after that day's other changes and 96% with the check. It costs about $0.14 and 40 s per compaction.
+9. **The note** (`engine/carry.py`). Code, not a model, carries these over the cut, and over every later one:
+   - the user's messages, word for word, oldest first. A message over 8,000 tokens keeps its start and end. Over 24,000 tokens in all, the older ones become excerpts; the first and the newest five stay whole;
+   - the facts the agent passed as `preserve_facts`;
+   - the confirmed actions from the ledger: up to 150 changed files and the newest 40 other effects (`effects_to_carry`);
+   - the names of the skills the agent loaded, so it can load them again;
+   - the file of each picture, so it can open one again with `view_image`;
+   - how to look up the rest with `recall`.
+10. `transcript.append_compaction` deletes the entries before the cut from the live transcript and puts one compaction entry in front of the kept steps. `place_note` puts the note after the agent's last step, as a user message with `is_note`. It waits while a tool call has no result. If the user goes back to a message before the note, it is put in again. The app does not show the note as a message; the compaction card shows it below the summary (`CompactionResult.record`).
+11. It returns a `CompactionResult` (section 5).
+
+Each summary and working-memory call goes to `on_summarizer_call`, with `call_kind` `summarizer`, `summary_check` or `working_memory_extraction`. Every path forwards it to the session's `on_llm_call`, so it lands in `llm_call_metric` and in the session's spend. A report from a worker thread moves to the event loop first: the parent session's since 795a5ad, a sub-agent's since 2026-11-06. A sub-agent's own `summarize_context` forwards its calls to `_on_sub_llm_call` since 2026-11-06; before, they were not costed.
 
 ## 5 — Canonical fields
 
@@ -115,12 +122,15 @@ summarizer_duration_ms: int
 summarizer_model: str | None
 summarizer_cost_usd: float | None   # None when the model has no price
 summarizer_cache_read_tokens: int   # what the summary call read from the cache
-summary_continued_prompt: bool      # Call A continued the cached prompt
+summary_continued_prompt: bool      # Call A read the session's prompt
+summary_signed: bool                # Claude's API wrote and signed it
+note: str | None                    # what code carried (section 4)
+record: str                         # the summary, then the note
 ```
 
 ### The details dict (`AsyncAgentRunner._compaction_event_details`)
 
-Paths A and B build their events with it. Their `tokens_before` and `tokens_after` are both the tokenizer's count of the request, taken just before and just after the summary, so the saving is like for like. The reading that set the compaction off (`_current_context_tokens`, after halving) is `trigger_tokens`, with `trigger_pressure_pct`: it says why the compaction ran. Before 2026-11-06 `tokens_before` was that reading, set against the tokenizer's count after, so on Claude the gap between the two measures showed as saved (90.2% recorded where the next call's measured size gives 88.1%). Path C builds its own in the tool. Its `tokens_before` and `tokens_after` are the tokenizer's count of the request too: the system prompt, the transcript and the tools. Before 2026-11-06 they counted the transcript only, which left out what every request carries and no compaction removes, so the share saved read too high (one Opus 5.5 row read 86.8% where the measured sizes of the calls just before and after it give 79.7%). Its start and outcome events carry `effective_window` (the bridge's `_effective_window`, the window less the reply's reserve) with the pressure before and after; a sub-agent's tool reads its runner's window the same way (`_sub_effective_window` in `bridge/tools/sub_agent_tool.py`), and before 2026-11-06 its rows had none. Path D builds an equivalent dict in `force_compact`, with extra fields: `request_tokens_before/after` (the tokenizer's count of the request), `last_provider_context_tokens` (the measured size), `transcript_tokens_before/after` and the snapshot paths. Its `tokens_before` and `tokens_after` are both the tokenizer's count of the request: no call has measured the compacted transcript, and the measured size set against the count after it would show the gap between the two measures as saved. Path E builds a short one: `trigger`, `reason`, `tokens_before`, `tokens_after` (the tokenizer's count of the request), their `context_tokens_*` aliases, `effective_window` (the outlook's usable window) with both pressure percentages, `entries_removed`, the summary text and the summarizer fields. Before 2026-11-06 it had no aliases, window or pressure, so its card in the chat showed no size change and its rows had no pressure.
+Paths A and B build their events with it. Their `tokens_before` and `tokens_after` are both the tokenizer's count of the request, taken just before and just after the summary, so the saving is like for like. The reading that set the compaction off (`_current_context_tokens`) is `trigger_tokens`, with `trigger_pressure_pct`: it says why the compaction ran. Before 2026-11-06 `tokens_before` was that reading, set against the tokenizer's count after, so on Claude the gap between the two measures showed as saved (90.2% recorded where the next call's measured size gives 88.1%). Path C builds its own in the tool. Its `tokens_before` and `tokens_after` are the tokenizer's count of the request too: the system prompt, the transcript and the tools. Before 2026-11-06 they counted the transcript only, which left out what every request carries and no compaction removes, so the share saved read too high (one Opus 5.5 row read 86.8% where the measured sizes of the calls just before and after it give 79.7%). Its start and outcome events carry `effective_window` (the bridge's `_effective_window`, the window less the reply's reserve) with the pressure before and after; a sub-agent's tool reads its runner's window the same way (`_sub_effective_window` in `bridge/tools/sub_agent_tool.py`), and before 2026-11-06 its rows had none. Path D builds an equivalent dict in `force_compact`, with extra fields: `request_tokens_before/after` (the tokenizer's count of the request), `last_provider_context_tokens` (the measured size), `transcript_tokens_before/after` and the snapshot paths. Its `tokens_before` and `tokens_after` are both the tokenizer's count of the request: no call has measured the compacted transcript, and the measured size set against the count after it would show the gap between the two measures as saved. Path E builds a short one: `trigger`, `reason`, `tokens_before`, `tokens_after` (the tokenizer's count of the request), their `context_tokens_*` aliases, `effective_window` (the outlook's usable window) with both pressure percentages, `entries_removed`, the summary text and the summarizer fields. Before 2026-11-06 it had no aliases, window or pressure, so its card in the chat showed no size change and its rows had no pressure.
 
 ```jsonc
 {
@@ -142,7 +152,8 @@ Paths A and B build their events with it. Their `tokens_before` and `tokens_afte
   "images_after": <int>,
   "summary_chars": <int>,
   "summary_preview": "<first 700 chars>",
-  "summary_text": "<full text>",
+  "summary_text": "<the summary, then the note>",
+  "summary_signed": <bool>,
   "summary_tokens": <int>,
   "summarizer_input_tokens": <int>,
   "summarizer_output_tokens": <int>,
@@ -174,23 +185,23 @@ Paths A and B build their events with it. Their `tokens_before` and `tokens_afte
 
 Paths A and B reach the telemetry through the runner's `on_system_event`: `_BridgeSession._on_system_event` calls `_mirror_compaction_event`, writes the snapshot pair and saves the transcript on `compaction_complete`. Path C reaches it through `_emit_summarize_event`, which writes the snapshot pair and saves the transcript the same way. Paths D and E call `_mirror_compaction_event` themselves, and write the pair and save the transcript themselves.
 
-`_mirror_compaction_event` also mirrors `context_pruning` and `media_pruning`, so halving and image pruning have telemetry rows.
+`_mirror_compaction_event` also mirrors `context_pruning` and `media_pruning`, so the cheap scopes and image pruning have telemetry rows.
 
 ## 7 — Where things land
 
 | Path | Written by | What it holds |
 |---|---|---|
-| `~/.freyja/sessions/<sid>.transcript.json` | `_save_transcript` | The live transcript: the compaction entry, the kept tail, halved results. A resume reads it. |
-| `~/.freyja/projects/<sid>/raw_messages.jsonl` | `_append_raw_message_log`, on every append | Every message as it was appended. Compaction and halving never touch it. A restored session keeps appending to it; before 2026-11-06 a restore stopped the log, so older logs end at the session's first restart. A fork that copies the project dir copies this log and its recovered rows, cut at the anchor (`clone_project_dir`). A fork of a session that works in another session's dir copies its own logs from beside its sidecars, and none of these. |
+| `~/.freyja/sessions/<sid>.transcript.json` | `_save_transcript` | The live transcript: the compaction entry with its signed block and what it carried, the kept steps, the note. A resume reads it. |
+| `~/.freyja/projects/<sid>/raw_messages.jsonl` | `_append_raw_message_log`, on every append | Every message as it was appended. Compaction never touches it. A restored session keeps appending to it; before 2026-11-06 a restore stopped the log, so older logs end at the session's first restart. A fork that copies the project dir copies this log and its recovered rows, cut at the anchor (`clone_project_dir`). A fork of a session that works in another session's dir copies its own logs from beside its sidecars, and none of these. |
 | `~/.freyja/sessions/<sub_id>.raw_messages.jsonl` | `append_subagent_raw_message` (`bridge/transcript_persistence.py`), on every append | The same log for a sub-agent, beside its other sidecars. Sub-agents run before 2026-11-06 have none. A branch that copies the sub-agent copies this log, its compaction log and its recovered rows, cut at the anchor (`clone_session_sidecars`). A session whose project dir is another session's (a sub-agent saved without a `.subagent.json`, opened as a root) writes its raw log and its compaction log here too (`_own_log_path`). |
 | `~/.freyja/projects/<sid>/raw_messages.recovered.jsonl`, `~/.freyja/sessions/<sub_id>.raw_messages.recovered.jsonl` | `scripts/backfill_raw_messages.py --apply` (run by hand) | The messages a raw log is missing (a restore stopped the log, or a sub-agent had none), read from the transcript and the compaction snapshots. Each row has `recovered: true`, `recovered_from` and `whole`. A halved or condensed result is put back whole from `~/.freyja/truncated` when its marker names a file that matches it (`restored_from`); otherwise the row keeps the compacted text and has `whole: false`. The raw logs themselves are never rewritten. Exports, `recall` and the recall drawer read these rows among the live ones by time; a live row with the same call or result wins. |
 | `~/.freyja/projects/<sid>/compactions.jsonl` | `_append_compaction_log` | One row per compaction event, with the full summary. |
 | `~/.freyja/sessions/<sub_id>.compactions.jsonl` | `append_subagent_compaction` (`bridge/transcript_persistence.py`) | The same rows for a sub-agent (and a computer_use child): its runner's compactions and the ones it asks for with `summarize_context`. Not under `projects/`, which the briefing scans. Sub-agents run before 2026-11-06 have none, and wrote no `compaction_event` telemetry. |
 | `~/.freyja/sessions/compactions/<sid>-<ms>-{before,after}.{md,json}` | `_write_compaction_snapshot` | The transcript before and after a compaction (every path). A fork at a message a summary folded in is cut from the newest `-before.json` that still holds it. |
 | `~/.freyja/telemetry/compaction.jsonl` | `bridge/compaction_telemetry.append_telemetry` | The cross-session rows the metrics dashboard reads (section 8). |
-| `~/.freyja/truncated/*.txt` | `ToolResultTruncator.write_full_content` | The whole text of each result the truncator cut to fit, each result halving cut and each result a cheap `summarize_context` scope condensed. The cut text names its file. |
+| `~/.freyja/truncated/*.txt` | `ToolResultTruncator.write_full_content` | The whole text of each result the truncator cut to fit, each result a cheap `summarize_context` scope condensed. The cut text names its file. |
 
-An export (`exportSessionToFile` in `src/main/persistence.ts`) writes three files. `<dest>.json` is the saved session with each tool result whole. `<dest>.bundle.json` holds `raw_transcript` (the raw log), `full_tool_results`, `live_transcript` (the renderer's messages), `telemetry` (the session's rows by type) and `compactions`. `<dest>.trace.txt` is the session as text. A result the truncator cut is read back from its file (`src/main/sessionRecord.ts`). A halved result needs no read-back: the raw log has it whole. A sub-agent's export reads its raw log and its compaction log from beside its sidecars; without a raw log, each result is the app's 2,000-character preview. The export reads recovered rows among the live ones, by time; a live row always wins, and a recovered result with only its compacted text is marked incomplete.
+An export (`exportSessionToFile` in `src/main/persistence.ts`) writes three files. `<dest>.json` is the saved session with each tool result whole. `<dest>.bundle.json` holds `raw_transcript` (the raw log), `full_tool_results`, `live_transcript` (the renderer's messages), `telemetry` (the session's rows by type) and `compactions`. `<dest>.trace.txt` is the session as text. A result the truncator cut is read back from its file (`src/main/sessionRecord.ts`). A sub-agent's export reads its raw log and its compaction log from beside its sidecars; without a raw log, each result is the app's 2,000-character preview. The export reads recovered rows among the live ones, by time; a live row always wins, and a recovered result with only its compacted text is marked incomplete.
 
 ## 8 — Telemetry rows
 
@@ -347,7 +358,7 @@ The intended workflow:
 1. During a task, the agent appends notes: `session_memory(action="append", content="<finding / decision / file path>")`.
 2. Before it calls `summarize_context`, it appends what it just did and what is still pending.
 3. After a compaction (it sees the `[Previous conversation summary]` message), it should read `session_memory` to get back what the summary may have paraphrased away.
-4. For literal strings that matter (exact file paths, error messages, identifiers), it can write them to `session_memory`, or pass them as `preserve_facts` to `summarize_context`, which appends any the summary lost.
+4. For literal strings that matter (exact file paths, error messages, identifiers), it can write them to `session_memory`, or pass them as `preserve_facts` to `summarize_context`, which keeps them word for word in the note.
 
 ### 10.3 What the code does
 
@@ -458,3 +469,4 @@ The tool returns a JSON body (`{action, path, bytes, content, ...}`). The agent 
 - 2026-11-06 (ca37eee to 8c4e96d): a turn keeps the last call's measure; summary costs count from every path; the advisories stop saying tool calls may be rejected.
 - 2026-11-06 (this round): a halved result is saved whole under `~/.freyja/truncated` and its marker names the file; halving rows carry the size before and after, and the 70% check after halving uses the smaller size; a manual compaction stops the keep-alive; restore compactions write telemetry and `compactions.jsonl`; a sub-agent's call reports move to the event loop; the accumulator takes a call's usage before the call is reported; the turn after a manual compaction keeps the size it left; the sync runner takes `on_llm_call`.
 - 2026-11-06 (pruning round): a cheap `summarize_context` scope saves each result whole before it condenses it, and the preview names the file; a restored session keeps writing `raw_messages.jsonl`; a sub-agent writes the same log beside its sidecars, and its export reads each result whole from it; halving starts at 40% measured, keeps the newest 10 results whole and leaves results under 2,000 characters alone.
+- 2026-12-28: a compaction can cut inside a long turn and keeps the newest 80k tokens of steps; images count as tokens; nothing edits history between summaries (halving, screenshot, appshot and skill pruning are gone); code carries the user's messages, facts, actions, skills and picture files over every summary; Claude's API writes and signs the summary; `recall` reads messages in full; Gemini receives the summary (its provider left out every system message in the history before).
