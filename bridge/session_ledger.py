@@ -1365,6 +1365,14 @@ class SessionLedger:
         with self._lock:
             return list(self._rows)
 
+    def effects_to_carry(self, creator_id: str) -> list[dict[str, Any]]:
+        """The effects a compaction keeps in the agent's view, newest first:
+        every file it changed (the newest 150), and its newest 40 others."""
+        rows = self.effects(creator_id=creator_id)
+        files = [row for row in rows if row.get("path")][:150]
+        others = [row for row in rows if not row.get("path")][:40]
+        return files + others
+
     def effects(self, creator_id: str | None = None) -> list[dict[str, Any]]:
         """Effect rows, newest-first, with file effects AGGREGATED per path.
 

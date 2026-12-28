@@ -1,7 +1,7 @@
 """Image pixel caps: the many-image rule that bricked session-mufu8atv.
 
 Past 20 images in one request, Anthropic rejects any image with a side
-over 2000px ("image dimensions exceed max allowed size for many-image
+over a cap (3000px now; 2000px then: "image dimensions exceed max allowed size for many-image
 requests: 2000 pixels"). The session had 26 images; one `view_image` of a
 1640x2275 landing-page screenshot made every request 400, and the error
 was treated as non-retryable with "try again in a moment" advice.
@@ -19,8 +19,8 @@ from io import BytesIO
 import pytest
 from PIL import Image
 
-from engine.image_fit import MAX_IMAGE_DIM, image_size, shrink_image
-from engine.providers import APIUsage, ImageDimensionsTooLargeError, ProviderResponse
+from engine.image_fit import image_size, shrink_image
+from engine.providers import APIUsage, ImageDimensionsTooLargeError, MediaLimits, ProviderResponse
 from engine.session import Session, TranscriptManager
 from engine.types import ImageBlock, Message, TextBlock, ToolResultBlock
 
@@ -80,39 +80,16 @@ def test_shrink_image_fits_the_long_edge_keeps_the_format_and_rejects_garbage():
 
 # ── transcript fit ─────────────────────────────────────────────────────────
 
-def test_fit_for_request_leaves_tall_image_alone_at_twenty_images():
-    tm = _transcript_with([_image(40, 40) for _ in range(19)] + [_image(1640, 2275)])
-    fit = tm.fit_images_for_request()
-    assert fit.image_count == 20
-    assert fit.max_dim == MAX_IMAGE_DIM == 8000
-    assert not fit.changed
-    assert (1640, 2275) in _all_sizes(tm.get_messages())
-
-
-def test_fit_for_request_shrinks_past_twenty_images():
-    # The incident shape: 25 small images plus one tall screenshot.
-    tm = _transcript_with([_image(40, 40) for _ in range(25)] + [_image(1640, 2275)])
-    fit = tm.fit_images_for_request()
-    assert fit.image_count == 26
-    assert fit.max_dim == 2000
-    assert fit.resized == 1 and fit.omitted == 0
-    sizes = _all_sizes(tm.get_messages())
-    assert len(sizes) == 26
-    assert max(max(s) for s in sizes) == 2000
-    # A second pass has nothing left to do.
-    assert not tm.fit_images_for_request().changed
-
-
-def test_fit_counts_and_shrinks_images_nested_in_tool_results():
-    tm = TranscriptManager()
-    nested = [_image(40, 40) for _ in range(21)] + [_image(2600, 900)]
+def test_fit_shrinks_only_what_is_over_the_cap_also_inside_tool_results():
+    tm = _transcript_with([_image(40, 40), _image(1640, 2275)])
     tm.append_message(Message(role="user", content=[
-        ToolResultBlock(tool_use_id="t1", content=nested),
+        ToolResultBlock(tool_use_id="t1", content=[_image(40, 40), _image(3400, 900)]),
     ]))
-    assert tm.count_images() == 22
-    fit = tm.fit_images_for_request()
-    assert fit.resized == 1
-    assert max(max(s) for s in _all_sizes(tm.get_messages())) == 2000
+    fit = tm.fit_images_to_dim(3000)
+    assert (fit.resized, fit.omitted) == (1, 0)
+    sizes = _all_sizes(tm.get_messages())
+    assert (1640, 2275) in sizes and max(max(s) for s in sizes) == 3000
+    assert not tm.fit_images_to_dim(3000).changed
 
 
 def test_fit_swaps_unshrinkable_image_for_marker(monkeypatch):
@@ -229,15 +206,16 @@ def _session_with(images: list[ImageBlock]) -> Session:
 
 
 @pytest.mark.asyncio
-async def test_runner_shrinks_images_before_a_many_image_request():
+async def test_runner_shrinks_a_new_image_before_it_is_first_sent():
     from engine.runner import AsyncAgentRunner
 
     provider = _RecordingProvider()
-    session = _session_with([_image(40, 40) for _ in range(25)] + [_image(1640, 2275)])
+    provider.media_limits = MediaLimits(images=600, image_px=3000)
+    session = _session_with([_image(40, 40), _image(1640, 3400)])
     result = await AsyncAgentRunner(provider).run(session, "continue", stream=False)
 
     assert result.success
-    assert provider.max_sides == [2000], "the only request must already fit"
+    assert provider.max_sides == [3000], "the only request must already fit"
 
 
 @pytest.mark.asyncio
@@ -248,8 +226,7 @@ async def test_runner_recovers_when_provider_rejects_image_dimensions():
     from engine.runner import AsyncAgentRunner
 
     provider = _RecordingProvider(reject_first_with=2000)
-    # 20 images: our count says the 8000px cap applies, so the tall image
-    # goes out unchanged and the provider rejects it.
+    # Under our cap, so the tall image goes out unchanged and is rejected.
     session = _session_with([_image(40, 40) for _ in range(19)] + [_image(1640, 2275)])
     result = await AsyncAgentRunner(provider).run(session, "continue", stream=False)
 
@@ -310,7 +287,10 @@ def _repair_target(session, tmp_path, monkeypatch):
     monkeypatch.setattr(
         fb, "emit", lambda ev: events.append(ev) if ev.get("type") == "system_event" else None,
     )
-    target = SimpleNamespace(id="session-test", session=session, pending_task=None, saves=0, _held_elsewhere=None)
+    target = SimpleNamespace(
+        id="session-test", session=session, pending_task=None, saves=0, _held_elsewhere=None,
+        provider=SimpleNamespace(media_limits=MediaLimits(images=600, image_px=3000)),
+    )
     target._write_repair_backup = lambda data: fb._BridgeSession._write_repair_backup(target, data)
 
     def _save():
@@ -327,7 +307,7 @@ async def test_repair_fixes_many_image_history_and_keeps_a_backup(tmp_path, monk
 
     from bridge.freyja_bridge import _BridgeSession
 
-    session = _session_with([_image(40, 40) for _ in range(25)] + [_image(1640, 2275)])
+    session = _session_with([_image(40, 40) for _ in range(3)] + [_image(1640, 3400)])
     target, events = _repair_target(session, tmp_path, monkeypatch)
 
     await _BridgeSession.repair_history(target)
@@ -337,15 +317,15 @@ async def test_repair_fixes_many_image_history_and_keeps_a_backup(tmp_path, monk
     assert event["subtype"] == "session_repaired"
     assert event["details"]["chatVisible"] is True
     assert event["details"]["changed"] is True
-    assert "resized 1 image to the 2000px per-side limit" in event["message"]
-    assert max(max(s) for s in _all_sizes(session.get_messages())) == 2000
+    assert "resized 1 image to the 3000px per-side limit" in event["message"]
+    assert max(max(s) for s in _all_sizes(session.get_messages())) == 3000
     backups = list(tmp_path.glob("session-test.transcript.pre-repair-*.json.gz"))
     assert len(backups) == 1
     # The backup holds the pre-repair history, original screenshot intact.
     with gzip.open(backups[0], "rt") as f:
         restored = Session.create(system_prompt="test")
         restored.restore_transcript(json.load(f))
-    assert (1640, 2275) in _all_sizes(restored.get_messages())
+    assert (1640, 3400) in _all_sizes(restored.get_messages())
 
 
 @pytest.mark.asyncio
@@ -380,7 +360,7 @@ async def test_repair_refuses_while_a_turn_runs(tmp_path, monkeypatch):
 
     from bridge.freyja_bridge import _BridgeSession
 
-    session = _session_with([_image(40, 40) for _ in range(25)] + [_image(1640, 2275)])
+    session = _session_with([_image(40, 40) for _ in range(3)] + [_image(1640, 3400)])
     target, events = _repair_target(session, tmp_path, monkeypatch)
     target.pending_task = asyncio.get_running_loop().create_future()
 
@@ -388,5 +368,5 @@ async def test_repair_refuses_while_a_turn_runs(tmp_path, monkeypatch):
 
     assert events[0]["details"]["reason"] == "turn_running"
     assert target.saves == 0
-    assert (1640, 2275) in _all_sizes(session.get_messages())
+    assert (1640, 3400) in _all_sizes(session.get_messages())
     target.pending_task.cancel()

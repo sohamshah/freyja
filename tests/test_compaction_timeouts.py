@@ -45,7 +45,7 @@ def test_hung_working_memory_call_is_dropped(monkeypatch):
     finally:
         release.set()
 
-    assert result == "the summary"
+    assert result == ("the summary", None)
     # The sink still runs, with None, so the ledger refresh happens.
     assert upserts == [None]
     # Bounded by the Call B deadline, not by the hung worker.
@@ -101,4 +101,4 @@ def test_a_big_transcript_gets_its_longer_deadline(monkeypatch):
     result = c._run_summary_and_working_memory(
         "conversation", object(), on_working_memory_upserts=lambda _u: None, size_tokens=1_000,
     )
-    assert result == "in time"
+    assert result == ("in time", None)

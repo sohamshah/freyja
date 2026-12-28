@@ -38,11 +38,10 @@ from engine.constants import (
     DEFAULT_THINKING_BUDGET_TOKENS,
     KEEP_RECENT_COMPUTER_IMAGES,
     ERROR_LOG_TRUNCATION,
-    KEEP_RECENT_TOOL_RESULTS,
     MAX_REQUEST_IMAGES_SAFETY,
+    MEDIA_COMPACTION_FRACTION,
     LOOP_DETECTION_EXEMPT_TOOLS,
     PROMPT_CACHE_TTL_MARGIN_S,
-    SCREENSHOT_PRUNE_BATCH,
     SUMMARY_REQUEST_HEADROOM_TOKENS,
     PRICE_STEP_COMPACTION_FRACTION,
     PRIMARY_PROBE_MAX_TOKENS,
@@ -64,12 +63,14 @@ from engine.providers import (
     FastModeUnavailableError,
     ImageDimensionsTooLargeError,
     ImagePayloadTooLargeError,
+    MediaLimits,
     ModelFallbackChain,
     ModelProvider,
     ProviderError,
     PriceStepPressure,
     ProviderResponse,
     long_prompt_threshold,
+    media_limits,
     price_step_pressure,
 )
 from engine.session import ImageFitResult, Session
@@ -95,6 +96,12 @@ from engine.types import (
 from engine.usage import UsageAccumulator
 
 logger = logging.getLogger(__name__)
+
+# The provider changed what it will send after these errors, so the same
+# request is sent again at once: not a reason to back off or to fall back.
+_RESEND_CODES = (
+    "file_not_found", "invalid_fallback", "fast_mode_unavailable", "compaction_block_refused",
+)
 
 
 # ============================================================================
@@ -196,6 +203,9 @@ class RunnerContext:
     price_step_off: bool = False
     """A compaction at the price step left the context past it: this run
     compacts at the window threshold only (see _ensure_context_room)."""
+
+    media_compaction_off: bool = False
+    """A compaction for the provider's image limits left the images near them."""
 
 
 @dataclass
@@ -721,7 +731,7 @@ class AgentRunner:
                 # reason to back off or fall back to another model.
                 if (
                     getattr(e, "code", None)
-                    in ("file_not_found", "invalid_fallback", "fast_mode_unavailable")
+                    in _RESEND_CODES
                     and e.retryable
                 ):
                     ctx.state = RunnerState.RUNNING
@@ -802,12 +812,10 @@ class AgentRunner:
         provider = (
             self.fallback_chain.current if self.fallback_chain else self.provider
         )
-        session.transcript.prune_old_tool_result_images(
-            keep_recent=KEEP_RECENT_COMPUTER_IMAGES,
-            hard_limit=MAX_REQUEST_IMAGES_SAFETY,
-            batch=SCREENSHOT_PRUNE_BATCH,
-        )
-        session.transcript.fit_images_for_request()
+        limits = media_limits(provider)
+        session.transcript.max_image_tokens = limits.image_tokens
+        session.transcript.fit_images_to_dim(limits.image_px)
+        session.transcript.place_note()
 
         tool_defs = None
         if self.tool_registry and len(self.tool_registry) > 0:
@@ -1122,17 +1130,6 @@ class AgentRunner:
         used_tokens = self.usage.effective_context_tokens()
         usage_fraction = used_tokens / max(1, context_window - self.config.max_tokens_per_turn)
 
-        if usage_fraction > self.config.compaction_threshold:
-            pruned = session.transcript.prune_old_tool_results(
-                keep_recent=KEEP_RECENT_TOOL_RESULTS,
-                save_original=self.truncator.write_full_content,
-            )
-            if pruned > 0:
-                logger.info(
-                    f"Context pressure ({usage_fraction:.1%}): halved {pruned} old tool results"
-                )
-            session.transcript.prune_old_appshot_text()
-
         if usage_fraction > CONTEXT_COMPACTION_THRESHOLD:
             ctx.state = RunnerState.COMPACTING
             compaction_result = self._attempt_compaction(session, ctx)
@@ -1335,8 +1332,13 @@ class AsyncAgentRunner:
         # still cached. Every caller of this compactor gets that: the runner's
         # own compactions, the agent's summarize_context, a manual compact.
         self._sent_prompt: _SentPrompt | None = None
+        # The session this runner serves, so that a compaction before its first
+        # call (a restore, a manual one) can read the conversation itself too.
+        self.current_session: Session | None = None
+        # The provider refused the prompt as too large (see summary_prompt).
+        self._prompt_refused = False
         if hasattr(self.compaction, "prompt_source"):
-            self.compaction.prompt_source = self.cached_prompt_prefix
+            self.compaction.prompt_source = self.summary_prompt
         self.keep_cache_warm = keep_cache_warm
         self._cache_keeper: asyncio.Future | None = None
         # The transcript a compaction between turns or a restore left, as
@@ -1587,6 +1589,7 @@ class AsyncAgentRunner:
         stop_condition: StopCondition | None,
         stream: bool,
     ) -> AgentResult:
+        self.current_session = session
         ctx = RunnerContext(state=RunnerState.RUNNING)
         # The pressure notes read its price_step_off (_price_step_pressure).
         self._run_ctx = ctx
@@ -2039,7 +2042,7 @@ class AsyncAgentRunner:
                 # Likewise a refusal fallback the API refused: the provider
                 # dropped it. Not a reason to back off or fall back to
                 # another model.
-                if getattr(e, "code", None) in ("file_not_found", "invalid_fallback") and e.retryable:
+                if getattr(e, "code", None) in _RESEND_CODES and e.retryable:
                     ctx.state = RunnerState.RUNNING
                     continue
 
@@ -2275,9 +2278,8 @@ class AsyncAgentRunner:
         """The prompt the last call sent, for a summary that continues it, or
         None when the summary would not read it from the provider's cache.
 
-        Bound to this runner's compactor as ``prompt_source``. A summary that
-        continues the prompt reads it at the cache-read rate, where a digest
-        is billed in full (see engine.compaction.PromptPrefix).
+        A summary that continues the prompt reads it at the cache-read rate,
+        where a digest is billed in full (see engine.compaction.PromptPrefix).
         """
         sent = self._sent_prompt
         if sent is None or sent.session.transcript is not transcript:
@@ -2295,9 +2297,7 @@ class AsyncAgentRunner:
         ends_with_reply = n > 0 and messages[n - 1].role == "assistant"
         if not ends_with_reply and (len(messages) <= n or messages[n].role != "assistant"):
             return None
-        window = int(getattr(provider, "context_window", 0) or 0)
-        needed = self._current_context_tokens(sent.session) + SUMMARY_REQUEST_HEADROOM_TOKENS
-        if window <= 0 or needed > window - self.config.max_tokens_per_turn:
+        if not self._summary_fits(provider, sent.session):
             return None
         return PromptPrefix(
             provider=provider,
@@ -2306,6 +2306,39 @@ class AsyncAgentRunner:
             messages=messages,
             thinking=sent.thinking,
             max_tokens=self.config.max_tokens_per_turn,
+        )
+
+    def _summary_fits(self, provider: Any, session: Session) -> bool:
+        window = int(getattr(provider, "context_window", 0) or 0)
+        needed = self._current_context_tokens(session) + SUMMARY_REQUEST_HEADROOM_TOKENS
+        return 0 < needed <= window - self.config.max_tokens_per_turn
+
+    def summary_prompt(self, transcript: Any) -> PromptPrefix | None:
+        """The session's prompt, for a summary that reads the conversation
+        itself; None when it does not fit. Bound to this runner's compactor as
+        ``prompt_source``.
+
+        Also when the provider no longer has it in its cache. That costs the
+        full input rate, but the digest it replaces holds each long message cut
+        to 1,800 characters, and no picture.
+        """
+        cached = self.cached_prompt_prefix(transcript)
+        if cached is not None:
+            return cached
+        session = self.current_session
+        if session is None or session.transcript is not transcript or self._prompt_refused:
+            return None
+        provider = self.fallback_chain.current if self.fallback_chain else self.provider
+        if not self._summary_fits(provider, session):
+            return None
+        return PromptPrefix(
+            provider=provider,
+            system_prompt=session.system_prompt,
+            tools=self._request_tool_definitions(),
+            messages=session.get_messages(),
+            thinking=self.thinking if self.thinking.enabled else None,
+            max_tokens=self.config.max_tokens_per_turn,
+            cached=False,
         )
 
     async def _call_provider_async(self, session: Session) -> ProviderResponse:
@@ -3197,6 +3230,7 @@ class AsyncAgentRunner:
         # The provider refused the request as too large, so a summary that
         # continues it would be refused too: summarize the digest.
         self._sent_prompt = None
+        self._prompt_refused = True
 
         if ctx.compaction_attempts >= self.config.max_compaction_attempts:
             logger.error("Exhausted compaction attempts | session=%s", session.id)
@@ -3267,6 +3301,7 @@ class AsyncAgentRunner:
         ctx.state = RunnerState.COMPACTING
         result = await self._attempt_compaction(session, ctx)
         ctx.state = RunnerState.RECOVERING
+        self._prompt_refused = not result.success
 
         if result.success:
             try:
@@ -3478,8 +3513,7 @@ class AsyncAgentRunner:
     def context_outlook(self, session: Session) -> ContextOutlook:
         """The measure ``_ensure_context_room`` will act on, read before a
         turn. ``will_compact`` is the prediction from the numbers as they
-        stand; halving old tool results on a cold cache can still bring the
-        prompt under the threshold first. ``prompt_cached`` means the last
+        stand. ``prompt_cached`` means the last
         prompt is still in the provider's cache and would be sent unchanged,
         so the reply starts fast whatever the size."""
         if (
@@ -3542,11 +3576,11 @@ class AsyncAgentRunner:
         The agent's summarize_context compacts in a tool call, mid-turn, and
         left the last call's measure in place. In one session it cut the
         context from about 415k measured tokens to about 111k, and the next
-        pre-request check still read 415k (44% of the window): it halved six
-        old tool results on a context at 12%, a second cache rewrite. The
+        pre-request check still read 415k (44% of the window): it rewrote
+        history once more on a context at 12%. The
         runner's own compactions set the measure to the size they left; this
         does the same for the others. Only a new compaction entry counts: an
-        in-place rewrite (halved results, pruned images) keeps most of what
+        in-place rewrite (condensed results) keeps most of what
         the call measured, and the tokenizer would miss its images.
         """
         sent = self._sent_prompt
@@ -3594,34 +3628,59 @@ class AsyncAgentRunner:
             details={**fit.to_details(), "trigger": trigger, "strategy": "image_dim_fit"},
         ))
 
-    async def _ensure_media_room(self, session: Session) -> None:
-        """Keep computer-use image history inside provider media limits."""
-        stats = session.transcript.prune_old_tool_result_images(
-            keep_recent=KEEP_RECENT_COMPUTER_IMAGES,
-            hard_limit=MAX_REQUEST_IMAGES_SAFETY,
-            batch=SCREENSHOT_PRUNE_BATCH,
-        )
-        # Past 20 images every image must be <=2000px per side, or the whole
-        # request is rejected. Runs after the prune so the count is final.
-        fit = session.transcript.fit_images_for_request()
+    async def _fit_media(self, session: Session) -> None:
+        """Resize new images to what the provider takes, before they are first
+        sent. An image already sent fits, so history is not rewritten."""
+        limits = self._media_limits()
+        session.transcript.max_image_tokens = limits.image_tokens
+        fit = session.transcript.fit_images_to_dim(limits.image_px)
         if fit.changed:
             await self._emit_image_fit_event(fit, trigger="pre_request")
-        if not stats.changed:
-            return
-        await self._emit_system_event(SystemEvent(
-            type="media_pruning",
-            message=(
-                f"Omitted {stats.omitted_images} older screenshot image"
-                f"{'s' if stats.omitted_images != 1 else ''} from model history "
-                f"({stats.images_before} -> {stats.images_after} request images; "
-                f"keeping latest {stats.kept_recent})."
-            ),
-            details={
-                **stats.to_details(),
-                "trigger": "pre_request",
-                "strategy": "recent_computer_screenshots",
-            },
-        ))
+
+    def _media_limits(self) -> MediaLimits:
+        return media_limits(self.fallback_chain.current if self.fallback_chain else self.provider)
+
+    def _media_pressure(self, session: Session) -> str | None:
+        """What in the history's images is near the provider's request limits,
+        or None. A compaction then makes room, as it does for tokens."""
+        limits = self._media_limits()
+        count = session.transcript.count_images()
+        if count > limits.images * MEDIA_COMPACTION_FRACTION:
+            return f"{count} images, and the provider takes {limits.images} per request"
+        size = session.transcript.cumulative_image_bytes()
+        if size > limits.image_bytes * MEDIA_COMPACTION_FRACTION:
+            return (
+                f"{size / 2**20:.0f} MB of images, and a request holds "
+                f"{limits.image_bytes / 2**20:.0f} MB"
+            )
+        return None
+
+    async def _drop_media_over_limit(self, session: Session) -> None:
+        """Take out the oldest images when a compaction could not: the request
+        would be refused with them."""
+        limits = self._media_limits()
+        transcript = session.transcript
+        dropped = 0
+        if transcript.count_images() > limits.images:
+            dropped += transcript.prune_old_tool_result_images(
+                keep_recent=limits.images // 2, hard_limit=limits.images,
+            ).omitted_images
+        if transcript.cumulative_image_bytes() > limits.image_bytes:
+            stats = transcript.prune_cumulative_image_payload(limits.image_bytes)
+            dropped += stats.images_before - stats.images_after
+        if dropped:
+            await self._emit_system_event(SystemEvent(
+                type="media_pruning",
+                message=(
+                    f"Took {dropped} older image{'s' if dropped != 1 else ''} out of the "
+                    "model's history: the request was over the provider's limit."
+                ),
+                details={
+                    "omitted_images": dropped,
+                    "trigger": "pre_request",
+                    "strategy": "request_limit",
+                },
+            ))
 
     def _compaction_event_details(
         self,
@@ -3704,7 +3763,8 @@ class AsyncAgentRunner:
             # Summary content + size.
             "summary_chars": len(result.summary or ""),
             "summary_preview": (result.summary or "")[:700],
-            "summary_text": (result.summary or ""),
+            "summary_text": result.record,
+            "summary_signed": getattr(result, "summary_signed", False),
             "summary_tokens": getattr(result, "summary_tokens", 0),
             # Summarizer call accounting (Gap 4) — pass through so the
             # dashboard can show compaction overhead distinct from
@@ -3726,7 +3786,9 @@ class AsyncAgentRunner:
     ) -> None:
         """Pre-request safety check: compact BEFORE sending a request
         that would overflow the provider's context window."""
-        await self._ensure_media_room(session)
+        await self._fit_media(session)
+        # The agent's own compaction leaves its note until its call has a result.
+        session.transcript.place_note()
         self._remeasure_after_compaction(session)
 
         context_window = self.provider.context_window
@@ -3740,54 +3802,12 @@ class AsyncAgentRunner:
             return
         usage_fraction = used_tokens / effective_window
 
-        # Halving old tool results rewrites history, and the provider reads
-        # nothing from its cache past the first halved result. On Anthropic
-        # that meant everything after the compaction summary: in a long Opus
-        # 5.5 session, most halvings re-wrote ~330k tokens at the cache-write
-        # rate to save a few thousand cache-read tokens per later call. So
-        # halve only while the prompt is not cached (a cold cache rewrites
-        # everything anyway); while it is, compaction relieves the pressure.
-        if (
-            usage_fraction > self.config.compaction_threshold
-            and self._cached_prompt(session) is None
-        ):
-            estimate_before = session.estimate_tokens()
-            pruned = session.transcript.prune_old_tool_results(
-                keep_recent=KEEP_RECENT_TOOL_RESULTS,
-                save_original=self.truncator.write_full_content,
-            )
-            pruned += session.transcript.prune_old_appshot_text()
-            if pruned > 0:
-                # The last call measured the context before the halving, so
-                # re-reading it would not see what the halving took off.
-                tokens_after = max(0, used_tokens - (estimate_before - session.estimate_tokens()))
-                logger.info(
-                    "Pre-request pressure (%.1f%%): halved %d old tool results | session=%s",
-                    usage_fraction * 100, pruned, session.id,
-                )
-                await self._emit_system_event(SystemEvent(
-                    type="context_pruning",
-                    message=f"Pre-request pressure ({usage_fraction:.0%}): halved {pruned} old tool results",
-                    details={
-                        "pruned_count": pruned,
-                        "usage_fraction": usage_fraction,
-                        "trigger": "pre_request",
-                        "tokens_before": used_tokens,
-                        "tokens_after": tokens_after,
-                        "effective_window": effective_window,
-                        "pressure_pct_before": round(used_tokens / effective_window * 100, 1),
-                        "pressure_pct_after": round(tokens_after / effective_window * 100, 1),
-                    },
-                ))
-                used_tokens = tokens_after
-                usage_fraction = used_tokens / effective_window
-
         # Past a model's long-prompt price step every call bills at the
         # higher card, so the step is the compaction point when it comes
         # before the window's. A compaction at the step that leaves the
-        # context still past it (a long turn keeps its latest user message
-        # and all after it) is not repeated this run: each one is a summary
-        # call and a cache rewrite, and the window's threshold still holds.
+        # context still past it (the system prompt and tools can fill it) is
+        # not repeated this run: each one is a summary call and a cache
+        # rewrite, and the window's threshold still holds.
         step = None if ctx.price_step_off else self._price_step()
         step_point = int(step * PRICE_STEP_COMPACTION_FRACTION) if step else None
         if step_point is not None and ctx.price_step_compacted:
@@ -3806,7 +3826,14 @@ class AsyncAgentRunner:
             and usage_fraction <= CONTEXT_COMPACTION_THRESHOLD
         )
 
-        if usage_fraction > CONTEXT_COMPACTION_THRESHOLD or at_price_step:
+        media = None if ctx.media_compaction_off else self._media_pressure(session)
+
+        # Compaction is the one thing that makes room. Halving old tool results
+        # and dropping old screenshots, as this did until 2026-12-28, took away
+        # what the agent might still need, and each time rewrote history: the
+        # provider reads nothing from its cache past the first changed message,
+        # and Claude loses its thinking from there on.
+        if usage_fraction > CONTEXT_COMPACTION_THRESHOLD or at_price_step or media:
             ctx.state = RunnerState.COMPACTING
             ctx.price_step_compacted = at_price_step
             # The step the compaction keeps the prompt under, for the events.
@@ -3823,13 +3850,16 @@ class AsyncAgentRunner:
                 type="compaction_start",
                 message=(
                     f"Pre-request compaction before the {price_step:,}-token price step..."
-                    if price_step else "Pre-request compaction..."
+                    if price_step
+                    else f"Pre-request compaction ({media})..." if media
+                    else "Pre-request compaction..."
                 ),
                 details={
                     "tokens_before": tokens_before,
                     "trigger_tokens": used_tokens,
                     "trigger": "pre_request",
                     "price_step_tokens": price_step,
+                    "media_pressure": media,
                 },
             ))
             compaction_result = await self._attempt_compaction(session, ctx)
@@ -3874,6 +3904,12 @@ class AsyncAgentRunner:
                     },
                 ))
             ctx.state = RunnerState.RUNNING
+            if media:
+                # Images that the newest steps alone hold stay: do not try again
+                # before each request of this run.
+                ctx.media_compaction_off = self._media_pressure(session) is not None
+        if ctx.media_compaction_off or media:
+            await self._drop_media_over_limit(session)
 
 
 # ============================================================================

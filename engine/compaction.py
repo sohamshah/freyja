@@ -25,18 +25,22 @@ from engine.constants import (
     COMPACTION_END_BUDGET_RATIO,
     COMPACTION_RECENT_MESSAGES_FOR_FOOTER,
     COMPACTION_START_BUDGET_RATIO,
-    KEEP_RECENT_MESSAGES,
+    KEEP_RECENT_TOKENS,
+    KEEP_RECENT_TRANSCRIPT_FRACTION,
+    KEEP_RECENT_WINDOW_FRACTION,
     MAX_CHARS_TO_SUMMARIZE,
     MIN_CONTENT_LENGTH_FOR_TRUNCATION,
-    MIN_MESSAGES_TO_COMPACT,
     MIN_TOKENS_TO_SUMMARIZE,
     SUMMARY_CALL_TIMEOUT_MAX_S,
     SUMMARY_CALL_TIMEOUT_PER_KTOKEN_S,
     SUMMARY_CALL_TIMEOUT_S,
+    SUMMARY_CHECK_MIN_TOKENS,
+    SUMMARY_CHECK_TIMEOUT_S,
     SUMMARY_MAX_TOKENS,
     WORKING_MEMORY_CALL_TIMEOUT_S,
 )
-from engine.session import TranscriptManager
+from engine import carry
+from engine.session import TranscriptManager, estimate_message_tokens
 from engine.types import APIUsage, ImageBlock, Message, ThinkingConfig
 
 if TYPE_CHECKING:
@@ -51,13 +55,13 @@ _SUMMARY_INJECT_MARKER = "[Previous conversation summary]"
 # notes, the turn's memories and skills). It stays in the transcript so the
 # prompt cache can match, but it is not conversation, so the summarizer
 # doesn't get it.
-_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+_SYSTEM_REMINDER_RE = carry.SYSTEM_REMINDER_RE
 
 
 @dataclass
 class PromptPrefix:
-    """The prompt the session's last model call sent, still in the provider's
-    prompt cache, and what to send to continue it.
+    """The session's prompt, as its last model call sent it, and what to send
+    to continue it.
 
     A summary request that repeats this prompt and adds its instruction as a
     new turn reads the whole prompt at the cache-read rate (2.5-10% of the
@@ -81,6 +85,9 @@ class PromptPrefix:
     unchanged, then at least the reply to them."""
     thinking: ThinkingConfig | None
     max_tokens: int
+    cached: bool = True
+    """Whether the provider still has it in its cache. A summary reads the
+    whole prompt either way; without the cache it is billed at the full rate."""
 
 
 def value_signature(value: Any) -> int:
@@ -111,7 +118,7 @@ def message_signature(messages: list[Message]) -> int:
 
     The runner takes one when it sends a request. A summary compares it before
     it continues that request, which catches a message rewritten in between
-    (pruned screenshots, halved tool results). Token counts are left out: they
+    (condensed tool results). Token counts are left out: they
     are bookkeeping and are not sent.
     """
     return value_signature([
@@ -126,16 +133,15 @@ def message_signature(messages: list[Message]) -> int:
 # results are added after the summary, as usual.
 _NOT_RUN_YET = "[Not run yet: the conversation is summarized first.]"
 
-# Summary requests that continue the session's prompt lower the reasoning
-# effort only where the provider can do it for the reply alone
-# (`takes_reply_effort`: a per-message effort change on Anthropic's newer
-# models). A top-level effort different from the cached call's reads only the
-# tools, the system prompt and the messages before the first assistant turn
-# (measured 2026-11-30 on Opus 5.5 and Sonnet 5.5): summaries read ~41k of
-# 350-420k prompts and wrote the rest again. Elsewhere the summary runs at the
-# session's effort; OpenAI always does, since its effort comes from the
-# provider's configuration, and an effort change there reads nothing.
-_SUMMARY_EFFORT = "medium"
+# The summary runs at the session's own effort: it is what the rest of the work
+# stands on. The working-memory request runs at low, and only where the provider
+# can lower the effort for the reply alone (`takes_reply_effort`: a per-message
+# effort change on Anthropic's newer models). A top-level effort different from
+# the cached call's reads only the tools, the system prompt and the messages
+# before the first assistant turn (measured 2026-11-30 on Opus 5.5 and Sonnet
+# 5.5): summaries read ~41k of 350-420k prompts and wrote the rest again.
+# OpenAI's effort comes from the provider's configuration, and an effort change
+# there reads nothing.
 _WORKING_MEMORY_EFFORT = "low"
 _EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
@@ -163,6 +169,25 @@ def _results_for_open_tool_calls(messages: list[Message]) -> list[Message]:
             if call.id not in answered
         ]
     return []
+
+
+def _window_of(provider: Any) -> int:
+    window = getattr(provider, "context_window", 0)
+    return window if isinstance(window, int) else 0
+
+
+def _starts_a_step(messages: list[Message], i: int) -> bool:
+    """Whether a summary can end right before ``messages[i]``.
+
+    Not between a tool call and its results. And the message before must be
+    from the other side: Claude keeps the thinking in the messages after a
+    summary only then, and only then does the part before end where an earlier
+    request ended, which is where the prompt cache has it.
+    """
+    before, message = messages[i - 1], messages[i]
+    if message.role == "assistant":
+        return before.role != "assistant"
+    return message.role == "user" and before.role == "assistant" and not before.tool_calls
 
 
 def _describe_message_start(msg: Message) -> str:
@@ -240,55 +265,48 @@ def _call_stats(provider: Any, response: Any, duration_ms: int) -> dict[str, Any
     return stats
 
 
-_SUMMARY_SECTIONS = """1. Primary Request and Intent:
-   - Capture all of the user's explicit requests in detail
-   - Note the overall goal and any sub-goals
+_SUMMARY_SECTIONS = """1. Goal and requests:
+   - What the user wants, and why, as far as they said
+   - Each request, and where it stands: done, in progress, not started, or dropped
+   - Corrections, preferences and limits the user gave that still hold
 
-2. Key Technical Concepts:
-   - List important technical concepts, tools, and patterns discussed
-   - Include any configuration or setup details
+2. Decisions:
+   - Each choice that shapes the work, the reason for it, and what was rejected and why
 
-3. Files and Code Sections:
-   - List specific files examined, modified, or created
-   - Include relevant code snippets (especially recent changes)
-   - Note why each file is important
-   - Keep a distinct first-person list titled "Actions I performed" naming every
-     file you CREATED or EDITED, every command that changed state, and every
-     commit/PR — written as "I created X", "I edited Y". A completed action does
-     not become irrelevant by being finished: never drop it or fold it away.
-     This is what lets you later answer truthfully whether you made changes.
+3. Facts and exact values:
+   - Names, ids, URLs, numbers, dates, settings, versions, measured results and
+     commands that work, copied exactly
+   - Say how each important one is known: checked, reported by someone, or assumed
 
-4. Sub-agent Artifact References:
-   - CRITICAL: Preserve ALL file paths to sub-agent artifacts
-     (paths matching ~/.freyja/sessions/*/artifacts/*.md)
-   - These artifact files contain the ONLY copy of sub-agent research findings
-   - For each artifact, list: the file path, the sub-agent label, and a one-line summary
-   - Also preserve any other data file paths referenced in tool results
+4. Files and code:
+   - Each file that matters, what it is for, and what changed in it
+   - The code, signatures and text needed to go on, copied exactly
+   - A first-person list titled "Actions I performed": every file you created or
+     edited, every command that changed state, every commit or PR, every message
+     sent or thing bought or booked. Never drop one because it is finished: this
+     is how you can later say truthfully what you did
 
-5. Errors and Fixes:
-   - Document errors encountered and their solutions
-   - Include user feedback on fixes
+5. Artifacts and data files:
+   - The path of every sub-agent artifact (~/.freyja/sessions/*/artifacts/*.md),
+     with the sub-agent's label and its main findings
+   - Every other data file that tool results named and the work may need
 
-5. Problem Solving:
-   - Document problems solved
-   - Note any ongoing troubleshooting
+6. Errors and dead ends:
+   - Each error, its cause and its fix
+   - What was tried and did not work, so that it is not tried again
 
-6. All User Messages:
-   - List ALL user messages (not tool results)
-   - These are critical for understanding intent changes
+7. Pictures:
+   - For each picture, screenshot or design that still matters: its path or ref,
+     what it shows, what is right or wrong about it, and what the user said of it
 
-7. Pending Tasks:
-   - Outline any tasks explicitly requested but not yet completed
+8. Open work:
+   - What was asked for or promised and is not done
+   - Open questions, and who has to answer them
 
-8. Current Work:
-   - Describe precisely what was being worked on immediately before this summary
-   - Focus on the most recent messages
-   - Include file names and code snippets where applicable
-
-9. Optional Next Step:
-   - List the next step ONLY if it directly aligns with the user's most recent explicit request
-   - Include direct quotes showing what task was in progress
-   - Do not start tangential work without user confirmation"""
+9. Current work:
+   - What was going on in the last of these messages, in detail: the file, the
+     step, the state it was left in
+   - The next step, if there is a clear one"""
 
 
 def _is_summary_inject(msg: Message) -> bool:
@@ -466,35 +484,6 @@ def _count_images(messages: list[Message]) -> int:
     return total
 
 
-def _count_image_bytes_in_blocks(blocks: list) -> int:
-    """Sum base64 bytes of any ImageBlocks in this block list, walking
-    one level into ToolResultBlock content. Mirrors the walk used in
-    `TranscriptManager.cumulative_image_bytes` but operates on a
-    detached block list so the compaction gate can use it on
-    pre-split slices without pulling in transcript internals.
-    """
-    from engine.types import ToolResultBlock  # local to avoid a hot import cycle
-
-    total = 0
-    for block in blocks:
-        if isinstance(block, ImageBlock) and block.source_type == "base64" and block.data:
-            total += len(block.data)
-            continue
-        if isinstance(block, ToolResultBlock) and isinstance(block.content, list):
-            for sub in block.content:
-                if (
-                    isinstance(sub, ImageBlock)
-                    and sub.source_type == "base64"
-                    and sub.data
-                ):
-                    total += len(sub.data)
-    return total
-
-
-# ============================================================================
-# Compaction Result
-# ============================================================================
-
 def summary_call_timeout_s(tokens: int | None) -> float:
     """The deadline for the summary call of a transcript of ``tokens``:
     the floor, plus a second per 1,000 tokens, capped at ten minutes. The
@@ -577,8 +566,22 @@ class CompactionResult:
     """Input tokens the summarizer call read from the provider's cache."""
 
     summary_continued_prompt: bool = False
-    """True when the summary continued the session's cached prompt (see
-    PromptPrefix) instead of reading a digest."""
+    """True when the summary read the session's own prompt (see PromptPrefix)
+    instead of a digest."""
+
+    summary_signed: bool = False
+    """True when Claude's API wrote the summary and signed it, which keeps the
+    thinking in the steps after it."""
+
+    note: str | None = None
+    """What code carried over the cut (see engine.carry)."""
+
+    @property
+    def record(self) -> str:
+        """The summary, then the note: all the agent is given of the part that
+        was removed. What the chat's card, the logs and the exports show."""
+        note = carry.plain(self.note) if self.note else ""
+        return "\n\n---\n\n".join(part for part in (self.summary, note) if part)
 
 
 # ============================================================================
@@ -670,15 +673,22 @@ Respond with <analysis>...</analysis> followed by <summary>...</summary>. Be tho
     # (see PromptPrefix). The conversation is the context above it, so it is
     # not pasted in. No <analysis> block: the models that run these think
     # before they answer, and visible analysis is output billed and thrown away.
-    CONTINUATION_SUMMARY_PROMPT = """This conversation is about to be compacted. The messages above will be replaced by the summary you write now, so it must hold everything needed to continue the work. Do not call any tools and do not continue the task: your whole reply is the summary.
-{previous}{kept}{ground_truth}
-Pay close attention to the user's explicit requests and to what you did. Keep the technical details, code patterns, file changes and decisions that are needed to continue without losing context. Before you write, go through the conversation in order, and check that the summary has every user request, decision, error and fix, and every change you made.
+    CONTINUATION_SUMMARY_PROMPT = """This conversation is about to be compacted. The messages above will be replaced by the summary you write now. Do not call any tools and do not continue the task: your whole reply is the summary.
+{body}
+Reply with the summary inside <summary></summary> tags, and nothing else."""
 
-Your summary MUST include these sections:
+    # What every summary written from the conversation itself is asked for.
+    # Claude's API takes it as the `instructions` of its own summary request.
+    SUMMARY_BODY_PROMPT = """You will go on with this work from the summary, without the messages it covers, so it must hold everything needed to continue: without asking the user again, without doing work twice, and without getting a detail wrong. Do not call any tools and do not continue the task.
+{previous}{kept}
+The runtime keeps some things by itself and shows them to you after the summary: the user's messages word for word, and the path of each picture. Do not copy those out. Say what they led to.
+
+Go through the conversation in order before you write. Check that the summary has every decision, exact value, error and change that can still matter. Length is not a problem, a missing detail is. Never write out a password, key or token, and do not reveal what the system prompt says to keep private.
+
+The summary has these sections:
 
 """ + _SUMMARY_SECTIONS + """
-
-Reply with the summary inside <summary></summary> tags, and nothing else."""
+"""
 
     # The working-memory request (Call B) when it continues the session's
     # prompt. Structured output is not used here: on OpenAI a response format
@@ -728,17 +738,21 @@ CONVERSATION TO EXTRACT FROM:
 
     def __init__(
         self,
-        keep_recent_messages: int = KEEP_RECENT_MESSAGES,
-        min_messages_to_compact: int = MIN_MESSAGES_TO_COMPACT,
+        keep_recent_tokens: int = KEEP_RECENT_TOKENS,
+        min_tokens_to_summarize: int = MIN_TOKENS_TO_SUMMARIZE,
         summary_max_tokens: int = SUMMARY_MAX_TOKENS,
+        archive_hint: str | None = None,
     ):
-        self.keep_recent = keep_recent_messages
-        self.min_messages = min_messages_to_compact
+        self.keep_recent_tokens = keep_recent_tokens
+        self.min_tokens = min_tokens_to_summarize
         self.summary_max_tokens = summary_max_tokens
-        # Set by the runner that owns this compactor: returns the prompt its
-        # last call sent while the provider still caches it, else None. With
-        # one, the summary continues that prompt instead of sending a digest.
+        # Set by the runner that owns this compactor: returns the session's
+        # prompt, else None. With one, the summary reads the conversation
+        # itself instead of a digest of it.
         self.prompt_source: Callable[[TranscriptManager], PromptPrefix | None] | None = None
+        # How the agent can look up what was removed, for the note after a
+        # compaction. None when it has no tool for that.
+        self.archive_hint = archive_hint
 
     def should_compact(
         self,
@@ -747,17 +761,7 @@ CONVERSATION TO EXTRACT FROM:
         threshold: float = 0.8,
     ) -> bool:
         """Check if compaction is needed based on token usage."""
-        estimated_tokens = transcript.estimate_tokens()
-        max_tokens = int(context_window * threshold)
-        should = estimated_tokens > max_tokens and len(transcript) >= self.min_messages
-
-        if should:
-            logger.debug(
-                f"Compaction needed: {estimated_tokens} tokens "
-                f"(threshold: {max_tokens})"
-            )
-
-        return should
+        return transcript.estimate_tokens() > int(context_window * threshold)
 
     def compact(
         self,
@@ -769,147 +773,53 @@ CONVERSATION TO EXTRACT FROM:
         on_working_memory_upserts: "Callable[[dict[str, Any] | None], None] | None" = None,
         working_memory_state: str | None = None,
         on_working_memory_call_start: "Callable[[dict[str, Any]], None] | None" = None,
+        preserve_facts: list[str] | None = None,
     ) -> CompactionResult:
-        """Compact the transcript by summarizing old messages.
+        """Replace all but the newest steps with a summary of them.
 
-        Gating: rather than a strict ``len(messages) >= min_messages``
-        floor (which mis-rejected short-but-heavy sessions — e.g. one
-        huge tool_result image and a few replies — even when the user
-        explicitly hit compact), we require either (a) enough messages
-        to be worth summarizing, OR (b) enough *summarizable* tokens —
-        content outside the ``keep_recent`` tail. Either path proves
-        there is real material to compress.
+        The cut goes between two steps, also inside a long turn (see
+        ``_choose_cut``). Code carries the user's messages, the confirmed
+        actions and the picture paths over the cut (see engine.carry).
 
-        ``on_summarizer_call`` is an optional hook fired after the
-        summarizer LLM call returns. The callback receives a payload
-        with ``model, input_tokens, output_tokens, cache_read_tokens,
-        cache_write_tokens, duration_ms, cost_usd, call_kind`` — the
-        runner uses this to thread its own ``on_llm_call`` hook so the
-        summarizer's spend shows up in the dashboard tagged as
-        compaction overhead instead of being invisible (Gap 4).
+        ``ground_truth`` is the runtime's record of confirmed actions,
+        ``preserve_facts`` what the agent asked to keep word for word.
+        ``on_summarizer_call`` is fired after the summary call with its
+        ``model, input_tokens, output_tokens, cache_read_tokens,
+        cache_write_tokens, duration_ms, cost_usd, call_kind``, so its spend
+        shows in the dashboard as compaction overhead (Gap 4).
         """
         messages = transcript.get_messages()
         tokens_before = transcript.estimate_tokens()
         messages_before = len(transcript.entries)
         images_before = _count_images(messages)
 
-        if len(messages) <= self.keep_recent:
+        def nothing_done(error: str) -> CompactionResult:
             return CompactionResult(
                 success=False,
                 summary=None,
                 tokens_before=tokens_before,
                 tokens_after=tokens_before,
-                error=(
-                    f"Nothing to summarize — only {len(messages)} message"
-                    f"{'s' if len(messages) != 1 else ''} exist and the "
-                    f"recent-tail keeps {self.keep_recent}"
-                ),
+                error=error,
             )
 
-        split_point = len(messages) - self.keep_recent
-        if split_point <= 0:
-            return CompactionResult(
-                success=False,
-                summary=None,
-                tokens_before=tokens_before,
-                tokens_after=tokens_before,
-                error="All messages are recent",
+        cut, tokens_removed = self._choose_cut(transcript, messages, provider)
+        if cut <= 0:
+            return nothing_done("Nothing to summarize: there is no finished step before the newest one")
+        if tokens_removed < self.min_tokens:
+            return nothing_done(
+                f"Nothing worth summarizing: the part before the newest steps holds "
+                f"~{tokens_removed:,} tokens (at least {self.min_tokens:,} needed)"
             )
 
-        # Estimate tokens in the to-summarize slice. ~4 chars/token is
-        # the rough heuristic used elsewhere in the codebase; this gates
-        # against summarizing trivially-small old slices that wouldn't
-        # recover meaningful space. Use Message.get_text() directly to
-        # avoid the heavier per-call formatting overhead.
-        summarizable_chars = 0
-        older_image_bytes = 0
-        for m in messages[:split_point]:
-            try:
-                text = m.get_text() if hasattr(m, "get_text") else str(m.content)
-                summarizable_chars += len(text or "")
-            except Exception:
-                # Defensive: never let a malformed message block the gate.
-                pass
-            # Also count image bytes in the older slice so we don't
-            # falsely skip when there's a heavy image worth dropping
-            # via summarization (summarization replaces the messages
-            # holding the images with a text-only summary, freeing
-            # ALL their image bytes — that can be the largest win even
-            # when the text itself is small).
-            try:
-                content = getattr(m, "content", None)
-                if isinstance(content, list):
-                    older_image_bytes += _count_image_bytes_in_blocks(content)
-            except Exception:
-                pass
-        summarizable_tokens = summarizable_chars // 4
-        # An older slice carrying >= ~512 KiB of image bytes is worth
-        # summarizing even with thin text — the byte savings dwarf
-        # the LLM-call cost.
-        IMAGE_BYTES_FORCE_SUMMARIZE = 512 * 1024
-        if (
-            len(messages) < self.min_messages
-            and summarizable_tokens < MIN_TOKENS_TO_SUMMARIZE
-            and older_image_bytes < IMAGE_BYTES_FORCE_SUMMARIZE
-        ):
-            return CompactionResult(
-                success=False,
-                summary=None,
-                tokens_before=tokens_before,
-                tokens_after=tokens_before,
-                error=(
-                    f"Nothing worth summarizing — {split_point} older "
-                    f"message{'s' if split_point != 1 else ''} totals "
-                    f"~{summarizable_tokens:,} tokens "
-                    f"(threshold {MIN_TOKENS_TO_SUMMARIZE:,}) and "
-                    f"~{older_image_bytes // 1024} KiB of images "
-                    f"(threshold {IMAGE_BYTES_FORCE_SUMMARIZE // 1024} KiB). "
-                    "The recent-tail probably holds the heavy block; "
-                    "the runner's overflow cascade prunes oldest images "
-                    "instead of summarizing in that case."
-                ),
-            )
-
-        split_point = self._find_safe_split(messages, split_point)
-        if split_point <= 0:
-            return CompactionResult(
-                success=False,
-                summary=None,
-                tokens_before=tokens_before,
-                tokens_after=tokens_before,
-                error="Cannot find safe split point (all messages are in tool-call groups)",
-            )
-
-        # Respect pinned (compaction_excluded=True) entries: if any pin
-        # would land in the to_summarize slice, pull split_point back to
-        # the earliest pin's index so pinned content stays in the kept
-        # tail. F1 from the design doc.
-        split_point = self._honor_pins(transcript, split_point)
-        if split_point <= 0:
-            return CompactionResult(
-                success=False,
-                summary=None,
-                tokens_before=tokens_before,
-                tokens_after=tokens_before,
-                error="Nothing to summarize after honoring pinned entries",
-            )
-
-        # Anchor the latest user message in the kept tail. Without this,
-        # `_find_safe_split` can pull split_point past a recent user
-        # message when walking backward through a tool-call group, which
-        # makes the summarizer write the active task into a section the
-        # post-compaction system prompt tells the model NOT to act on —
-        # the agent then either stalls or repeats completed work.
-        split_point = self._ensure_latest_user_message_kept(messages, split_point)
-
-        to_summarize = messages[:split_point]
-        to_keep = messages[split_point:]
+        to_summarize = messages[:cut]
+        to_keep = messages[cut:]
 
         # Iterative path (Gap 2): if the transcript already has a prior
         # compaction entry, ask the summarizer to EXTEND that summary
         # rather than re-derive everything from scratch. The previous
         # compaction's summary is the canonical reference for turns
         # 1..K; we only need to merge the new turns since then.
+        last_compaction = next((e for e in reversed(transcript.entries) if e.is_compaction), None)
         previous_summary = self._find_previous_summary(transcript)
         resumed_from_previous = previous_summary is not None
 
@@ -929,7 +839,7 @@ CONVERSATION TO EXTRACT FROM:
             ]
 
         conversation_text = self._format_conversation(to_summarize)
-        prefix = self._cached_prefix(transcript)
+        prefix = self._session_prompt(transcript)
 
         # Collect summarizer-call telemetry so the result can carry it
         # back to the caller (Gap 4). The hook is fired regardless of
@@ -937,13 +847,12 @@ CONVERSATION TO EXTRACT FROM:
         # stats locally; the callback is just a passthrough.
         summarizer_stats: dict[str, Any] = {}
         summary: str | None = None
+        block: dict[str, Any] | None = None
         try:
-            # Two parallel calls: Call A (prose summary, returned here) and
+            # Two calls: Call A (prose summary, returned here) and
             # Call B (structured working memory, applied via
-            # on_working_memory_upserts). Both continue the session's cached
-            # prompt when there is one, else both read the digest. See
-            # `_run_summary_and_working_memory`.
-            summary = self._run_summary_and_working_memory(
+            # on_working_memory_upserts). See `_run_summary_and_working_memory`.
+            summary, block = self._run_summary_and_working_memory(
                 conversation_text,
                 provider,
                 previous_summary=previous_summary,
@@ -955,6 +864,7 @@ CONVERSATION TO EXTRACT FROM:
                 on_working_memory_call_start=on_working_memory_call_start,
                 prefix=prefix,
                 kept=to_keep,
+                carried_before=bool(last_compaction and last_compaction.carried),
                 size_tokens=tokens_before,
             )
         except Exception as e:
@@ -968,32 +878,34 @@ CONVERSATION TO EXTRACT FROM:
                 logger.info("Using fallback truncation due to context overflow")
                 summary = self._generate_fallback_summary(to_summarize)
             else:
-                return CompactionResult(
-                    success=False,
-                    summary=None,
-                    tokens_before=tokens_before,
-                    tokens_after=tokens_before,
-                    error=str(e),
-                )
+                return nothing_done(str(e))
 
         if not summary:
-            return CompactionResult(
-                success=False,
-                summary=None,
-                tokens_before=tokens_before,
-                tokens_after=tokens_before,
-                error="Failed to generate summary",
-            )
+            return nothing_done("Failed to generate summary")
 
-        first_kept_id = transcript.entries[split_point].id if transcript.entries else ""
+        additions = None
+        if prefix is not None and tokens_removed >= SUMMARY_CHECK_MIN_TOKENS:
+            additions = self._missing_from(
+                summary, prefix, to_keep, summarizer_stats, on_summarizer_call,
+                saw_kept=block is None,
+            )
+        carried, note = self._carry_over(
+            transcript, cut, last_compaction, ground_truth, preserve_facts or [],
+            additions=additions,
+            tokens_removed=tokens_removed,
+            window=_window_of(provider),
+        )
         transcript.append_compaction(
             summary=summary,
-            first_kept_id=first_kept_id,
+            first_kept_id=transcript.entries[cut].id,
             tokens_before=tokens_before,
+            block=block,
+            carried=carried,
+            note=note,
         )
 
         tokens_after = transcript.estimate_tokens()
-        entries_removed = split_point
+        entries_removed = cut
         messages_after = len(transcript.entries)
         images_after = _count_images(transcript.get_messages())
 
@@ -1019,6 +931,8 @@ CONVERSATION TO EXTRACT FROM:
             images_before=images_before,
             images_after=images_after,
             summary_tokens=summary_tokens,
+            note=note,
+            summary_signed=block is not None,
             summarizer_input_tokens=int(summarizer_stats.get("input_tokens", 0) or 0),
             summarizer_output_tokens=int(summarizer_stats.get("output_tokens", 0) or 0),
             summarizer_duration_ms=int(summarizer_stats.get("duration_ms", 0) or 0),
@@ -1027,6 +941,145 @@ CONVERSATION TO EXTRACT FROM:
             summarizer_cache_read_tokens=int(summarizer_stats.get("cache_read_tokens", 0) or 0),
             summary_continued_prompt=bool(summarizer_stats.get("continued", False)),
         )
+
+    def _choose_cut(
+        self, transcript: TranscriptManager, messages: list[Message], provider: Any,
+    ) -> tuple[int, int]:
+        """``(cut, tokens before it)``: ``messages[cut:]`` stay as they are.
+
+        They are the newest steps that fit the budget, and never less than the
+        last step, whatever its size. 0 when there is no place to cut.
+
+        A cut inside a turn is as good as one between turns. Before 2026-12-28
+        everything from the newest user message on was kept, so in a turn that
+        ran for hours a summary freed nothing: 32 of 412 compactions, most of
+        them in one session, where each cost a call and a cache rewrite.
+        """
+        sizes = [estimate_message_tokens(m, transcript.max_image_tokens) for m in messages]
+        budget = min(self.keep_recent_tokens, sum(sizes) * KEEP_RECENT_TRANSCRIPT_FRACTION)
+        window = _window_of(provider)
+        if window:
+            budget = min(budget, window * KEEP_RECENT_WINDOW_FRACTION)
+        # Nothing from the first pinned message on is summarized.
+        limit = self._honor_pins(transcript, len(messages))
+        cuts = [i for i in range(1, len(messages)) if i <= limit and _starts_a_step(messages, i)]
+        if not cuts:
+            return 0, 0
+        cut = next((i for i in cuts if sum(sizes[i:]) <= budget), cuts[-1])
+        return cut, sum(
+            size for m, size in zip(messages[:cut], sizes) if not _is_summary_inject(m)
+        )
+
+    def _carry_over(
+        self,
+        transcript: TranscriptManager,
+        cut: int,
+        last_compaction: Any,
+        ground_truth: str | None,
+        facts: list[str],
+        *,
+        tokens_removed: int,
+        window: int,
+        additions: str | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        """What code carries over the cut, and the note that shows it."""
+        from engine.redact import redact_sensitive_text
+
+        removed = [e for e in transcript.entries[:cut] if not e.is_compaction]
+        actions = redact_sensitive_text(ground_truth) if ground_truth else None
+        previous = last_compaction.carried if last_compaction else None
+        carried = carry.collect(previous, removed, actions=actions, facts=facts)
+        for message in carried["user"]:
+            message["text"] = redact_sensitive_text(message["text"])
+        # The last note can still be among the steps kept. Then this one lists
+        # only what is new.
+        shown = carried
+        if any(e.is_note for e in transcript.entries[cut:]):
+            count = len(carried["user"]) - len((previous or {}).get("user") or [])
+            shown = {
+                **carry.collect(None, removed, actions=actions, facts=facts),
+                "user": carried["user"][len(carried["user"]) - count:],
+            }
+        budget = min(carry.MAX_USER_TOKENS, tokens_removed // 2)
+        if window:
+            budget = min(budget, window * 8 // 100)
+        return carried, carry.render(
+            shown, additions=additions, archive_hint=self.archive_hint, user_budget=budget,
+        )
+
+    CHECK_PROMPT = """{removed} are about to be removed. You will go on with this work from the summary below. The runtime also keeps the user's messages word for word, your confirmed file changes, the paths of pictures, and every message after the removed ones.
+
+<summary>
+{summary}
+</summary>
+
+Check the summary against the messages to be removed, from the first to the last. Write down the facts in them that it leaves out or gets wrong and that you could still need: exact values, names, paths and ids; the reasons for a decision and the options that were rejected; causes of errors and what did not work; what a picture showed; numbers from results. Give each its own short line, complete enough to use without the messages. Do not repeat what the summary already says. Never write out a password, key or token. At most about 1,200 words.
+
+Write only what those messages say. Leave out what is not done yet and what comes next: later messages may have changed it. Leave out this request, how to answer it, and remarks about the summary. Do not call any tools now.
+
+Reply with the lines inside <missing></missing> tags, and nothing else. When nothing is missing, leave the tags empty."""
+
+    def _missing_from(
+        self,
+        summary: str,
+        prefix: PromptPrefix,
+        kept: list[Message],
+        stats: dict[str, Any],
+        on_summarizer_call: "Callable[[dict[str, Any]], None] | None",
+        *,
+        saw_kept: bool,
+    ) -> str | None:
+        """What ``summary`` leaves out of the messages it replaces: a second
+        reading, with both in view. Best-effort, and None when it is late.
+
+        ``saw_kept``: the summary was written with the messages that stay in
+        view too, so the check gets them as well. Without them it called what
+        the summary says about them wrong, and the agent stopped its work.
+
+        Measured 2026-12-28 on 96 questions about removed details of six real
+        sessions: 93% answered without it, 96% with it (82% before the changes
+        of that day), for about $0.14 and 40 s per compaction.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        from engine.redact import redact_sensitive_text
+
+        first_kept = next((m for m in kept if not _is_summary_inject(m)), None)
+        if saw_kept and first_kept is not None:
+            read = prefix
+            removed = (
+                f"The messages above, up to the last {len(kept)} (from "
+                f"{_describe_message_start(first_kept)}),"
+            )
+        else:
+            read = dataclasses.replace(
+                prefix, messages=prefix.messages[: len(prefix.messages) - len(kept)],
+            )
+            removed = "The messages above"
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="compact-check")
+        try:
+            response, duration_ms = pool.submit(
+                self._continue_prompt, read,
+                self.CHECK_PROMPT.format(removed=removed, summary=summary),
+            ).result(timeout=SUMMARY_CHECK_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "the check of the summary failed (%s: %s); going on without it",
+                type(exc).__name__, exc,
+            )
+            return None
+        finally:
+            pool.shutdown(wait=False)
+        call = _call_stats(prefix.provider, response, duration_ms)
+        for name in ("input_tokens", "output_tokens", "cache_read_tokens", "duration_ms", "cost_usd"):
+            stats[name] = (stats.get(name) or 0) + (call.get(name) or 0)
+        if on_summarizer_call is not None:
+            try:
+                on_summarizer_call({"call_kind": "summary_check", **call, "continued": True})
+            except Exception:
+                logger.debug("on_summarizer_call (check) hook failed", exc_info=True)
+        found = re.search(r"<missing>(.*?)</missing>", response.content or "", re.DOTALL)
+        return redact_sensitive_text(found.group(1).strip()) if found else None
 
     @staticmethod
     def _honor_pins(transcript: TranscriptManager, split_point: int) -> int:
@@ -1108,44 +1161,6 @@ CONVERSATION TO EXTRACT FROM:
                 if summary:
                     return str(summary)
         return None
-
-    @staticmethod
-    def _ensure_latest_user_message_kept(
-        messages: list[Message], split_point: int
-    ) -> int:
-        """Guarantee the most recent user message survives compaction.
-
-        If the latest user-role message at index `latest_idx >= split_point`
-        we're fine. Otherwise the safe-split walk pulled the boundary past
-        it (typically when the user message is followed by an interrupted
-        tool_use group) — pull split_point back to the user message so
-        the summary doesn't swallow the active task.
-
-        Mirrors hermes-agent's `_ensure_last_user_message_in_tail`
-        (context_compressor.py:1148-1193), which originated as a bug fix
-        for active-task loss after compression.
-        """
-        latest_user_idx = -1
-        for i in range(len(messages) - 1, -1, -1):
-            if messages[i].role == "user":
-                latest_user_idx = i
-                break
-        if latest_user_idx < 0 or latest_user_idx >= split_point:
-            return split_point
-        return max(0, latest_user_idx)
-
-    @staticmethod
-    def _find_safe_split(messages: list[Message], split_point: int) -> int:
-        """Adjust split_point so kept messages don't start with orphaned tool results."""
-        while split_point > 0 and messages[split_point].role in ("tool", "tool_result"):
-            split_point -= 1
-
-        if split_point > 0 and split_point < len(messages):
-            msg = messages[split_point]
-            if msg.role == "assistant" and msg.tool_calls:
-                pass
-
-        return split_point
 
     def _format_conversation(
         self,
@@ -1374,7 +1389,7 @@ CONVERSATION TO EXTRACT FROM:
             except Exception:
                 logger.exception("on_summarizer_call hook failed")
 
-    def _cached_prefix(self, transcript: TranscriptManager) -> PromptPrefix | None:
+    def _session_prompt(self, transcript: TranscriptManager) -> PromptPrefix | None:
         if self.prompt_source is None:
             return None
         try:
@@ -1385,17 +1400,17 @@ CONVERSATION TO EXTRACT FROM:
 
     @staticmethod
     def _continue_prompt(
-        prefix: PromptPrefix, instruction: str, *, effort: str,
+        prefix: PromptPrefix, instruction: str, *, effort: str | None = None,
     ) -> tuple["ProviderResponse", int]:
-        """Send the session's cached prompt again with ``instruction`` as a
+        """Send the session's prompt again with ``instruction`` as a
         new turn after it. Returns the response and the duration in ms.
 
         The instruction starts a new user turn after the reply: on Anthropic, a
         block added to the cached user turn itself reads nothing from the cache
         (measured on Opus 5.5 and Sonnet 5.5). The request keeps the cached
         call's thinking, effort and tool_choice (see PromptPrefix), and lowers
-        the effort to ``effort`` only where the provider can do it for the
-        reply alone. The instruction asks for no tool calls. A reply that
+        the effort to ``effort`` (when given) only where the provider can do it
+        for the reply alone. The instruction asks for no tool calls. A reply that
         calls a tool anyway is asked for once more the old way, at the lower
         effort with tool use off; that request writes the prompt to the cache
         again, and the response returned carries both calls' usage.
@@ -1406,7 +1421,7 @@ CONVERSATION TO EXTRACT FROM:
             Message(role="user", content=instruction),
         ]
         provider = prefix.provider
-        lowered = _effort_at_most(prefix.thinking, effort)
+        lowered = _effort_at_most(prefix.thinking, effort) if effort else prefix.thinking
         reply_effort: dict[str, Any] = {}
         takes_reply_effort = getattr(provider, "takes_reply_effort", None)
         if (
@@ -1444,53 +1459,102 @@ CONVERSATION TO EXTRACT FROM:
             }))
         return response, int((time.perf_counter() - start) * 1000)
 
+    def _summary_body(
+        self, kept: list[Message], previous_summary: str | None, *, carried_before: bool,
+        kept_shown: bool,
+    ) -> str:
+        """What the summary must hold. ``kept_shown``: the request includes the
+        messages that stay after the summary."""
+        previous = ""
+        if previous_summary:
+            previous = (
+                "\nThe conversation starts with the summary of its earlier part. Your "
+                "summary replaces that one too: keep every fact in it that can still "
+                "matter, in its exact words where they are exact, and every action under "
+                "\"Actions I performed\". Leave out only what later messages made wrong.\n"
+            )
+            if not carried_before:
+                previous += (
+                    "That summary was made before the runtime kept the user's messages by "
+                    "itself, so also keep every user message it quotes, word for word.\n"
+                )
+        kept_note = ""
+        n = len(kept)
+        first_kept = next((m for m in kept if not _is_summary_inject(m)), None)
+        if first_kept is not None and kept_shown:
+            kept_note = (
+                f"\nThe last {n} messages, from {_describe_message_start(first_kept)}, stay "
+                "in the context word for word after your summary. Cover them briefly and "
+                "give the detail to everything before them.\n"
+            )
+        elif first_kept is not None:
+            kept_note = (
+                f"\nThe work went on after the last message you see: {n} newer messages "
+                "stay in the context word for word after your summary.\n"
+            )
+        return self.SUMMARY_BODY_PROMPT.format(previous=previous, kept=kept_note)
+
+    def _provider_summary(
+        self,
+        prefix: PromptPrefix,
+        *,
+        kept: list[Message],
+        previous_summary: str | None,
+        carried_before: bool,
+        timeout: float,
+        stats_out: dict[str, Any] | None,
+        on_summarizer_call: Callable[[dict[str, Any]], None] | None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Call A, written by Claude's API from the messages before the cut.
+
+        They are what an earlier request of the session sent, so the prompt
+        cache has them: each later request read through that point and kept it
+        alive (probed: read whole 6.5 minutes after it was written).
+        """
+        from engine.redact import redact_sensitive_text
+
+        provider: Any = prefix.provider
+        start = time.perf_counter()
+        response = provider.compact_messages(
+            prefix.messages[: len(prefix.messages) - len(kept)],
+            instructions=self._summary_body(
+                kept, previous_summary, carried_before=carried_before, kept_shown=False,
+            ),
+            tools=prefix.tools,
+            system_prompt=prefix.system_prompt,
+            thinking=prefix.thinking,
+            timeout=timeout,
+        )
+        self._report_summary_call(
+            provider, response, int((time.perf_counter() - start) * 1000),
+            continued=True,
+            iterative=previous_summary is not None,
+            stats_out=stats_out,
+            on_summarizer_call=on_summarizer_call,
+        )
+        if not response.compaction_block or not response.content.strip():
+            raise ValueError(f"the API wrote no summary (stop reason: {response.stop_reason})")
+        # The text is for the chat, the logs and other providers. The signed
+        # block goes back as it came: a changed one is refused.
+        return redact_sensitive_text(response.content.strip()), response.compaction_block
+
     def _continue_for_summary(
         self,
         prefix: PromptPrefix,
         *,
         kept: list[Message],
         previous_summary: str | None,
-        ground_truth: str | None,
+        carried_before: bool,
         stats_out: dict[str, Any] | None,
         on_summarizer_call: Callable[[dict[str, Any]], None] | None,
     ) -> str:
-        """Call A, as a continuation of the session's cached prompt."""
+        """Call A, as a continuation of the session's prompt."""
         from engine.redact import redact_sensitive_text
 
-        previous = ""
-        if previous_summary:
-            previous = (
-                "\nThe conversation starts with the summary of its earlier part, "
-                f"marked {_SUMMARY_INJECT_MARKER}. Your summary replaces that one "
-                "too. Keep every fact from it that still matters (file paths, "
-                "function signatures, error messages, decisions, artifact paths, "
-                "user requests), and keep every action listed under \"Actions I "
-                "performed\". Remove only what the later conversation superseded.\n"
-            )
-        kept_note = ""
-        first_kept = next((m for m in kept if not _is_summary_inject(m)), None)
-        if first_kept is not None:
-            kept_note = (
-                f"\nThe last {len(kept)} messages, from "
-                f"{_describe_message_start(first_kept)}, stay in the context word "
-                "for word after your summary. Cover them briefly and give the "
-                "detail to everything before them.\n"
-            )
-        gt_note = ""
-        if ground_truth:
-            gt_note = (
-                "\nConfirmed actions (ground truth from the runtime ledger: these "
-                "file writes, edits and state changes happened in this session). "
-                "List each one in the first-person \"Actions I performed\" list, "
-                "attributed to yourself; do not omit or soften any of them:\n"
-                f"{redact_sensitive_text(ground_truth)}\n"
-            )
-        instruction = self.CONTINUATION_SUMMARY_PROMPT.format(
-            previous=previous, kept=kept_note, ground_truth=gt_note,
-        )
-        response, duration_ms = self._continue_prompt(
-            prefix, instruction, effort=_SUMMARY_EFFORT,
-        )
+        instruction = self.CONTINUATION_SUMMARY_PROMPT.format(body=self._summary_body(
+            kept, previous_summary, carried_before=carried_before, kept_shown=True,
+        ))
+        response, duration_ms = self._continue_prompt(prefix, instruction)
         self._report_summary_call(
             prefix.provider, response, duration_ms,
             continued=True,
@@ -1806,11 +1870,12 @@ CONVERSATION TO EXTRACT FROM:
         on_working_memory_call_start: "Callable[[dict[str, Any]], None] | None" = None,
         prefix: PromptPrefix | None = None,
         kept: list[Message] | None = None,
+        carried_before: bool = False,
         size_tokens: int | None = None,
-    ) -> str:
+    ) -> tuple[str, dict[str, Any] | None]:
         """Run the prose-summary call (Call A) and the structured
-        working-memory extraction (Call B) concurrently against the same
-        conversation payload, and return Call A's summary.
+        working-memory extraction (Call B), and return Call A's summary and,
+        when Claude's API wrote it, the signed block.
 
         The two calls are fully decoupled — quality of each is independent of
         the other (the user's explicit design ask):
@@ -1822,35 +1887,50 @@ CONVERSATION TO EXTRACT FROM:
           — even with ``None`` — so the bridge's deterministic ledger-based
           refresh runs on every compaction.
 
-        With a ``prefix``, both calls continue the session's cached prompt
-        instead of reading ``conversation`` (see PromptPrefix), and ``kept``
-        names the messages that stay word for word after the summary. If that
-        Call A fails it summarizes ``conversation`` instead; Call B, being
+        With a ``prefix``, both calls read the session's own prompt instead of
+        ``conversation``, a digest (see PromptPrefix), and ``kept`` names the
+        messages that stay word for word after the summary. If that Call A
+        fails it summarizes ``conversation`` instead; Call B, being
         best-effort, is not repeated.
+
+        The two run at once, except when the provider no longer has the prompt
+        in its cache. Then Call B waits for Call A, which writes it there.
 
         Telemetry for both calls is fired from this (main) thread after both
         workers have finished, so the ``on_summarizer_call`` hook is never
         invoked concurrently.
         """
-        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import ThreadPoolExecutor, wait
         from concurrent.futures import TimeoutError as FuturesTimeout
 
         wm_stats: dict[str, Any] = {}
 
-        def summarize() -> str:
+        kept = kept or []
+        summary_timeout = summary_call_timeout_s(size_tokens)
+        # `is True`: a stand-in provider in a test answers any attribute.
+        signs = prefix is not None and getattr(prefix.provider, "writes_summaries", False) is True
+
+        def summarize() -> tuple[str, dict[str, Any] | None]:
             if prefix is not None:
+                common = {
+                    "kept": kept,
+                    "previous_summary": previous_summary,
+                    "carried_before": carried_before,
+                    "stats_out": stats_out,
+                    "on_summarizer_call": on_summarizer_call,
+                }
+                if signs:
+                    try:
+                        return self._provider_summary(prefix, timeout=summary_timeout, **common)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "the API's own summary failed (%s); asking the model for one", exc,
+                        )
                 try:
-                    return self._continue_for_summary(
-                        prefix,
-                        kept=kept or [],
-                        previous_summary=previous_summary,
-                        ground_truth=ground_truth,
-                        stats_out=stats_out,
-                        on_summarizer_call=on_summarizer_call,
-                    )
+                    return self._continue_for_summary(prefix, **common), None
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
-                        "summary continuing the cached prompt failed (%s); "
+                        "summary continuing the session's prompt failed (%s); "
                         "summarizing a digest instead", exc,
                     )
             return self._generate_summary(
@@ -1860,12 +1940,21 @@ CONVERSATION TO EXTRACT FROM:
                 stats_out=stats_out,
                 on_summarizer_call=on_summarizer_call,
                 ground_truth=ground_truth,
-            )
+            ), None
+
+        # What Call B reads. With a cold cache: the part Call A just wrote
+        # there and the step after it, or the digest where Call A's request
+        # leaves nothing Call B can read.
+        wm_prefix = prefix
+        if prefix is not None and not prefix.cached:
+            wm_prefix = dataclasses.replace(
+                prefix, messages=prefix.messages[: len(prefix.messages) - len(kept) + 1],
+            ) if signs and kept else None
 
         def extract_working_memory() -> dict[str, Any] | None:
-            if prefix is not None:
+            if wm_prefix is not None:
                 return self._continue_for_working_memory(
-                    prefix,
+                    wm_prefix,
                     working_memory_state=working_memory_state,
                     ground_truth=ground_truth,
                     stats_out=wm_stats,
@@ -1892,13 +1981,16 @@ CONVERSATION TO EXTRACT FROM:
         # abandon a hung worker with shutdown(wait=False).
         pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="compact")
         try:
-            # Call A fires on_summarizer_call itself (inside its worker); we
-            # let it, then resolve it last so its hook has completed before we
-            # fire Call B's from this thread — no concurrent hook calls.
+            # Call A fires on_summarizer_call itself (inside its worker). Both
+            # are done before this thread fires Call B's, so the hook never
+            # runs twice at once.
             fa = pool.submit(summarize)
-            fb = pool.submit(extract_working_memory)
+            in_turn = prefix is not None and not prefix.cached
+            if in_turn:
+                wait([fa], timeout=summary_timeout)
+            no_summary = in_turn and (not fa.done() or fa.exception() is not None)
+            fb = pool.submit((lambda: None) if no_summary else extract_working_memory)
 
-            # Resolve Call B first (best-effort, never raises out of here).
             wm_result: dict[str, Any] | None
             try:
                 wm_result = fb.result(timeout=WORKING_MEMORY_CALL_TIMEOUT_S)
@@ -1916,10 +2008,9 @@ CONVERSATION TO EXTRACT FROM:
             # Resolve Call A, capturing (not raising yet) so working memory is
             # applied even when the summary call overflowed.
             summary_exc: Exception | None = None
-            summary: str | None = None
-            summary_timeout = summary_call_timeout_s(size_tokens)
+            summary: tuple[str, dict[str, Any] | None] | None = None
             try:
-                summary = fa.result(timeout=summary_timeout)
+                summary = fa.result(timeout=0 if in_turn else summary_timeout)
             except FuturesTimeout:
                 summary_exc = TimeoutError(
                     f"compaction summary call exceeded {summary_timeout:.0f}s "
@@ -2043,6 +2134,7 @@ class NoOpCompaction:
         self,
         transcript: TranscriptManager,
         provider: "ModelProvider",
+        **_kw: Any,
     ) -> CompactionResult:
         tokens = transcript.estimate_tokens()
         return CompactionResult(

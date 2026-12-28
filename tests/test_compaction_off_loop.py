@@ -29,7 +29,7 @@ from engine.types import AgentConfig, ThinkingConfig
 # How long a summary call blocks its thread in the tests that watch the event
 # loop. The gap assertions scale with it.
 SUMMARY_DELAY_S = 0.2
-LONG_RESULT = "line of output\n" * 400
+LONG_RESULT = "line of output\n" * 1_000
 
 
 @pytest.fixture(autouse=True)
@@ -120,7 +120,7 @@ def _runner(provider, events: list, **kw) -> AsyncAgentRunner:
         provider,
         config=AgentConfig(),
         tool_registry=registry,
-        compaction_strategy=SummaryCompaction(keep_recent_messages=2, min_messages_to_compact=2),
+        compaction_strategy=SummaryCompaction(),
         thinking=ThinkingConfig(enabled=True, effort="high"),
         on_system_event=_on_event,
         **kw,
@@ -292,7 +292,7 @@ def _summarize_tool(provider, events: list):
 
     transcript = TranscriptManager()
     for i in range(15):
-        transcript.append_message(Message(role="user", content=f"u{i} " + "x" * 2_000))
+        transcript.append_message(Message(role="user" if i % 2 == 0 else "assistant", content=f"u{i} " + "x" * 2_000))
     session = Session(id="test-sess", transcript=transcript, system_prompt="")
     compactor = SummaryCompaction()
     tool = SummarizeContextTool(
@@ -489,7 +489,8 @@ async def test_a_stop_during_restore_compaction_waits_for_the_worker(monkeypatch
 
     async def _initialize_with_runner():
         await initialize()
-        sess.runner = AsyncAgentRunner(sess.provider, config=AgentConfig())
+        sess.runner = AsyncAgentRunner(
+            sess.provider, config=AgentConfig(), compaction_strategy=SummaryCompaction())
 
     sess.initialize = _initialize_with_runner
     monkeypatch.setattr(tp, "load_transcript", lambda _id: {"metadata": {}, "transcript": {"entries": [{}]}})

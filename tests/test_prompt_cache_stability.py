@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from engine.types import ImageBlock, Message, TextBlock, ToolCall
+from engine.types import Message, TextBlock
 
 # ─── the meter: OpenAI cache writes ───────────────────────────────────
 
@@ -61,70 +61,6 @@ def test_openai_cache_writes_are_split_out_of_input_and_priced_as_writes() -> No
 
 
 # ─── screenshot pruning ───────────────────────────────────────────────
-
-
-def _screenshot_transcript(n: int):
-    from engine.session import TranscriptManager
-
-    transcript = TranscriptManager()
-    for i in range(n):
-        call = ToolCall(id=f"call_{i}", name="screenshot", arguments={})
-        transcript.append_message(Message(role="assistant", content="", tool_calls=[call]))
-        transcript.append_message(
-            Message(
-                role="tool_result",
-                tool_call_id=call.id,
-                content=[
-                    TextBlock(text=f"frame {i}"),
-                    ImageBlock(source_type="base64", media_type="image/png", data="iVBORw0KGgo="),
-                ],
-            )
-        )
-    return transcript
-
-
-def _images(transcript) -> list[int]:
-    return [
-        i
-        for i, entry in enumerate(transcript.entries)
-        if entry.message is not None
-        and isinstance(entry.message.content, list)
-        and any(isinstance(b, ImageBlock) for b in entry.message.content)
-    ]
-
-
-def test_screenshots_are_dropped_in_batches_not_one_per_step() -> None:
-    transcript = _screenshot_transcript(12)
-    assert not transcript.prune_old_tool_result_images(keep_recent=4, batch=8).changed
-    assert len(_images(transcript)) == 12
-
-    # The 13th screenshot crosses keep + batch: back to the latest 4 in one pass.
-    more = _screenshot_transcript(13)
-    stats = more.prune_old_tool_result_images(keep_recent=4, batch=8)
-    assert stats.omitted_images == 9
-    assert len(_images(more)) == 4
-
-    # One more screenshot changes nothing until the window refills.
-    call = ToolCall(id="call_x", name="screenshot", arguments={})
-    more.append_message(Message(role="assistant", content="", tool_calls=[call]))
-    more.append_message(
-        Message(
-            role="tool_result",
-            tool_call_id=call.id,
-            content=[ImageBlock(source_type="base64", media_type="image/png", data="iVBORw0KGgo=")],
-        )
-    )
-    assert not more.prune_old_tool_result_images(keep_recent=4, batch=8).changed
-
-
-def test_the_hard_image_limit_still_applies_on_every_call() -> None:
-    transcript = _screenshot_transcript(10)
-    stats = transcript.prune_old_tool_result_images(keep_recent=4, hard_limit=6, batch=8)
-    assert stats.changed
-    assert len(_images(transcript)) == 4
-
-
-# ─── memories and skills: never in the system prompt ───────────────────
 
 
 def _knowledge_home(tmp_path: Path, monkeypatch, *, memories: list[dict], skills: dict[str, str]):

@@ -1,15 +1,14 @@
 """Fit inline images to the provider's per-side pixel limits.
 
-Anthropic caps each image at 8000px per side, and at 2000px per side once
-a single request carries more than 20 image blocks (earlier turns and
-images nested in tool results count). A long session crosses 20 images
-without anyone noticing, and from then on one tall screenshot rejects
-every request with "image dimensions exceed max allowed size for
-many-image requests: 2000 pixels" until the image is shrunk. See
+Anthropic caps each image at 8,000 px per side, and at 3,000 px once a request
+carries more than 20 image blocks (earlier turns and images nested in tool
+results count). See
 https://platform.claude.com/docs/en/build-with-claude/vision#request-limits
 
-The model never sees more than ~2576px on the long edge anyway (the API
-downscales past that), so shrinking to 2000px costs little fidelity.
+Each provider's ``media_limits`` names the size its images are fitted to before
+they are first sent. An image already sent is never resized for a count that
+grew later: that would rewrite history, which drops Claude's thinking and the
+prompt cache.
 """
 
 from __future__ import annotations
@@ -24,24 +23,15 @@ logger = logging.getLogger(__name__)
 MAX_IMAGE_DIM = 8000
 """Per-side pixel cap for any image."""
 
-MANY_IMAGE_THRESHOLD = 20
-"""More image blocks than this in one request tightens the per-side cap."""
+MANY_IMAGE_MAX_DIM = 3000
+"""Anthropic's per-side pixel cap once a request has more than 20 images."""
 
-MANY_IMAGE_MAX_DIM = 2000
-"""Per-side pixel cap once a request is over ``MANY_IMAGE_THRESHOLD``."""
-
-# Bedrock and Vertex cap each image at 5 MB of base64 (the direct API
-# allows 10 MB). Stay under the stricter one with ~10% headroom.
-_MAX_B64_BYTES = 4_700_000
+# The direct API allows 10 MB of base64 per image; stay ~5% under it.
+_MAX_B64_BYTES = 9_500_000
 
 # Enough base64 to cover the PNG/GIF/WebP header and most JPEG SOF markers
 # without decoding a multi-MB payload on every request.
 _HEADER_B64_CHARS = 64 * 1024
-
-
-def request_image_dim_limit(image_count: int) -> int:
-    """The per-side pixel cap that applies to a request with ``image_count`` images."""
-    return MANY_IMAGE_MAX_DIM if image_count > MANY_IMAGE_THRESHOLD else MAX_IMAGE_DIM
 
 
 def image_size(data: str) -> tuple[int, int] | None:

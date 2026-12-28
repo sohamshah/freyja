@@ -55,7 +55,7 @@ async def test_the_agents_summary_call_cost_reaches_both_logs(telemetry_rows, tm
     sess._append_compaction_log = per_session.append
     transcript = TranscriptManager()
     for i in range(15):
-        transcript.append_message(Message(role="user", content=f"u{i} " + "x" * 2_000))
+        transcript.append_message(Message(role="user" if i % 2 == 0 else "assistant", content=f"u{i} " + "x" * 2_000))
     sess.session = Session(id="test-sc-cost", transcript=transcript, system_prompt="")
     tool = SummarizeContextTool(
         get_session=lambda: sess.session,

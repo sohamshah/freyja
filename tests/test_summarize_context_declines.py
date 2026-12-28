@@ -8,6 +8,8 @@ prune paid a full cache rewrite for little room.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from bridge.tools.summarize_context_tool import SummarizeContextTool
@@ -34,7 +36,7 @@ class _Compactor:
     """``prompt_source`` answers whether the last prompt is still cached."""
 
     def __init__(self, cached: bool):
-        self.prompt_source = (lambda _transcript: object()) if cached else None
+        self.prompt_source = (lambda _transcript: SimpleNamespace(cached=cached))
 
 
 @pytest.mark.parametrize("cached", [True, False])

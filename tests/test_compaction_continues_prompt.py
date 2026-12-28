@@ -30,7 +30,7 @@ from engine.compaction import (
     message_signature,
 )
 from engine.providers import APIUsage, ProviderResponse, ToolCallResponse
-from engine.runner import AsyncAgentRunner, RunnerContext
+from engine.runner import AsyncAgentRunner
 from engine.session import Session
 from engine.tools import ToolDefinition, ToolRegistry, ToolResult, ToolResultTruncator
 from engine.types import AgentConfig, Message, ThinkingConfig, ToolCall
@@ -40,7 +40,7 @@ WORKING_MEMORY = {
     "actions_completed": ["I edited parser.py"],
     "entities": [],
 }
-LONG_RESULT = "line of output\n" * 400  # ~6k chars: big enough to halve
+LONG_RESULT = "line of output\n" * 1_000  # enough to be worth a summary
 
 
 @pytest.fixture(autouse=True)
@@ -222,7 +222,7 @@ async def test_no_prefix_when_the_summary_request_would_not_fit():
 
 async def test_compaction_continues_the_cached_prompt():
     provider, runner, session = await _ran(
-        list(_LONG_SESSION), turns=_TWO_TURNS, compaction=SummaryCompaction(keep_recent_messages=4),
+        list(_LONG_SESSION), turns=_TWO_TURNS, compaction=SummaryCompaction(),
     )
     prefix = runner.cached_prompt_prefix(session.transcript)
     upserts: list = []
@@ -244,10 +244,11 @@ async def test_compaction_continues_the_cached_prompt():
         assert request["messages"][-1].role == "user"
         assert request["system_prompt"] == prefix.system_prompt
         assert [t.name for t in request["tools"]] == ["read"]
-        # The cached call's settings; only the reply's effort is lowered.
+        # The cached call's settings: the summary thinks as hard as the
+        # session does, only the working-memory reply's effort is lowered.
         assert request["tool_choice"] is None
         assert request["thinking"] == prefix.thinking
-    assert sorted(r["reply_effort"] for r in provider.summary_requests) == ["low", "medium"]
+    assert {r["reply_effort"] for r in provider.summary_requests} == {None, "low"}
     assert upserts == [{
         "summary": "Building the parser.",
         "actions_completed": ["I edited parser.py"],
@@ -261,7 +262,7 @@ async def test_compaction_continues_the_cached_prompt():
 
 async def test_the_instruction_names_the_messages_kept_verbatim():
     provider, runner, session = await _ran(
-        list(_LONG_SESSION), turns=_TWO_TURNS, compaction=SummaryCompaction(keep_recent_messages=4),
+        list(_LONG_SESSION), turns=_TWO_TURNS, compaction=SummaryCompaction(),
     )
     runner.compaction.compact(session.transcript, provider)
 
@@ -282,7 +283,7 @@ async def test_a_reply_without_a_summary_falls_back_to_the_digest():
         )
 
     provider, runner, session = await _ran(
-        list(_LONG_SESSION), turns=_TWO_TURNS, compaction=SummaryCompaction(keep_recent_messages=4),
+        list(_LONG_SESSION), turns=_TWO_TURNS, compaction=SummaryCompaction(),
         summary_reply=reply,
     )
     result = runner.compaction.compact(session.transcript, provider)
@@ -307,7 +308,7 @@ async def test_a_reply_that_calls_a_tool_is_asked_again_with_tool_use_off():
 
     provider = _CachingProvider(list(_LONG_SESSION), summary_reply=reply)
     holder["provider"] = provider
-    runner = _runner(provider, compaction=SummaryCompaction(keep_recent_messages=4))
+    runner = _runner(provider, compaction=SummaryCompaction())
     session = Session.create(system_prompt="you are terse")
     for text in _TWO_TURNS:
         assert (await runner.run(session, text)).success
@@ -317,8 +318,8 @@ async def test_a_reply_that_calls_a_tool_is_asked_again_with_tool_use_off():
     assert result.success and result.summary == "asked again"
     assert result.summary_continued_prompt is True
     first, second = provider.summary_requests
-    assert (first["tool_choice"], first["thinking"].effort, first["reply_effort"]) == (None, "high", "medium")
-    assert (second["tool_choice"], second["thinking"].effort, second["reply_effort"]) == ("none", "medium", None)
+    assert (first["tool_choice"], first["thinking"].effort, first["reply_effort"]) == (None, "high", None)
+    assert (second["tool_choice"], second["thinking"].effort, second["reply_effort"]) == ("none", "high", None)
     # Both calls are billed.
     assert result.summarizer_cache_read_tokens == 90_000
 
@@ -362,52 +363,6 @@ def test_the_message_fingerprint_sees_content_not_bookkeeping():
     assert message_signature(a) != message_signature(b)
 
 
-# ─── old tool results are halved only while the cache is cold ────────
-
-
-def _halved(session) -> int:
-    marker = "middle removed. Full output saved to: "
-    return sum(
-        1 for m in session.get_messages()
-        if m.role == "tool_result" and isinstance(m.content, str) and marker in m.content
-    )
-
-
-def test_an_old_tool_result_is_halved_once_not_on_every_call():
-    from engine.session import TranscriptManager
-
-    transcript = TranscriptManager()
-    for i in range(6):
-        call = ToolCall(id=f"c{i}", name="read", arguments={})
-        transcript.append_message(Message(role="assistant", content="", tool_calls=[call]))
-        transcript.append_message(Message(role="tool_result", content=LONG_RESULT, tool_call_id=call.id))
-
-    def saved(_text, _name):
-        return "/saved/read.txt"
-
-    assert transcript.prune_old_tool_results(keep_recent=3, save_original=saved) == 3
-    sizes = [len(e.message.content) for e in transcript.entries if e.message.role == "tool_result"]
-    # Before the fix every later call halved the same three again.
-    assert transcript.prune_old_tool_results(keep_recent=3, save_original=saved) == 0
-    assert [len(e.message.content) for e in transcript.entries if e.message.role == "tool_result"] == sizes
-
-
-async def test_tool_results_are_not_halved_while_the_prompt_is_cached():
-    # 100k window, 50k reserved for output: 22.5k is 45%, past the 40% where
-    # halving starts and short of the 70% where compaction starts. Thirteen
-    # results: halving keeps the newest ten whole. After that many tool calls
-    # the runner asks the model to check its work once more.
-    steps = [_tools(f"c{i}", input_tokens=22_500) for i in range(13)] + [
-        _end("done", input_tokens=22_500), _end("checked", input_tokens=22_500)]
-    provider, runner, session = await _ran(steps, context_window=100_000)
-    assert _halved(session) == 0
-
-    # Once the cache has expired, halving is free, so it happens.
-    runner._sent_prompt.sent_at -= 300.0
-    await runner._ensure_context_room(session, RunnerContext())
-    assert _halved(session) > 0
-
-
 async def test_a_pre_request_compaction_mid_turn_continues_the_cached_prompt():
     # The second call reports 80% of the 50k usable window: the next
     # request's pre-request check compacts, by continuing the cached prompt.
@@ -416,7 +371,7 @@ async def test_a_pre_request_compaction_mid_turn_continues_the_cached_prompt():
         [_end("first done"), _tools("c1"), _tools("c2", input_tokens=40_000), _end("second done")],
         context_window=100_000,
     )
-    runner = _runner(provider, compaction=SummaryCompaction(keep_recent_messages=2, min_messages_to_compact=2),
+    runner = _runner(provider, compaction=SummaryCompaction(),
                      events=events)
     session = Session.create(system_prompt="t")
     await runner.run(session, "first task")

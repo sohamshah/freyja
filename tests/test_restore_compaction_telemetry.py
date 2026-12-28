@@ -52,7 +52,8 @@ def _restoring_session(monkeypatch, tmp_path, result: CompactionResult):
     async def _initialize():
         sess.session = session
         sess.provider = provider
-        sess.runner = runner_module.AsyncAgentRunner(provider, config=AgentConfig())
+        sess.runner = runner_module.AsyncAgentRunner(
+            provider, config=AgentConfig(), compaction_strategy=SummaryCompaction())
         sess._bridge_loop = asyncio.get_running_loop()
 
     sess.initialize = _initialize

@@ -165,11 +165,11 @@ class SummarizeContextTool:
                 "after a pause long enough for the cache to have expired anyway. Do not "
                 "call it as routine hygiene at the start of a turn.\n\n"
                 "SCOPE — pick the slice you want compacted:\n"
-                "  • since_last_compaction (default): extend the previous summary with "
-                "new turns. Cheapest option; preserves prior summary's structure.\n"
-                "  • all: compact everything before the last few turns. Use after a "
-                "phase boundary when most of history is no longer load-bearing.\n"
-                "  • early: compact only the oldest material; keep middle + recent.\n"
+                "  • since_last_compaction (default): summarize everything before your "
+                "newest steps, together with the previous summary. The newest steps "
+                "(about 80k tokens) stay as they are. The user's messages, your confirmed "
+                "actions and the paths of pictures are kept exactly, next to the summary.\n"
+                "  • all, early: the same as since_last_compaction.\n"
                 "  • tool_results_only: leave assistant reasoning intact, only condense "
                 "tool outputs. No summary call, but the same cache rewrite.\n"
                 "  • exploration_only: condense read/grep/glob/web_search calls but "
@@ -181,9 +181,8 @@ class SummarizeContextTool:
                 "  • episode: ~800-2000 tokens, full 9-section template. Single task.\n"
                 "  • chapter: ~1500-3000 tokens, narrative-flavored. A phase of work.\n"
                 "  • auto: runtime picks based on the compacted range size.\n\n"
-                "PRESERVE_FACTS — pass a list of verbatim strings the summary MUST "
-                "retain unchanged (api keys, error messages, exact file paths, etc.). "
-                "The runtime verifies post-summary and falls back if any are missing.\n\n"
+                "PRESERVE_FACTS — strings the runtime keeps word for word next to the "
+                "summary: error messages, exact paths, values you will need.\n\n"
                 "REASON — short free-form explanation of why you're compacting now. "
                 "This becomes labeled training data for a future compaction policy."
             ),
@@ -204,10 +203,8 @@ class SummarizeContextTool:
                         "type": "array",
                         "items": {"type": "string"},
                         "description": (
-                            "Short verbatim strings the summary MUST contain. "
-                            "Use for credentials, exact paths, error messages. "
-                            "If the summarizer paraphrases any of these, the "
-                            "runtime auto-appends them to the summary."
+                            "Short strings to keep word for word next to the "
+                            "summary: exact paths, error messages, values."
                         ),
                     },
                     "pin_entries": {
@@ -350,10 +347,6 @@ class SummarizeContextTool:
 
         from engine.runner import run_off_loop
 
-        # An earlier compaction's summary, if any: it leads every request since,
-        # so the provider has it cached (see _repair_preserve_facts).
-        earlier_summary = _latest_compaction(transcript)
-
         try:
             # Worker thread, NOT the event loop: compaction blocks on the
             # provider for minutes, and on the loop it froze the whole
@@ -362,6 +355,7 @@ class SummarizeContextTool:
                 self._dispatch,
                 scope, level, compactor, transcript, provider,
                 on_summarizer_call=self._on_summarizer_llm_call,
+                preserve_facts=preserve_facts,
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("summarize_context dispatch failed")
@@ -378,42 +372,18 @@ class SummarizeContextTool:
             })
             return _err(call_id, f"Compaction failed: {exc}")
 
-        # Verify preserve_facts — repair (or warn) if any are missing.
-        # The summarizer may paraphrase even verbatim strings; if the
-        # agent declared a fact preserve-worthy we owe it a stronger
-        # guarantee than "we asked nicely". Two-tier remedy:
-        #   1. If exact substring missing, append a "Preserved facts"
-        #      appendix to the just-written summary so the strings are
-        #      literally present (this also passes the verification
-        #      check on subsequent reads).
-        #   2. Surface the missing list in the tool response so the
-        #      agent knows the summary text didn't naturally contain
-        #      them and can adjust strategy (e.g. pin source messages).
+        # The facts the agent named are in the note after a summary, word for
+        # word (engine.carry). The cheap scopes write no summary: their facts
+        # go to the durable action ledger, which the standing reminder shows.
         missing: list[str] = []
-        if result.success and result.summary and preserve_facts:
-            for fact in preserve_facts:
-                if fact and fact not in result.summary:
-                    missing.append(fact)
-            if missing:
-                repaired = self._repair_preserve_facts(
-                    transcript, missing, earlier=earlier_summary,
-                )
-                if repaired:
-                    # Re-read the (now repaired) summary from the transcript
-                    # so result.summary reflects the appendix we just added.
-                    last_entry = _latest_compaction(transcript)
-                    if last_entry is not None and last_entry.compaction_summary:
-                        result.summary = last_entry.compaction_summary
-                elif self._on_pinned_facts is not None:
-                    # This call wrote no summary (the cheap scopes write none).
-                    # Persist the facts to the durable action ledger, so they
-                    # survive compaction and show in the standing write-ledger
-                    # reminder, instead of dropping them silently.
-                    for fact in missing:
-                        try:
-                            self._on_pinned_facts(fact)
-                        except Exception:
-                            logger.exception("preserve_facts ledger persist failed")
+        if result.success and preserve_facts:
+            missing = [fact for fact in preserve_facts if fact not in (result.summary or "")]
+            if scope in _CHEAP_SCOPES and self._on_pinned_facts is not None:
+                for fact in missing:
+                    try:
+                        self._on_pinned_facts(fact)
+                    except Exception:
+                        logger.exception("preserve_facts ledger persist failed")
 
         tokens_after = _request_tokens(session, transcript)
 
@@ -527,13 +497,10 @@ class SummarizeContextTool:
                 # Excerpt for the inline glance, FULL text for the
                 # expand panel and dashboard detail view.
                 "summary_excerpt": (result.summary or "")[:240],
-                "summary_text": result.summary or "",
+                "summary_text": result.record,
             },
         })
 
-        # If a preserve_facts check failed, surface a warning but don't
-        # fail the call — the summary is still useful; the agent gets
-        # to decide whether to re-call with a tighter scope.
         body: dict[str, Any] = {
             "tokens_freed": max(0, tokens_before - tokens_after),
             "tokens_before": tokens_before,
@@ -545,15 +512,11 @@ class SummarizeContextTool:
         }
         if pinned_now:
             body["pinned_ordinals"] = pinned_now
-        if missing:
-            body["preserve_facts_missing"] = missing
-            body["warning"] = (
-                f"{len(missing)} preserve_facts entries were not found verbatim "
-                "in the summary. They have been persisted durably (appended to "
-                "the summary when one was produced, or written to the session "
-                "action ledger for cheap scopes) and will be surfaced back to "
-                "you, so they are not lost. If a fact is load-bearing for "
-                "ongoing work, prefer pin_entries on this tool."
+        if preserve_facts:
+            body["preserve_facts"] = (
+                "written to the session's action ledger, which is shown to you"
+                if scope in _CHEAP_SCOPES
+                else "kept word for word in the note after the summary"
             )
 
         return ToolResult(
@@ -659,53 +622,6 @@ class SummarizeContextTool:
         except Exception:
             logger.exception("summarize_context pin_changed emit failed")
 
-    def _repair_preserve_facts(
-        self, transcript: Any, missing: list[str], *, earlier: Any = None,
-    ) -> bool:
-        """Append a Preserved Facts appendix to the summary this call wrote so
-        the missing strings literally appear.
-
-        Returns True if an appendix was attached, False if this call wrote no
-        summary (the caller then persists the facts to the durable ledger).
-        ``earlier`` is the newest compaction entry from before the call. The
-        cheap scopes write no summary, and the newest entry is then that
-        earlier one. Its summary leads every request since it was written, so
-        the provider has it cached: amending it made the next request read only
-        the system prompt and tools and write the summary and all after it
-        again. In one GPT-6.2 session four prunes with preserve_facts each read
-        22,794 cached tokens where the summary's breakpoint was at about 37,700.
-
-        Pragmatic, deterministic, no extra LLM call: when the summarizer
-        paraphrases a fact the agent flagged as load-bearing, we just
-        tack the verbatim string onto the end of the summary inside a
-        clearly-labeled section. The summary now passes the substring
-        check on every subsequent read (including by the iterative-
-        path's PREVIOUS SUMMARY include) and the agent can still see
-        which strings needed repair via the tool result's
-        preserve_facts_missing field.
-        """
-        try:
-            target_entry = _latest_compaction(transcript)
-            if (
-                target_entry is None
-                or target_entry is earlier
-                or not target_entry.compaction_summary
-            ):
-                return False
-            appendix_lines = ["", "## Preserved Facts (auto-repaired)"]
-            for fact in missing:
-                appendix_lines.append(f"- {fact}")
-            target_entry.compaction_summary = (
-                target_entry.compaction_summary.rstrip()
-                + "\n"
-                + "\n".join(appendix_lines)
-                + "\n"
-            )
-            return True
-        except Exception:
-            logger.exception("preserve_facts repair failed")
-            return False
-
     def _dispatch(
         self,
         scope: str,
@@ -714,15 +630,13 @@ class SummarizeContextTool:
         transcript: Any,
         provider: Any,
         on_summarizer_call: Callable[[dict[str, Any]], None] | None = None,
+        preserve_facts: list[str] | None = None,
     ):
         """Execute the requested scope by invoking the compactor.
 
-        For most scopes we just call ``compactor.compact(transcript, provider)``
-        — the existing compactor already implements the iterative path
-        and the safe-split logic, so ``since_last_compaction`` and
-        ``all`` (and ``early`` at small-history) all reduce to the same
-        call. The fine-grained scopes (``tool_results_only``,
-        ``exploration_only``) live in their own helpers.
+        ``since_last_compaction``, ``all`` and ``early`` are one call: the
+        compactor picks the cut. The condensing scopes
+        (``tool_results_only``, ``exploration_only``) are in ``_condense``.
 
         ``on_summarizer_call`` is forwarded into ``compactor.compact``
         so the summarizer LLM call gets tagged in the dashboard as
@@ -742,21 +656,14 @@ class SummarizeContextTool:
                 working_memory_state = self._get_working_memory_state()
             except Exception:
                 working_memory_state = None
-        if scope in ("since_last_compaction", "all", "early"):
-            return compactor.compact(
-                transcript, provider, on_summarizer_call=on_summarizer_call,
-                ground_truth=ground_truth,
-                on_working_memory_upserts=self._on_working_memory_upserts,
-                working_memory_state=working_memory_state,
-            )
         if scope in _CHEAP_SCOPES:
             return self._condense(transcript, scope)
-        # Shouldn't be reached — scope was validated above.
         return compactor.compact(
             transcript, provider, on_summarizer_call=on_summarizer_call,
             ground_truth=ground_truth,
             on_working_memory_upserts=self._on_working_memory_upserts,
             working_memory_state=working_memory_state,
+            preserve_facts=preserve_facts,
         )
 
     def _save_original(self, text: str, tool_name: str | None) -> str | None:
@@ -870,25 +777,16 @@ def _condensed_parts(text: str, label: str, content: Any) -> tuple[str, str] | N
 
 def _prompt_cached(compactor: Any, transcript: Any) -> bool:
     """Whether the last request's prompt is still in the provider's cache and
-    this transcript continues it. The runner binds the compactor's
-    ``prompt_source`` (Runner.cached_prompt_prefix), which answers exactly
-    that so a summary can read the cached prompt."""
+    this transcript continues it, as the compactor's ``prompt_source`` (bound
+    by the runner) knows."""
     source = getattr(compactor, "prompt_source", None)
     if source is None:
         return False
     try:
-        return source(transcript) is not None
+        prompt = source(transcript)
+        return prompt is not None and prompt.cached
     except Exception:  # noqa: BLE001
         return False
-
-
-def _latest_compaction(transcript: Any) -> Any:
-    """The transcript's newest compaction entry, or None."""
-    try:
-        entries = transcript.entries
-    except Exception:  # noqa: BLE001
-        return None
-    return next((e for e in reversed(entries) if getattr(e, "is_compaction", False)), None)
 
 
 def _result_text(content: Any) -> str:

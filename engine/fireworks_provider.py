@@ -838,7 +838,12 @@ class FireworksProvider:
 
         for msg in messages:
             if msg.role == "system":
-                result.append({"role": "system", "content": content_blocks_to_text(msg.content)})
+                # A compaction's summary. The steps kept after it can start
+                # with the model's own, and chat templates want a user first.
+                result.append({
+                    "role": "user",
+                    "content": f"[System context]: {content_blocks_to_text(msg.content)}",
+                })
 
             elif msg.role == "user":
                 content = _content_blocks_to_openai(msg.content, vision=vision)

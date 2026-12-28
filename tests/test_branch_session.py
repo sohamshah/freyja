@@ -1107,7 +1107,8 @@ async def test_fork_at_a_message_a_restore_compaction_folded_in_is_cut_from_its_
     async def _initialize():
         sess.session = Session.create(system_prompt="t")
         sess.provider = SimpleNamespace(name="anthropic", model_id="claude-sonnet-5-5", context_window=200_000)
-        sess.runner = runner_module.AsyncAgentRunner(sess.provider, config=AgentConfig())
+        sess.runner = runner_module.AsyncAgentRunner(
+            sess.provider, config=AgentConfig(), compaction_strategy=SummaryCompaction())
         sess._bridge_loop = asyncio.get_running_loop()
 
     sess.initialize = _initialize

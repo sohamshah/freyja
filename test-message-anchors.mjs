@@ -187,6 +187,8 @@ await check('a Slack session shown from its transcript puts each message where i
     entry('u1', 'user', 1788996000.5),
     entry('a1', 'assistant', 1788996050.25),
     entry('t1', 'tool_result', 1788996057.99725),
+    // What the runtime carried over a compaction: for the model, not the chat.
+    { ...entry('note-1', 'user', 1788996057.99725), is_note: true },
     entry('u2', 'user', 1788996057.997675),
     entry('a2', 'assistant', 1788996070.1),
   ]

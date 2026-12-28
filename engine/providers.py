@@ -80,6 +80,29 @@ class ProviderResponse:
     thinking_blocks: list[ThinkingBlock | RedactedThinkingBlock] | None = None
     """Extended thinking blocks from the response, if any."""
 
+    compaction_block: dict[str, Any] | None = None
+    """The signed summary of a ``compact_messages`` call, as the API returned it."""
+
+
+@dataclass(frozen=True)
+class MediaLimits:
+    """What one request may carry. History is not edited to stay under these:
+    the runner compacts when it comes near them."""
+
+    images: int = 80
+    image_bytes: int = 12 * 1024 * 1024
+    """All images together, as base64."""
+    image_px: int = 8_000
+    """Per side. An image over it is resized before it is first sent."""
+    image_tokens: int | None = None
+    """The most one image is billed, where the provider has a lower cap than
+    Claude's (see engine.session.estimate_image_tokens)."""
+
+
+def media_limits(provider: Any) -> MediaLimits:
+    limits = getattr(provider, "media_limits", None)
+    return limits if isinstance(limits, MediaLimits) else MediaLimits()
+
 
 @dataclass
 class ToolCallResponse:

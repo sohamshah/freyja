@@ -131,20 +131,6 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
 # Context Pressure & Compaction
 # ============================================================================
 
-CONTEXT_PRESSURE_THRESHOLD = 0.40
-"""Fraction of EFFECTIVE context window (window minus reserved output) past
-which, while the prompt is not cached, old tool results are halved and old
-appshot text is removed (``AgentConfig.compaction_threshold``). Silent to the
-agent. Lowered from 0.80 to 0.25 as part of the cooperative early-trigger
-compaction architecture (see docs/COMPACTION-DECISION-DRAFT.md).
-
-Raised to 0.40 on 2026-11-06. Until fcb23f1 a turn's first check read the
-tokenizer's count, about 0.67 of the measured size, so halving effectively
-started near 37% measured; that commit made it 25% measured. Over 21 days of
-transcripts halving cut 2,587 results at a median pressure of 34-40%, about
-11 per pass, removing about 1.9M tokens: at most tens of dollars over three
-weeks. 0.40 puts it back near where it effectively started."""
-
 CONTEXT_COMPACTION_THRESHOLD = 0.70
 """Fraction of EFFECTIVE context window that triggers *runtime-driven*
 LLM compaction. This is the cooperative protocol's safety net — not its
@@ -178,8 +164,7 @@ call after stay under the step."""
 
 CONTEXT_AWARENESS_THRESHOLD = 0.25
 """Fraction at which we start appending per-observation token-usage
-tags so the agent has continuous pressure visibility. It was the same as
-CONTEXT_PRESSURE_THRESHOLD until halving moved to 0.40 (2026-11-06)."""
+tags so the agent has continuous pressure visibility."""
 
 CONTEXT_SOFT_SUGGEST_THRESHOLD = 0.40
 """Fraction at which the observation tag escalates from informational
@@ -197,29 +182,8 @@ compaction and forces it. Logged as 'fallback fired' for the training
 corpus — every fallback is a label for 'the agent missed the cue'.
 Kept in sync with CONTEXT_COMPACTION_THRESHOLD."""
 
-KEEP_RECENT_TOOL_RESULTS = 10
-"""Number of recent tool results preserved during pruning. Was 3 until
-2026-11-06, when halving cut about 11 results per pass (21 days of
-transcripts); see CONTEXT_PRESSURE_THRESHOLD."""
-
-MIN_TOOL_RESULT_CHARS_TO_HALVE = 2_000
-"""Halving leaves a tool result shorter than this whole. Of the 2,587 results
-halved in 21 days (median 1,200 characters), those of 2,000 characters or
-more were 54% of the cuts and 92% of the characters removed. The floor was
-MIN_CONTENT_LENGTH_FOR_TRUNCATION (500) until 2026-11-06."""
-
 KEEP_RECENT_COMPUTER_IMAGES = 4
 """Recent computer-use screenshots kept as image blocks in model history."""
-
-SCREENSHOT_PRUNE_BATCH = 8
-"""Older screenshots are dropped this many at a time, not one per step.
-
-Dropping an image rewrites history at that image, and the prompt cache cannot
-match past the rewrite: OpenAI resumes only at the end of an earlier request,
-so the next call re-reads everything after the first changed message at the
-cache-write rate. Pruning one image per new screenshot did that on every
-computer-use step. With a batch of 8, history stays fixed for 8 steps between
-prunes, and 4 to 12 screenshots are visible at any time."""
 
 MAX_REQUEST_IMAGES_SAFETY = 80
 """Soft request-level image ceiling; leaves provider headroom for attachments."""
@@ -243,20 +207,25 @@ SUMMARY_REQUEST_HEADROOM_TOKENS = 4_096
 """Room for the instruction a summary adds when it continues the session's
 prompt (see engine.compaction.PromptPrefix)."""
 
-KEEP_RECENT_MESSAGES = 10
-"""Messages kept verbatim during compaction (most recent N)."""
+MEDIA_COMPACTION_FRACTION = 0.9
+"""Compact when the history's images pass this part of what the provider takes
+in one request (count or bytes, see engine.providers.MediaLimits)."""
 
-MIN_MESSAGES_TO_COMPACT = 20
-"""Don't *auto-trigger* compaction if fewer than this many messages — but
-the manual compact path bypasses this in favor of a content-size check so
-that short-but-heavy conversations (e.g. a single huge image) are still
-recoverable. See ``compaction.MIN_TOKENS_TO_SUMMARIZE``."""
+KEEP_RECENT_TOKENS = 80_000
+"""The newest steps a compaction keeps as they are, in tokens, images counted.
+Was 10 messages until 2026-12-28, whatever they held: the agent then read again
+what it had just read (read_file calls in the 20 calls after a compaction went
+from 78 to 150)."""
+
+KEEP_RECENT_WINDOW_FRACTION = 0.2
+KEEP_RECENT_TRANSCRIPT_FRACTION = 0.25
+"""And never more than these parts of the model's window and of the transcript,
+so that a compaction frees most of the room."""
 
 MIN_TOKENS_TO_SUMMARIZE = 2_000
 """Minimum estimated tokens of *summarizable* content (messages NOT in
-the kept recent tail) before ``Compactor.compact()`` will run. Replaces
-the old strict ``len(messages) < MIN_MESSAGES_TO_COMPACT`` floor so heavy
-short sessions (one giant image, a few replies) can still be compacted."""
+the kept recent tail) before ``Compactor.compact()`` will run. Not a count of
+messages: a short session with one giant result can need a compaction too."""
 
 MAX_COMPACTION_ATTEMPTS = 3
 """How many times compaction can be retried in a single turn."""
@@ -349,6 +318,20 @@ STEERING_TAG_OPEN = "<agent-steering>"
 STEERING_TAG_CLOSE = "</agent-steering>"
 """Wrap injected steering messages so the API layer can identify and redact them."""
 
+RUNTIME_MESSAGE_OPENINGS: tuple[str, ...] = (
+    "[sub-agent memo",
+    "[message from agent",
+    "[background command memo",
+    "[system]",
+    "[monitor ",
+    "[Previous conversation summary",
+    "[This session began as a spoken",
+    STEERING_TAG_OPEN,
+)
+"""Openings of user-role messages the user did not write: a sub-agent's memo,
+another agent's message, a wake prompt ("[system] ..."), a monitor's event, a
+runtime nudge, and the summaries a session can be seeded with."""
+
 LOOP_DETECTION_EXEMPT_TOOLS: frozenset[str] = frozenset({
     # Computer-use / UI manipulation tools -- repeating the same action
     # with the same args is a NORMAL pattern for direct screen control.
@@ -394,8 +377,8 @@ ANTHROPIC_API_TIMEOUT = 300.0
 # memory) is dropped after this; Call A (the summary) must exist, so it gets
 # longer before the compaction is declared failed.
 WORKING_MEMORY_CALL_TIMEOUT_S = 90.0
-SUMMARY_CALL_TIMEOUT_S = 180.0
-"""Floor of the summary deadline. A long transcript needs more: on
+SUMMARY_CALL_TIMEOUT_S = 300.0
+"""Floor of the summary deadline. Summaries think at the session's own effort. A long transcript needs more: on
 2026-10-25 and 10-26 the summary of a 190k-token DM transcript (Opus 5.5,
 cold cache) answered about 235 s in, 10 s past the deadline, twice, so the
 compaction failed and the operator had waited four minutes for nothing.
@@ -403,7 +386,12 @@ compaction failed and the operator had waited four minutes for nothing.
 size: the floor, plus SUMMARY_CALL_TIMEOUT_PER_KTOKEN_S per 1,000 tokens
 summarized, capped at SUMMARY_CALL_TIMEOUT_MAX_S."""
 SUMMARY_CALL_TIMEOUT_PER_KTOKEN_S = 1.0
-SUMMARY_CALL_TIMEOUT_MAX_S = 600.0
+SUMMARY_CALL_TIMEOUT_MAX_S = 900.0
+
+SUMMARY_CHECK_TIMEOUT_S = 180.0
+"""For the second reading, which lists what the summary left out."""
+SUMMARY_CHECK_MIN_TOKENS = 20_000
+"""A smaller removed part is not read a second time."""
 
 DEFAULT_BASH_TIMEOUT = 120.0
 """Default timeout for bash command execution."""

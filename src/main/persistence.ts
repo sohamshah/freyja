@@ -919,6 +919,8 @@ function synthesizeSessionFromTranscript(id: string): PersistedSession | null {
       })
       continue
     }
+    // What a compaction carried over, written by the runtime for the model.
+    if (e?.is_note) continue
     const msg = e?.message
     // Branch, pin and delete resolve a message to the first entry stamped
     // at or after its createdAt. A turn queued behind another appends its

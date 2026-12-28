@@ -158,33 +158,6 @@ class SkillStore:
         self._by_name[updated.name.lower()] = updated
         return updated
 
-    def record_review_decision(
-        self,
-        *,
-        name: str,
-        skill_type: str,
-        action: str,
-        reason: str,
-    ) -> dict[str, Any]:
-        success_delta, failure_delta = _review_signal_delta(reason)
-        normalized_type = _normalize_skill_type(skill_type)
-        event = {
-            "event": "review",
-            "skill_id": _skill_id_for("", name, normalized_type),
-            "name": name,
-            "skill_type": normalized_type,
-            "action": action,
-            "reason": reason,
-            "success_delta": success_delta,
-            "failure_delta": failure_delta,
-            "at": int(time.time() * 1000),
-        }
-        self.usage_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.usage_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(event, ensure_ascii=False))
-            f.write("\n")
-        return event
-
     def build_prompt(self, query: str = "", *, limit: int = 12) -> str:
         return self.build_prompt_excluding(query, limit=limit)[0]
 
@@ -530,18 +503,6 @@ def _confidence_boost(confidence: str) -> int:
 def _usage_key(name: str, skill_type: str) -> str:
     digest = hashlib.sha1(f"{_normalize_skill_type(skill_type)}:{name}".encode("utf-8")).hexdigest()[:12]
     return f"skill_usage:{digest}"
-
-
-def _review_signal_delta(reason: str) -> tuple[float, float]:
-    return {
-        "actively_using": (1.0, 0.0),
-        "needed_soon": (0.0, 0.0),
-        "task_completed": (1.0, 0.0),
-        "never_relevant": (0.0, 1.0),
-        "superseded": (0.0, 0.3),
-        "low_value": (0.0, 0.0),
-        "causing_confusion": (0.0, 1.5),
-    }.get(reason, (0.0, 0.0))
 
 
 def _confidence_for(stats: dict[str, Any]) -> str:

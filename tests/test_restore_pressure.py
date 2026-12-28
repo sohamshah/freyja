@@ -69,7 +69,7 @@ def _restoring(monkeypatch, tmp_path, *, tokens: int):
     size = {"tokens": tokens}
     session.estimate_tokens = lambda: size["tokens"]
     provider = _Provider()
-    runner = AsyncAgentRunner(provider, config=AgentConfig())
+    runner = AsyncAgentRunner(provider, config=AgentConfig(), compaction_strategy=SummaryCompaction())
 
     async def _initialize():
         sess.session, sess.provider, sess.runner = session, provider, runner

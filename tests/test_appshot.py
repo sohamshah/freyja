@@ -409,26 +409,6 @@ def _texts(transcript):
     return out
 
 
-def test_old_appshot_text_is_removed_once_and_the_newest_two_are_kept():
-    from engine.session import COMPUTER_IMAGE_TOOL_NAMES
-
-    t = _transcript_with_appshots(5)
-    assert t.prune_old_appshot_text() == 3
-    texts = [x for x in _texts(t) if "<appshot" in x]
-    removed = [x for x in texts if 'text-status="removed"' in x]
-    kept = [x for x in texts if 'text-status="ok"' in x]
-    assert len(removed) == 3 and len(kept) == 2
-    assert all("was removed from history" in x and len(x) < 800 for x in removed)
-    # the newest two are the last two captured
-    assert "App3" in kept[0] and "App4" in kept[1]
-    # the question next to a removed block survives
-    assert any("what is this?" in x for x in removed)
-    assert t.prune_old_appshot_text() == 0, "a second pass changes nothing more"
-    assert _transcript_with_appshots(2).prune_old_appshot_text() == 0, "two or fewer are left alone"
-    # Appshot images leave with the screenshot pruning.
-    assert "appshot" in COMPUTER_IMAGE_TOOL_NAMES
-
-
 # ── the window image through the Electron capture proxy ───────────────────
 
 

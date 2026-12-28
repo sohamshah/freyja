@@ -142,13 +142,10 @@ async def test_a_sub_agent_logs_the_compactions_it_asks_for(monkeypatch, tmp_pat
         tool = runner.tool_registry.get("summarize_context")
         result = await tool.execute("sc1", {"scope": "tool_results_only", "reason": "done reading"})
         assert not result.is_error, result.content
-        # A summary scope's event carries an excerpt; the row has the summary
-        # whole, from the compaction entry the summary left in the transcript.
-        session.transcript.append_compaction("T" * 5_000, first_kept_id="", tokens_before=9)
         tool._emit_system_event({
             "type": "system_event", "subtype": "compaction_complete",
             "details": {"trigger": "agent_summarize_context", "scope": "all",
-                        "summary_excerpt": "T" * 240},
+                        "summary_excerpt": "T" * 240, "summary_text": "T" * 5_000},
         })
 
     await _run_child(monkeypatch, tmp_path, "sub_c_2", body)
@@ -170,7 +167,7 @@ async def test_a_sub_agents_own_summary_is_costed_and_reaches_the_telemetry_and_
 
     async def body(runner, session):
         for i in range(15):
-            session.transcript.append_message(Message(role="user", content=f"u{i} " + "x" * 2_000))
+            session.transcript.append_message(Message(role="user" if i % 2 == 0 else "assistant", content=f"u{i} " + "x" * 2_000))
         tool = runner.tool_registry.get("summarize_context")
         result = await tool.execute("sc1", {"scope": "all", "reason": "fold it"})
         assert not result.is_error, result.content
@@ -258,7 +255,7 @@ async def test_a_sub_agents_own_compaction_rows_carry_the_window_and_pressure(
 
     async def body(runner, session):
         for i in range(15):
-            session.transcript.append_message(Message(role="user", content=f"u{i} " + "x" * 2_000))
+            session.transcript.append_message(Message(role="user" if i % 2 == 0 else "assistant", content=f"u{i} " + "x" * 2_000))
         tool = runner.tool_registry.get("summarize_context")
         result = await tool.execute("sc1", {"scope": "all", "reason": "fold it"})
         assert not result.is_error, result.content

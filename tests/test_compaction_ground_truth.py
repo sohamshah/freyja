@@ -36,7 +36,7 @@ def _big_transcript(n: int = 24) -> TranscriptManager:
     tm = TranscriptManager()
     for i in range(n):
         role = "user" if i % 2 == 0 else "assistant"
-        tm.append_message(Message(role=role, content=f"message {i} " + ("lorem ipsum " * 40)))
+        tm.append_message(Message(role=role, content=f"message {i} " + ("lorem ipsum " * 80)))
     return tm
 
 

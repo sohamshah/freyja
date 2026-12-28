@@ -11,20 +11,17 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 from engine.constants import (
     KEEP_RECENT_COMPUTER_IMAGES,
-    KEEP_RECENT_TOOL_RESULTS,
     MAX_SESSION_EVENTS,
     MAX_REQUEST_IMAGES_SAFETY,
     MESSAGE_TOKEN_OVERHEAD,
-    MIN_TOOL_RESULT_CHARS_TO_HALVE,
 )
 from engine.tools import Tool
 from engine.types import (
@@ -55,27 +52,34 @@ COMPUTER_IMAGE_TOOL_NAMES: frozenset[str] = frozenset({
     "appshot",
 })
 
-# An appshot's text block, as written by bridge/appshot.py: the opening tag, a
-# body of one or more lines, the closing tag. `<` in the body is escaped, so the
-# first closing tag always ends the block.
-_APPSHOT_BLOCK_RE = re.compile(r"(<appshot\b[^>\n]*>)\n(.*?)\n</appshot>", re.DOTALL)
-_APPSHOT_STATUS_RE = re.compile(r'text-status="[^"]*"')
-# The newest appshots keep their text however old they are.
-KEEP_RECENT_APPSHOT_TEXTS = 2
-# Shorter bodies are not worth the history rewrite (and a removed body is shorter).
-MIN_APPSHOT_PRUNE_CHARS = 1500
-
-# The marker a halved tool result carries, before and after it named the file
-# holding the whole result.
-_HALVED_MARKER_RE = re.compile(r"\[Content truncated - [\d,]+ total chars, middle removed\.")
-# About what that marker adds, with the file's path.
-_HALVED_MARKER_ROOM = 300
+# How Claude bills an image: one token per 28x28 patch, after it is scaled down
+# to 2,576 px on the long edge and 4,784 patches. Within 7% of the API's count
+# on a chat full of images, and close to OpenAI's.
+_IMAGE_PATCH_PX = 28
+_IMAGE_LONG_EDGE_PX = 2576
+_IMAGE_MAX_TOKENS = 4_784
+_IMAGE_UNKNOWN_TOKENS = 1_600
 
 
-def estimate_message_tokens(message: Message) -> int:
+def _note_id(compaction: "TranscriptEntry") -> str:
+    return f"note-{compaction.id}"
+
+
+def estimate_image_tokens(image: ImageBlock, most: int | None = None) -> int:
+    """About what ``image`` adds to a request; ``most`` is the provider's cap."""
+    size = image.dimensions()
+    if size is None:
+        tokens = _IMAGE_UNKNOWN_TOKENS
+    else:
+        scale = min(1.0, _IMAGE_LONG_EDGE_PX / max(*size, 1))
+        across, down = (max(1, -(-int(side * scale) // _IMAGE_PATCH_PX)) for side in size)
+        tokens = min(across * down, _IMAGE_MAX_TOKENS)
+    return min(tokens, most) if most else tokens
+
+
+def estimate_message_tokens(message: Message, max_image_tokens: int | None = None) -> int:
     """The tokenizer's count of what ``message`` puts into a request: its text,
-    the name and arguments of each tool it calls, and its thinking. Images and
-    other media are not counted.
+    its images, the name and arguments of each tool it calls, and its thinking.
 
     Counting the text alone read about 60% of the size the API measured on a
     long Claude session and about 70% on a GPT session: tool calls (shell
@@ -88,7 +92,9 @@ def estimate_message_tokens(message: Message) -> int:
         tokens += count_tokens(content)
     elif isinstance(content, list):
         for block in content:
-            if hasattr(block, "text"):
+            if isinstance(block, ImageBlock):
+                tokens += estimate_image_tokens(block, max_image_tokens)
+            elif hasattr(block, "text"):
                 tokens += count_tokens(block.text)
     for call in message.tool_calls or ():
         try:
@@ -203,6 +209,22 @@ class TranscriptEntry:
     summarized. A renderer message stamped at or before it no longer has
     an entry of its own. None on summaries written before this existed."""
 
+    compaction_block: dict[str, Any] | None = None
+    """On a compaction entry: the summary as Claude's API wrote and signed it,
+    when it did. Claude reads this in place of ``compaction_summary``, and it
+    keeps the thinking in the steps after it valid."""
+
+    carried: dict[str, Any] | None = None
+    """On a compaction entry: what code carried over (see engine.carry)."""
+
+    note: str | None = None
+    """On a compaction entry: what was carried over, as text for the model. It
+    also gets an entry of its own (see TranscriptManager.place_note)."""
+
+    is_note: bool = False
+    """True on that entry: the runtime wrote it, so no view of the chat shows
+    it as the user's."""
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize for transcript persistence."""
         d: dict[str, Any] = {
@@ -224,6 +246,9 @@ class TranscriptEntry:
             d["compaction_excluded"] = True
         if self.summarized_through is not None:
             d["summarized_through"] = self.summarized_through
+        for name in ("compaction_block", "carried", "note", "is_note"):
+            if value := getattr(self, name):
+                d[name] = value
         return d
 
     @classmethod
@@ -243,6 +268,10 @@ class TranscriptEntry:
             parent_id=d.get("parent_id"),
             compaction_excluded=bool(d.get("compaction_excluded", False)),
             summarized_through=d.get("summarized_through"),
+            compaction_block=d.get("compaction_block"),
+            carried=d.get("carried"),
+            note=d.get("note"),
+            is_note=bool(d.get("is_note", False)),
         )
 
 
@@ -277,6 +306,9 @@ class TranscriptManager:
         self._max_entries = max_entries
         self._head_id: str | None = None
         self.on_append = on_append
+        self.max_image_tokens: int | None = None
+        """The most one image costs on the session's provider (the runner sets
+        it), for the size estimate."""
 
     @property
     def entries(self) -> list[TranscriptEntry]:
@@ -343,12 +375,17 @@ class TranscriptManager:
         first_kept_id: str,
         tokens_before: int,
         tokens_after: int | None = None,
+        *,
+        block: dict[str, Any] | None = None,
+        carried: dict[str, Any] | None = None,
+        note: str | None = None,
     ) -> str:
         """
         Record a compaction event and remove summarized entries.
 
         This replaces old entries (before first_kept_id) with a compaction
-        summary, keeping only recent entries.
+        summary, keeping only recent entries. ``note`` goes after the entries
+        kept (see ``place_note``).
         """
         keep_from_index = len(self._entries)
         if first_kept_id:
@@ -384,6 +421,9 @@ class TranscriptManager:
             tokens_after=tokens_after,
             parent_id=None,
             summarized_through=summarized_through,
+            compaction_block=block,
+            carried=carried,
+            note=note,
         )
 
         self._entries = [compaction_entry] + kept_entries
@@ -393,17 +433,68 @@ class TranscriptManager:
             f"Compaction complete: {tokens_before} -> {tokens_after} tokens, "
             f"{entries_removed} entries summarized, {len(kept_entries)} entries kept"
         )
+        self.place_note()
 
         return entry_id
+
+    def _unplaced_note(self) -> int | None:
+        """The index of the newest compaction entry, when its note has no
+        entry yet (or lost it: the user went back to a message before it)."""
+        for i in range(len(self._entries) - 1, -1, -1):
+            entry = self._entries[i]
+            if entry.is_compaction:
+                placed = any(e.id == _note_id(entry) for e in self._entries[i + 1:])
+                return None if placed or not entry.note else i
+        return None
+
+    def place_note(self) -> bool:
+        """Put the newest compaction's note after the model's last step, before
+        any user message that waits for a reply. True when it did.
+
+        Not while a tool call of that step has no result yet (the agent asked
+        for the compaction, and its result comes after it): the runner calls
+        this again before each request.
+        """
+        at = self._unplaced_note()
+        if at is None:
+            return False
+        spot = at + 1
+        open_calls: set[str] = set()
+        for i in range(at + 1, len(self._entries)):
+            message = self._entries[i].message
+            if message is None:
+                continue
+            if message.role == "assistant":
+                open_calls = {call.id for call in message.tool_calls or ()}
+                spot = i + 1
+            elif message.role == "tool_result":
+                open_calls.discard(message.tool_call_id or "")
+                spot = i + 1
+        if open_calls:
+            return False
+        before = self._entries[spot - 1]
+        self._entries.insert(spot, TranscriptEntry(
+            id=_note_id(self._entries[at]),
+            message=Message(role="user", content=self._entries[at].note or ""),
+            # Its neighbour's time: a message is found by its stamp, and the
+            # note must not come between a stamp and its message.
+            timestamp=before.timestamp,
+            parent_id=before.id,
+            is_note=True,
+        ))
+        self._head_id = self._entries[-1].id
+        return True
 
     def get_messages(self) -> list[Message]:
         """Get current transcript as a message list."""
         messages: list[Message] = []
         last_compaction_summary: str | None = None
+        block: dict[str, Any] | None = None
 
         for entry in self._entries:
             if entry.is_compaction:
                 last_compaction_summary = entry.compaction_summary
+                block = entry.compaction_block
             elif entry.message is not None:
                 if last_compaction_summary:
                     # Keep the exact "[Previous conversation summary]" prefix —
@@ -422,6 +513,7 @@ class TranscriptManager:
                                 "not someone else's notes)\n"
                                 f"{last_compaction_summary}"
                             ),
+                            compaction_block=block,
                         )
                     )
                     last_compaction_summary = None
@@ -451,207 +543,30 @@ class TranscriptManager:
         total_tokens = 0
         for entry in self._entries:
             if entry.message is not None:
-                total_tokens += estimate_message_tokens(entry.message)
+                total_tokens += estimate_message_tokens(entry.message, self.max_image_tokens)
             elif entry.compaction_summary:
                 total_tokens += count_tokens(entry.compaction_summary)
-
+        at = self._unplaced_note()
+        if at is not None:
+            total_tokens += count_tokens(self._entries[at].note or "")
         return total_tokens
-
-    def prune_old_tool_results(
-        self,
-        keep_recent: int = KEEP_RECENT_TOOL_RESULTS,
-        *,
-        save_original: Callable[[str, str | None], str | None],
-    ) -> int:
-        """
-        Halve old tool results to reduce context size.
-
-        Keeps the most recent tool results intact, halves older ones of
-        ``MIN_TOOL_RESULT_CHARS_TO_HALVE`` characters or more. Each result's
-        whole text first goes to ``save_original(text, tool_name)``, which
-        returns the file it wrote, and the marker in the halved text names
-        that file. A result whose text could not be saved stays whole.
-        """
-        min_content_length = MIN_TOOL_RESULT_CHARS_TO_HALVE
-
-        tool_name_by_id: dict[str, str] = {}
-        tool_result_indices = []
-        for i, entry in enumerate(self._entries):
-            if entry.message is None:
-                continue
-            for call in entry.message.tool_calls or []:
-                tool_name_by_id[call.id] = call.name
-            if entry.message.role == "tool_result":
-                tool_result_indices.append(i)
-
-        if len(tool_result_indices) <= keep_recent:
-            return 0
-
-        indices_to_prune = tool_result_indices[:-keep_recent]
-        pruned_count = 0
-
-        for idx in indices_to_prune:
-            entry = self._entries[idx]
-            if entry.message is None:
-                continue
-
-            content = entry.message.content
-            if not isinstance(content, str):
-                continue
-
-            # Halve each result once. The marker sits between the kept head and
-            # tail, so testing for it at the end never matched, and every call
-            # halved the old results again (6,000 → 2,931 → 1,476 → 786 chars),
-            # rewriting history from the oldest one each time.
-            if _HALVED_MARKER_RE.search(content):
-                continue
-            if len(content) < min_content_length:
-                continue
-
-            half_point = len(content) // 2
-            head_chars = int(half_point * 0.7)
-            tail_chars = int(half_point * 0.25)
-
-            head = content[:head_chars]
-            last_newline = head.rfind("\n")
-            if last_newline > head_chars * 0.7:
-                head = head[:last_newline]
-
-            tail = content[-tail_chars:]
-            first_newline = tail.find("\n")
-            if first_newline > 0 and first_newline < tail_chars * 0.3:
-                tail = tail[first_newline + 1 :]
-
-            # A result that would lose fewer characters than the marker adds
-            # stays whole: halving it would not shorten it.
-            if len(content) - len(head) - len(tail) <= _HALVED_MARKER_ROOM:
-                continue
-            saved = save_original(
-                content, tool_name_by_id.get(entry.message.tool_call_id or "")
-            )
-            if not saved:
-                continue
-
-            truncated = (
-                head + f"\n\n[Content truncated - {len(content):,} total chars, middle removed. "
-                f"Full output saved to: {saved} (read the removed part from that file, "
-                "e.g. with grep or sed)]\n\n" + tail
-            )
-
-            entry.message.content = truncated
-            pruned_count += 1
-
-        if pruned_count > 0:
-            logger.info(f"Halved {pruned_count} old tool results")
-
-        return pruned_count
-
-    def prune_old_appshot_text(
-        self,
-        keep_recent: int = KEEP_RECENT_APPSHOT_TEXTS,
-        min_chars: int = MIN_APPSHOT_PRUNE_CHARS,
-    ) -> int:
-        """
-        Replace the text of old appshots with a short note.
-
-        An appshot is a window's text, often tens of thousands of characters,
-        and it describes a screen that has changed since. The newest
-        ``keep_recent`` keep their text. Older ones keep their opening tag
-        (app, window title, time) and the image reference stays in its message,
-        so the model still knows what was captured and can capture again.
-
-        Like halving old tool results, this rewrites history, so the runner
-        calls it only under context pressure.
-        """
-        holders: list[tuple[Any, str]] = []  # (container, kind): kind "msg" or "block"
-        for entry in self._entries:
-            msg = entry.message
-            if msg is None:
-                continue
-            if isinstance(msg.content, str):
-                if "<appshot" in msg.content:
-                    holders.append((msg, "msg"))
-                continue
-            for block in msg.content:
-                if isinstance(block, TextBlock) and "<appshot" in block.text:
-                    holders.append((block, "block"))
-                elif isinstance(block, ToolResultBlock) and not isinstance(block.content, str):
-                    holders.extend(
-                        (b, "block")
-                        for b in block.content
-                        if isinstance(b, TextBlock) and "<appshot" in b.text
-                    )
-
-        def text_of(holder: tuple[Any, str]) -> str:
-            obj, kind = holder
-            return obj.content if kind == "msg" else obj.text
-
-        counts = [len(_APPSHOT_BLOCK_RE.findall(text_of(h))) for h in holders]
-        total = sum(counts)
-        stale = max(0, total - max(0, int(keep_recent)))
-        if stale == 0:
-            return 0
-
-        pruned = 0
-        seen = 0
-        for holder, count in zip(holders, counts):
-            if seen >= stale:
-                break
-            first_index = seen
-            seen += count
-            text = text_of(holder)
-
-            def replace(match: re.Match[str]) -> str:
-                nonlocal pruned, first_index
-                index = first_index
-                first_index += 1
-                body = match.group(2)
-                if index >= stale or len(body) < min_chars:
-                    return match.group(0)
-                pruned += 1
-                head = _APPSHOT_STATUS_RE.sub('text-status="removed"', match.group(1))
-                return (
-                    f"{head}\n[The text of this appshot ({len(body):,} characters) was removed "
-                    "from history to save context. Capture the window again for its current "
-                    "content.]\n</appshot>"
-                )
-
-            new_text = _APPSHOT_BLOCK_RE.sub(replace, text)
-            if new_text != text:
-                obj, kind = holder
-                if kind == "msg":
-                    obj.content = new_text
-                else:
-                    obj.text = new_text
-
-        if pruned > 0:
-            logger.info("Removed the text of %d old appshot(s)", pruned)
-        return pruned
 
     def prune_old_tool_result_images(
         self,
         keep_recent: int = KEEP_RECENT_COMPUTER_IMAGES,
         hard_limit: int = MAX_REQUEST_IMAGES_SAFETY,
-        batch: int = 0,
     ) -> ImagePruneResult:
         """
-        Remove old computer-use screenshots from model history.
+        Remove all but the newest ``keep_recent`` computer-use screenshots from
+        model history, once it holds more than ``hard_limit`` images.
 
-        Computer-control tools can capture hundreds of frames in a long
-        session. The UI and frame dump still retain those observations, but
-        provider requests should only carry the latest few images. Older
-        image blocks are replaced by a text marker inside the same tool_result
-        message so tool-use/result adjacency stays valid.
-
-        ``batch`` lets screenshots pile up to ``keep_recent + batch`` before
-        anything is dropped, then drops back to ``keep_recent`` in one pass.
-        Each prune rewrites history, so fewer, larger prunes keep the prompt
-        cache warm (see ``SCREENSHOT_PRUNE_BATCH``). The hard limit still
-        applies on every call.
+        For a request the provider refused, or would refuse, for its images. It
+        rewrites history, so it is not a way to save tokens: a compaction is.
+        Each one is replaced by a text marker inside the same tool_result
+        message, so tool-use/result adjacency stays valid.
         """
         keep_recent = max(0, int(keep_recent))
         hard_limit = max(1, int(hard_limit))
-        batch = max(0, int(batch))
 
         tool_name_by_id: dict[str, str] = {}
         for entry in self._entries:
@@ -693,9 +608,8 @@ class TranscriptManager:
         non_prunable_images = images_before - tool_images_before
         allowed_by_hard_limit = max(0, hard_limit - non_prunable_images)
         actual_keep = min(keep_recent, allowed_by_hard_limit, tool_images_before)
-        prune_above = min(keep_recent + batch, allowed_by_hard_limit)
 
-        if tool_images_before <= prune_above and images_before <= hard_limit:
+        if tool_images_before <= allowed_by_hard_limit and images_before <= hard_limit:
             return ImagePruneResult(
                 images_before=images_before,
                 images_after=images_before,
@@ -1093,13 +1007,6 @@ class TranscriptManager:
                 max_dim, result.resized, result.omitted, result.image_count,
             )
         return result
-
-    def fit_images_for_request(self) -> ImageFitResult:
-        """Shrink history images to the per-side cap the provider enforces for
-        a request carrying this many images (2000px past 20 images)."""
-        from engine.image_fit import request_image_dim_limit
-
-        return self.fit_images_to_dim(request_image_dim_limit(self.count_images()))
 
     def omit_images(self, note: str) -> int:
         """Swap every image in history for a text marker carrying ``note``.

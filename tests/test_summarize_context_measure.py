@@ -60,7 +60,7 @@ def _bridge_session(tmp_path, *, tool_results: bool = False):
     sess._append_compaction_log = lambda _row: None
     transcript = TranscriptManager()
     for i in range(15):
-        transcript.append_message(Message(role="user", content=f"u{i} " + "x" * 2_000))
+        transcript.append_message(Message(role="user" if i % 2 == 0 else "assistant", content=f"u{i} " + "x" * 2_000))
         if tool_results:
             transcript.append_message(Message(role="tool", content="line of output\n" * 300,
                                               tool_call_id=f"c{i}"))

@@ -37,6 +37,7 @@ from engine.providers import (
     AuthenticationError,
     BillingError,
     ContextOverflowError,
+    MediaLimits,
     ModelNotFoundError,
     ProviderError,
     ProviderResponse,
@@ -398,6 +399,14 @@ class OpenAIProvider:
             The model ID (e.g., "gpt-5.4", "gpt-6.1-sol-ultrafast").
         """
         return self._config.model
+
+    @property
+    def media_limits(self) -> MediaLimits:
+        """1,500 images and 512 MB per request on OpenAI's own API. Another
+        server behind ``base_url`` gets the default."""
+        if self._config.base_url:
+            return MediaLimits()
+        return MediaLimits(images=1_500, image_bytes=200 * 1024 * 1024)
 
     @property
     def context_window(self) -> int:

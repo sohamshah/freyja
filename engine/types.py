@@ -15,7 +15,6 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from engine.constants import CONTEXT_PRESSURE_THRESHOLD
 
 # ============================================================================
 # Failover Reason
@@ -78,6 +77,18 @@ class ImageBlock:
 
     media_type: str = "image/png"
     """MIME type: image/png, image/jpeg, image/gif, or image/webp."""
+
+    def dimensions(self) -> tuple[int, int] | None:
+        """``(width, height)``, or None for a URL or data that can't be read.
+        Kept until ``data`` changes: the runner asks on every request."""
+        if self.source_type != "base64" or not self.data:
+            return None
+        known = self.__dict__.get("_dimensions")
+        if known is None or known[0] is not self.data:
+            from engine.image_fit import image_size
+
+            known = self.__dict__["_dimensions"] = (self.data, image_size(self.data))
+        return known[1]
 
     @classmethod
     def from_base64(cls, data: str, media_type: str = "image/png") -> "ImageBlock":
@@ -856,6 +867,9 @@ class Message:
     """Cache read tokens from the LLM API response (assistant only)."""
     cache_write_tokens: int = 0
     """Cache write tokens from the LLM API response (assistant only)."""
+    compaction_block: dict[str, Any] | None = None
+    """On the message that holds a compaction's summary: the summary as Claude's
+    API wrote and signed it. Claude gets this block in place of the text."""
 
     def get_text(self) -> str:
         """Extract text content from message."""
@@ -1106,13 +1120,6 @@ class AgentConfig:
     # Cooldown settings
     default_cooldown_seconds: float = 60.0
     probe_interval_seconds: float = 30.0
-
-    # Compaction settings
-    compaction_threshold: float = CONTEXT_PRESSURE_THRESHOLD
-    """Fraction of effective context window that triggers cheap pruning
-    (tool-result halving) on a cold cache: 0.40, see
-    CONTEXT_PRESSURE_THRESHOLD. The companion CONTEXT_COMPACTION_THRESHOLD
-    (0.70) triggers the LLM summary path."""
 
     # Token limits
     max_tokens_per_turn: int = 50000

@@ -106,7 +106,8 @@ async def test_a_restore_compactions_summary_call_counts(monkeypatch, tmp_path):
     async def _initialize():
         sess.session = session
         sess.provider = SimpleNamespace(name="anthropic", model_id="claude-sonnet-5-5", context_window=200_000)
-        sess.runner = runner_module.AsyncAgentRunner(sess.provider, config=AgentConfig())
+        sess.runner = runner_module.AsyncAgentRunner(
+            sess.provider, config=AgentConfig(), compaction_strategy=SummaryCompaction())
         sess._bridge_loop = asyncio.get_running_loop()
 
     sess.initialize = _initialize

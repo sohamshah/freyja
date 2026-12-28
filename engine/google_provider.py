@@ -38,6 +38,7 @@ from engine.providers import (
     AuthenticationError,
     BillingError,
     ContextOverflowError,
+    MediaLimits,
     ModelNotFoundError,
     ProviderError,
     ProviderResponse,
@@ -222,6 +223,13 @@ class GoogleProvider:
     @property
     def context_window(self) -> int:
         return self._config.context_window
+
+    @property
+    def media_limits(self) -> MediaLimits:
+        """https://ai.google.dev/gemini-api/docs/image-understanding: 3,600
+        images, but 20 MB for a whole request with images inline, as here.
+        1,120 tokens per image at the default resolution."""
+        return MediaLimits(images=3_000, image_tokens=1_120)
 
     def complete(
         self,
@@ -708,9 +716,14 @@ class GoogleProvider:
 
         for msg in messages:
             if msg.role == "system":
-                # System prompts are passed via system_instruction on the
-                # config — drop any inline system messages here. The runner
-                # already extracts the system prompt separately.
+                # The system prompt goes in the config. An inline one is a
+                # compaction's summary, which Gemini takes as a user turn.
+                # Until 2026-12-28 it was dropped here: after a compaction a
+                # Gemini session had no trace of anything summarized.
+                contents.append(gtypes.Content(
+                    role="user",
+                    parts=[gtypes.Part(text=f"[System context]: {msg.get_text()}")],
+                ))
                 continue
 
             if msg.role == "user":

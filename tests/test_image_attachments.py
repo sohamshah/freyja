@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from bridge.freyja_bridge import _build_user_message_with_attachments, _thinking_config_for_model
@@ -416,77 +418,36 @@ def test_iterative_compaction_extends_previous_summary() -> None:
     assert "PREVIOUS SUMMARY:" in p2.prompts[0]
 
 
-def test_pinned_entry_excluded_from_compaction() -> None:
-    """A pinned (compaction_excluded=True) entry must stay in the kept tail. The compactor pulls split_point back to before the earliest pin, even when that means summarizing nothing — F1 from the doc."""
+def _reply(text: str):
+    class _Provider:
+        model_id = "fake"
+
+        def complete(self, *args, **kwargs):
+            return SimpleNamespace(content=f"<summary>{text}</summary>", tool_calls=[], usage=None)
+
+    return _Provider()
+
+
+def test_a_pinned_message_stays_word_for_word_through_two_compactions() -> None:
+    """Also the first message after an earlier compaction: the summary injected
+    before it once shifted the count, and a pin there blocked every compaction."""
     from engine.compaction import SummaryCompaction
     from engine.session import TranscriptManager
 
     tm = TranscriptManager()
-    # 30 messages so split_point would naturally be ~20.
-    for i in range(30):
-        if i % 2 == 0:
-            tm.append_message(Message(role="user", content=f"u{i} " + "x" * 1000))
-        else:
-            tm.append_message(Message(role="assistant", content=f"a{i} " + "y" * 1000))
+    for i in range(12):
+        tm.append_message(Message(role="user" if i % 2 == 0 else "assistant", content=f"m{i} " + "zip " * 1_500))
+    tm.set_entry_pinned(tm.entries[4].id, True)
+    assert SummaryCompaction().compact(tm, _reply("first")).success
+    assert [m.get_text()[:3] for m in tm.get_messages()[1:9]] == [f"m{i} "[:3] for i in range(4, 12)]
 
-    # Pin entry at message index 2 — well inside the to_summarize range.
-    target = tm.entries[2]
-    tm.set_entry_pinned(target.id, True)
-    assert target.compaction_excluded is True
-
-    compactor = SummaryCompaction()
-    # split_point should fold back to index 2, leaving messages 0,1 in
-    # the to_summarize range (or skipping entirely if that's empty after
-    # safe-split walks). Either way the pinned entry must NOT land in
-    # to_summarize.
-    messages = tm.get_messages()
-    split_point = len(messages) - compactor.keep_recent
-    split_point = compactor._find_safe_split(messages, split_point)  # noqa: SLF001
-    split_point = compactor._honor_pins(tm, split_point)  # noqa: SLF001
-    assert split_point <= 2, (
-        f"expected split_point ≤ pin index (2), got {split_point}"
-    )
-
-
-def test_honor_pins_after_prior_compaction_no_off_by_one() -> None:
-    """After a prior compaction, get_messages injects a sys_summary pseudo-message at messages[0]. The pin walker must account for it, else any pin near the start blocks compaction entirely (Gap D)."""
-    from engine.compaction import SummaryCompaction
-    from engine.session import TranscriptManager
-
-    tm = TranscriptManager()
-    # Build a transcript: 5 messages, then a compaction-summary entry,
-    # then 25 more messages. Pin the FIRST message after the compaction.
-    for i in range(5):
-        tm.append_message(Message(role="user", content=f"early u{i} " + "x" * 800))
-    tm.append_compaction(
-        summary="prior summary covering the first five user turns",
-        first_kept_id="",
-        tokens_before=10_000,
-    )
-    # The append_compaction with empty first_kept_id wipes everything
-    # — but post-call, the transcript has just the compaction entry.
-    # Re-add 25 messages.
-    for i in range(25):
-        tm.append_message(Message(role="user", content=f"new u{i} " + "y" * 800))
-
-    # Pin the FIRST real message after the compaction (most-likely
-    # bug-trigger case).
-    target_entry = next(e for e in tm.entries if e.message is not None)
-    tm.set_entry_pinned(target_entry.id, True)
-
-    compactor = SummaryCompaction()
-    messages = tm.get_messages()
-    # messages[0] = sys_summary inject, messages[1] = the pinned entry
-    assert messages[0].role == "system"
-    split_point = len(messages) - compactor.keep_recent
-    split_point = compactor._find_safe_split(messages, split_point)  # noqa: SLF001
-    pinned_split = compactor._honor_pins(tm, split_point)  # noqa: SLF001
-    # With the fix, pinned_split == 1 (the pin is at messages[1]).
-    # Without the fix it would be 0 (the bug).
-    assert pinned_split == 1, (
-        f"expected pinned_split=1 (pin at messages[1] after sys_summary inject), "
-        f"got {pinned_split}"
-    )
+    # The pin is now the first message after a summary: nothing new to remove.
+    second = SummaryCompaction().compact(tm, _reply("second"))
+    assert not second.success and "Nothing" in second.error
+    tm.set_entry_pinned(tm.entries[1].id, False)
+    tm.set_entry_pinned(tm.entries[5].id, True)
+    assert SummaryCompaction().compact(tm, _reply("third")).success
+    assert tm.get_messages()[1].get_text().startswith("m8 ")
 
 
 def test_iterative_path_strips_sys_summary_inject_from_to_summarize() -> None:
@@ -505,7 +466,7 @@ def test_iterative_path_strips_sys_summary_inject_from_to_summarize() -> None:
     )
     # Add fresh content to summarize.
     for i in range(15):
-        tm.append_message(Message(role="user", content=f"fresh {i} " + "zip " * 1_000))
+        tm.append_message(Message(role="user" if i % 2 == 0 else "assistant", content=f"fresh {i} " + "zip " * 1_000))
 
     compactor = SummaryCompaction()
 
@@ -560,15 +521,15 @@ def test_session_on_message_appended_callback_fires_for_every_message() -> None:
     assert seen[2].content == "after compaction"
 
 
-async def test_preserve_facts_auto_repair_appends_missing() -> None:
-    """If the summarizer paraphrases a preserve_facts entry, the tool auto-appends a Preserved Facts section to the just-written summary so the verbatim string is literally present (Gap E)."""
+async def test_preserve_facts_are_kept_word_for_word_over_later_compactions() -> None:
+    """Whatever the summary says, the note after it holds each fact exactly."""
     from bridge.tools.summarize_context_tool import SummarizeContextTool
     from engine.compaction import SummaryCompaction
     from engine.session import Session, TranscriptManager
 
     tm = TranscriptManager()
     for i in range(15):
-        tm.append_message(Message(role="user", content=f"u{i} " + "x" * 2_000))
+        tm.append_message(Message(role="user" if i % 2 == 0 else "assistant", content=f"u{i} " + "x" * 2_000))
 
     class _SuperficialProvider:
         model_id = "fake"
@@ -591,20 +552,17 @@ async def test_preserve_facts_auto_repair_appends_missing() -> None:
         get_current_pressure_pct=None,
     )
 
-    secret = "api_key=SECRET_TOKEN_DEADBEEF"
-    result = await tool.execute("call-1", {
-        "scope": "all",
-        "preserve_facts": [secret],
-        "reason": "testing preserve_facts repair",
-    })
-    # Tool result reports the auto-repair.
-    assert not result.is_error
-    assert "preserve_facts_missing" in result.content
-    # The summary in the transcript now contains the verbatim string.
-    last_compaction = next(
-        e for e in reversed(tm.entries) if e.is_compaction
-    )
-    assert secret in last_compaction.compaction_summary
+    fact = "the build number is 48213-rc7"
+    result = await tool.execute("call-1", {"scope": "all", "preserve_facts": [fact]})
+    assert not result.is_error, result.content
+    tm.place_note()
+    assert any(fact in m.get_text() for m in tm.get_messages())
+
+    for i in range(12):
+        tm.append_message(Message(role="user" if i % 2 == 0 else "assistant", content=f"v{i} " + "x" * 4_000))
+    assert not (await tool.execute("call-2", {"scope": "all"})).is_error
+    tm.place_note()
+    assert sum(fact in m.get_text() for m in tm.get_messages()) == 1
 
 
 @pytest.mark.parametrize(
@@ -680,7 +638,7 @@ async def test_summarize_context_emits_start_and_complete_with_the_full_summary(
 
     tm = TranscriptManager()
     for i in range(15):
-        tm.append_message(Message(role="user", content=f"u{i} " + "x" * 2_000))
+        tm.append_message(Message(role="user" if i % 2 == 0 else "assistant", content=f"u{i} " + "x" * 2_000))
 
     long_summary = "<summary>" + ("A" * 1_500) + " UNIQUE_TAIL_MARKER_77 </summary>"
 
@@ -818,7 +776,7 @@ def test_compaction_result_carries_summary_tokens_and_summarizer_stats() -> None
 
     tm = TranscriptManager()
     for i in range(15):
-        tm.append_message(Message(role="user", content=f"u{i} " + "x" * 2_000))
+        tm.append_message(Message(role="user" if i % 2 == 0 else "assistant", content=f"u{i} " + "x" * 2_000))
 
     class _StubResponse:
         def __init__(self, text: str, in_tok: int, out_tok: int):

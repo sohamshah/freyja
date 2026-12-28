@@ -1703,20 +1703,10 @@ Parameters:
             subtype = event.get("subtype")
             if subtype not in COMPACTION_LOG_SUBTYPES:
                 return
-            summary_text = None
-            if subtype == "compaction_complete":
-                summary_text = next(
-                    (
-                        e.compaction_summary
-                        for e in reversed(session.transcript.entries)
-                        if e.is_compaction and e.compaction_summary
-                    ),
-                    None,
-                )
             append_subagent_compaction(
                 record.id, model=child_model, subtype=subtype,
                 details=event.get("details") or {},
-                default_trigger="agent_summarize_context", summary_text=summary_text,
+                default_trigger="agent_summarize_context",
                 agent_type=agent_type.name, parent_session_id=self._spec.parent_session_id,
                 turn_id=f"{record.id}-t{turn_counter['n']}",
             )
@@ -1855,7 +1845,7 @@ Parameters:
         # session/runner. The runner doesn't exist yet at this point,
         # so SummarizeContextTool uses a small holder dict that gets
         # populated below.
-        from bridge.tools.recall_tool import RecallTool
+        from bridge.tools.recall_tool import RECALL_HINT, RecallTool
         from bridge.tools.session_memory_tool import SessionMemoryTool
         from bridge.tools.summarize_context_tool import SummarizeContextTool
 
@@ -2065,7 +2055,7 @@ Parameters:
             try:
                 lines = [
                     f"- {r.get('summary')}"
-                    for r in _child_led.effects(creator_id=record.id)[:40]
+                    for r in _child_led.effects_to_carry(record.id)
                     if r.get("summary")
                 ]
                 lines += [
@@ -2078,7 +2068,9 @@ Parameters:
 
         runner = AsyncAgentRunner(
             provider=provider,
-            compaction_strategy=SummaryCompaction(),
+            compaction_strategy=SummaryCompaction(
+                archive_hint=RECALL_HINT if child_registry.get("recall") else None,
+            ),
             tool_registry=child_registry,
             on_stream=on_stream,
             on_system_event=on_system_event,

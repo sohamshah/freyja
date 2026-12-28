@@ -36,6 +36,7 @@ from engine.providers import (
     FastModeUnavailableError,
     ImageDimensionsTooLargeError,
     ImagePayloadTooLargeError,
+    MediaLimits,
     ModelNotFoundError,
     ProviderError,
     ProviderResponse,
@@ -122,6 +123,32 @@ ADAPTIVE_THINKING_MODELS = {
 BETWEEN_TOOLS_THINKING_MODELS = {
     "claude-sonnet-5-5",
 }
+# Models whose API writes a summary on request (beta). It reads the thinking in
+# the messages it summarizes, and the thinking in the messages kept after it
+# stays valid. After a summary of our own the API drops that thinking (probed on
+# Opus 5.6: five blocks kept against five dropped, for the same text).
+COMPACTION_MODELS = {
+    "claude-fable-5-2",
+    "claude-fable-5-1",
+    "claude-fable-5",
+    "claude-opus-5-6",
+    "claude-opus-5-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-sonnet-5-6",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5",
+    "claude-sonnet-4-6",
+    "claude-haiku-5-5",
+}
+COMPACTION_BETA = "compact-2026-09-04"
+COMPACTION_INSTRUCTIONS_MAX_CHARS = 16_384
+# Summary room. A summary that hits the limit comes back empty, and thinking
+# counts toward it: Anthropic asks for 64,000 at the two highest efforts.
+_COMPACTION_MAX_TOKENS = 32_000
+_COMPACTION_MAX_TOKENS_HIGH = 64_000
+
 # Haiku 4.5 sat in the adaptive set until 2026-11-17 and answered every
 # thinking-on request with 400 "adaptive thinking is not supported on this
 # model" (probed); it takes the budget shape and no effort.
@@ -150,7 +177,7 @@ ALWAYS_THINKING_MODELS = {
 # produced them on EVERY account. A block replayed after any edit to
 # `system`, `tools` or an earlier message is a 400 ("The block is bound to a
 # different conversation"), and resending the same body fails the same way.
-# Freyja edits history on purpose (compaction, halving, retries), so these
+# Freyja edits history on purpose (compaction, condensed results, retries), so these
 # requests ask the API to drop the stale blocks instead:
 # `thinking.block_binding.prefix_mismatch_behavior = "drop_block"` under the
 # THINKING_BINDING_BETA header. Probed 2026-11-17 on Fable 5.2: an edited
@@ -319,6 +346,9 @@ SERVER_FALLBACK_BETA = "server-side-fallback-2026-06-01"
 # target lacks). Requests for that model go without the fallback from then
 # on, so a changed allow-list costs one failed call, not every turn.
 _REFUSED_FALLBACKS: dict[tuple[str, str], str] = {}
+
+# Signatures of summaries the API wrote and later refused. Those go as text.
+_REFUSED_COMPACTION_BLOCKS: set[str] = set()
 
 
 def _add_beta(request_kwargs: dict[str, Any], beta: str) -> None:
@@ -555,6 +585,108 @@ class AnthropicProvider:
         """Close the async client to release resources."""
         if hasattr(self, "_async_client") and self._async_client:
             await self._async_client.close()
+
+    @property
+    def media_limits(self) -> MediaLimits:
+        """https://platform.claude.com/docs/en/build-with-claude/vision#request-limits
+        600 images at a 1M window, 128 MB per request, and 3,000 px per side
+        past 20 images. The model sees 2,576 px at most, so 3,000 px from the
+        first image on loses nothing and never rewrites an image already sent."""
+        return MediaLimits(
+            images=600 if self.context_window >= 1_000_000 else 100,
+            image_bytes=100 * 1024 * 1024,
+            image_px=MANY_IMAGE_MAX_DIM,
+        )
+
+    @property
+    def writes_summaries(self) -> bool:
+        """Whether ``compact_messages`` works on this model."""
+        return self._model in COMPACTION_MODELS
+
+    def compact_messages(
+        self,
+        messages: list[Message],
+        *,
+        instructions: str,
+        tools: list[ToolDefinition] | None = None,
+        system_prompt: str | None = None,
+        thinking: ThinkingConfig | None = None,
+        timeout: float = 600.0,
+    ) -> ProviderResponse:
+        """Have the API summarize ``messages`` (synchronous).
+
+        The response's ``compaction_block`` takes their place at the start of
+        every later request. Send the start of the conversation up to a reply,
+        with the conversation's own tools, system prompt and thinking: that is
+        a request already sent, so the prompt cache has it, and the messages
+        after it keep their thinking. No block comes back when the model
+        declined or ran out of room (see ``stop_reason``).
+        """
+        request_kwargs = self._build_request(
+            messages, tools=tools, system_prompt=system_prompt, thinking=thinking,
+        )
+        effort = (request_kwargs.get("output_config") or {}).get("effort")
+        request_kwargs["max_tokens"] = (
+            _COMPACTION_MAX_TOKENS_HIGH if effort in ("xhigh", "max") else _COMPACTION_MAX_TOKENS
+        )
+        request_kwargs["extra_body"] = {
+            **(request_kwargs.get("extra_body") or {}),
+            "compaction": {
+                "type": "summarize",
+                "instructions": instructions[:COMPACTION_INSTRUCTIONS_MAX_CHARS],
+            },
+        }
+        _add_beta(request_kwargs, COMPACTION_BETA)
+        self._log_request(request_kwargs, "compact_messages")
+        # Streamed, because a long one outlives an idle connection. The events
+        # are read as JSON, not through the SDK's types: a block sent back with
+        # a field the API did not return is refused.
+        body: dict[str, Any] = {"content": [], "usage": {}}
+        try:
+            with self._client.messages.with_streaming_response.create(
+                **request_kwargs, stream=True, timeout=timeout,
+            ) as raw:
+                for line in raw.iter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    event = json.loads(line[5:])
+                    kind = event.get("type")
+                    if kind == "message_start":
+                        body["model"] = (event.get("message") or {}).get("model")
+                    elif kind == "content_block_start":
+                        body["content"].append(event.get("content_block") or {})
+                    elif kind == "message_delta":
+                        body.update(event.get("delta") or {})
+                        body["usage"].update(event.get("usage") or {})
+                    elif kind == "error":
+                        detail = event.get("error") or {}
+                        raise ProviderError(
+                            str(detail.get("message") or detail), code=detail.get("type"),
+                            retryable=True,
+                        )
+        except AnthropicAuthError as e:
+            raise AuthenticationError(str(e)) from e
+        except APIStatusError as e:
+            raise self._request_error(e, request_kwargs) from e
+        except APIError as e:
+            raise ProviderError(str(e), retryable=True) from e
+        usage = APIUsage()
+        for call in (body.get("usage") or {}).get("iterations") or []:
+            usage.input_tokens += call.get("input_tokens") or 0
+            usage.output_tokens += call.get("output_tokens") or 0
+            usage.cache_read_tokens += call.get("cache_read_input_tokens") or 0
+            usage.cache_write_tokens += call.get("cache_creation_input_tokens") or 0
+        block = next(
+            (b for b in body.get("content") or [] if b.get("type") == "compaction"), None,
+        )
+        return ProviderResponse(
+            content=str((block or {}).get("content") or ""),
+            usage=usage,
+            stop_reason=body.get("stop_reason"),
+            stop_details=_normalize_stop_details(body.get("stop_details")),
+            model=body.get("model"),
+            compaction_block=block,
+        )
 
     def complete(
         self,
@@ -1225,6 +1357,9 @@ class AnthropicProvider:
             )
             _add_beta(request_kwargs, MESSAGE_EFFORT_BETA)
 
+        if any(self._reads_compaction_block(m) for m in messages[:2]):
+            _add_beta(request_kwargs, COMPACTION_BETA)
+
         # Fast mode (research preview). The SDK doesn't know `speed` yet,
         # so we inject it via `extra_body`, and the beta header via
         # `extra_headers`. Per Anthropic docs, fast-mode requests don't
@@ -1276,6 +1411,16 @@ class AnthropicProvider:
 
         return request_kwargs
 
+    def _reads_compaction_block(self, msg: Message) -> bool:
+        """Whether ``msg`` goes as the summary the API signed: this model takes
+        one, and the API has not refused this one."""
+        block = msg.compaction_block
+        return (
+            block is not None
+            and self._model in COMPACTION_MODELS
+            and block.get("signature") not in _REFUSED_COMPACTION_BLOCKS
+        )
+
     @staticmethod
     def _sanitize_tool_id(tool_id: str) -> str:
         """Sanitize tool_use/tool_result IDs for Anthropic API.
@@ -1326,7 +1471,9 @@ class AnthropicProvider:
             return True
 
         for msg in messages:
-            if msg.role == "system":
+            if self._reads_compaction_block(msg):
+                result.append({"role": "assistant", "content": [dict(msg.compaction_block)]})
+            elif msg.role == "system":
                 content_text = (
                     msg.content if isinstance(msg.content, str)
                     else "".join(
@@ -1661,6 +1808,15 @@ class AnthropicProvider:
         dropped, so the resend (images inline) can't loop. A refused refusal
         fallback is dropped the same way: the resend goes without it."""
         converted = self._convert_api_error(error)
+        block = _sent_compaction_block(request_kwargs)
+        if block is not None and getattr(error, "status_code", None) == 400 and (
+            "compaction" in f"{_api_error_message(error)} {getattr(error, 'body', '')}".lower()
+        ):
+            _REFUSED_COMPACTION_BLOCKS.add(str(block.get("signature")))
+            logger.warning("API refused the signed summary; sending it as text: %s", error)
+            return ProviderError(
+                str(error), status=400, code="compaction_block_refused", retryable=True,
+            )
         if converted.code == "file_not_found":
             dropped = (
                 self._image_files.forget_request_files(request_kwargs)
@@ -1837,6 +1993,14 @@ class AnthropicProvider:
             return ProviderError(message, status=status, retryable=False)
 
 
+def _sent_compaction_block(request_kwargs: dict[str, Any]) -> dict[str, Any] | None:
+    messages = request_kwargs.get("messages") or [{}]
+    content = messages[0].get("content")
+    if isinstance(content, list) and content and content[0].get("type") == "compaction":
+        return content[0]
+    return None
+
+
 def _is_missing_file_error(message: str) -> bool:
     """The Files API's 404 for a deleted/expired upload: "File `file_…` not found." """
     lower = message.lower()
@@ -1862,6 +2026,10 @@ def _try_cache_compaction_summary(anthropic_messages: list[dict[str, Any]]) -> N
     Caps to one cache_control per call to stay under Anthropic's 4-marker
     limit (system + last tool + here + conversation tail = 4).
     """
+    first = anthropic_messages[0].get("content") if anthropic_messages else None
+    if isinstance(first, list) and first and first[0].get("type") == "compaction":
+        first[0]["cache_control"] = {"type": "ephemeral"}
+        return
     for msg in reversed(anthropic_messages):
         if msg.get("role") != "user":
             continue

@@ -313,7 +313,7 @@ def append_raw_message(
     """Append one message, as the transcript took it, to a raw message log.
 
     The log is append-only and outside the engine transcript, so compaction
-    and halving never touch it; exports read each tool result whole from it.
+    and condensing never touch it; exports read each tool result whole from it.
     Image bytes go to the shared media store (``externalize_images``).
     """
     from engine.media_store import externalize_images
@@ -366,7 +366,6 @@ def append_subagent_compaction(
     subtype: str,
     details: dict[str, Any],
     default_trigger: str,
-    summary_text: str | None = None,
     agent_type: str | None = None,
     parent_session_id: str | None = None,
     turn_id: str | None = None,
@@ -374,13 +373,11 @@ def append_subagent_compaction(
     """Record one of a sub-agent's compaction events, as a root session's
     are (``_mirror_compaction_event``, ``_emit_summarize_event``): a row in
     its compaction log, and a ``compaction_event`` row in the cross-session
-    telemetry the dashboard reads. ``summary_text`` is the full summary when
-    the event carries only an excerpt; ``turn_id`` is the step it ran in, as
+    telemetry the dashboard reads. ``turn_id`` is the step it ran in, as
     the sub-agent's model calls name it. Never raises; the agent loop must
     not stop on it."""
     summary = (
-        summary_text
-        or details.get("summary_text")
+        details.get("summary_text")
         or details.get("summary_preview")
         or details.get("summary_excerpt")
         or ""

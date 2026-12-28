@@ -64,6 +64,8 @@ if __name__ == "__main__":
     sys.modules.setdefault("bridge.freyja_bridge", sys.modules[__name__])
 
 from engine.compaction import SummaryCompaction
+from engine.constants import RUNTIME_MESSAGE_OPENINGS
+from engine.providers import media_limits
 from bridge.appshot import APPSHOT_PROMPT_RULE, block_from_meta as appshot_block_from_meta
 from bridge.artifact_store import (
     FilePathResolver,
@@ -71,6 +73,7 @@ from bridge.artifact_store import (
     SessionArtifactStore,
 )
 from bridge.project_paths import project_output_dir, project_output_guidance
+from bridge.tools.recall_tool import RECALL_HINT  # noqa: E402
 from bridge.tools.kanban_board import (  # noqa: E402
     MAX_REVIEW_ITERATIONS as KANBAN_BOARD_MAX_REVIEW_ITERATIONS,
 )
@@ -152,14 +155,6 @@ def _redact_credentials(value: Any) -> Any:
         return [_redact_credentials(item) for item in value]
     return value
 
-SKILL_PRUNE_MIN_SKILLS = 5
-SKILL_PRUNE_MIN_SKILL_TOKENS = 5_000
-SKILL_PRUNE_SESSION_TOKEN_THRESHOLD = 50_000
-# Share of the usable window past which loaded skills are pruned even while
-# the prompt is cached; the runtime starts halving old tool results here too
-# (engine.constants.CONTEXT_PRESSURE_THRESHOLD).
-SKILL_PRUNE_MIN_PRESSURE = 0.40
-SKILL_MAINTENANCE_MAX_TOKENS = 4_000
 
 
 def _write_debug_log(event: dict[str, Any]) -> None:
@@ -962,17 +957,6 @@ def _sanitize_auto_title(raw: str) -> str:
     return t[:48]
 
 
-# Openings of user messages the operator did not write: a sub-agent's
-# memo, another agent's message, a wake prompt ("[system] ..."), a monitor's
-# event, and the context summaries a session can be seeded with.
-_NOT_OPERATOR_OPENINGS: tuple[str, ...] = (
-    "[sub-agent memo",
-    "[message from agent",
-    "[system]",
-    "[monitor ",
-    "[Previous conversation summary",
-    "[This session began as a spoken",
-)
 _SYSTEM_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
 
 
@@ -983,7 +967,7 @@ def _operator_words(text: str) -> str:
     t = _SYSTEM_REMINDER_RE.sub("", text or "").strip()
     if t.startswith("[message from operator"):
         t = t.partition("\n")[2].strip()
-    if not t or t.startswith(_NOT_OPERATOR_OPENINGS):
+    if not t or t.startswith(RUNTIME_MESSAGE_OPENINGS):
         return ""
     return t
 
@@ -2226,13 +2210,13 @@ async def _wake_archived_subagent(
         return False
 
 
-# Anthropic enforces a 5 MiB cap on the base64 STRING for any image
-# (`messages.X.content.Y.image.source.base64: image exceeds 5 MB maximum`).
+# Anthropic enforces a 10 MB cap on the base64 STRING for any image
+# (`messages.X.content.Y.image.source.base64: image exceeds … maximum`).
 # We target a smaller value so there's headroom and so a single oversize
 # attachment can't poison the entire session — once an image is in the
 # transcript it's replayed every turn until the API rejects the call.
-_ANTHROPIC_IMAGE_BASE64_LIMIT = 5 * 1024 * 1024  # 5_242_880 bytes
-_IMAGE_BASE64_TARGET = 4_700_000  # ~10% headroom
+_ANTHROPIC_IMAGE_BASE64_LIMIT = 10 * 1024 * 1024  # 10_485_760 bytes
+_IMAGE_BASE64_TARGET = 9_500_000  # ~10% headroom
 # Anthropic also enforces a per-axis pixel cap independent of byte size.
 # A long-page browser screenshot can be small in bytes (PNG compresses
 # uniform regions well) but exceed 8000px in height — and Anthropic
@@ -2317,46 +2301,6 @@ def _downscale_b64_image(data: str, media_type: str) -> tuple[str, str, bool]:
     except Exception as exc:  # noqa: BLE001
         log("warn", f"image downscale failed: {exc}")
     return data, media_type, False
-
-
-# Pre-turn proactive cumulative-image-bytes target. The overflow
-# cascade in the runner uses a tighter 8 MiB target for reactive
-# pruning on actual 413s; this looser target catches sessions that
-# are trending toward overflow but haven't tripped yet, so the
-# operator never sees the loop. Single source of truth lives in
-# TranscriptManager.prune_cumulative_image_payload.
-_TRANSCRIPT_IMAGE_BUDGET_BYTES = 12 * 1024 * 1024
-
-
-def _elide_old_images_for_payload(
-    session: Any,
-    target_bytes: int = _TRANSCRIPT_IMAGE_BUDGET_BYTES,
-) -> tuple[int, int]:
-    """Pre-turn wrapper around
-    ``TranscriptManager.prune_cumulative_image_payload``. Returns
-    ``(elided_count, bytes_freed)`` for log-line parity with the
-    older standalone implementation.
-    """
-    if session is None or not hasattr(session, "transcript"):
-        return 0, 0
-    try:
-        before_bytes = session.transcript.cumulative_image_bytes()
-    except Exception:  # noqa: BLE001
-        return 0, 0
-    if before_bytes <= target_bytes:
-        return 0, 0
-    try:
-        result = session.transcript.prune_cumulative_image_payload(target_bytes)
-    except Exception:  # noqa: BLE001
-        log("warn", "prune_cumulative_image_payload raised", exc_info=True)
-        return 0, 0
-    elided = max(0, result.images_before - result.images_after)
-    try:
-        after_bytes = session.transcript.cumulative_image_bytes()
-    except Exception:  # noqa: BLE001
-        after_bytes = before_bytes
-    freed = max(0, before_bytes - after_bytes)
-    return elided, freed
 
 
 def _sanitize_session_oversize_images(session: Any) -> int:
@@ -5600,7 +5544,6 @@ class _BridgeSession:
         self._base_system_prompt = ""
         self._system_prompt = ""
         self.loaded_skills: dict[str, dict[str, Any]] = {}
-        self.skill_maintenance_done = False
 
     def _set_project_session_id(self, session_id: str | None) -> None:
         """Point generated outputs at the right session project directory."""
@@ -6329,7 +6272,9 @@ class _BridgeSession:
 
         runner = AsyncAgentRunner(
             provider=provider,
-            compaction_strategy=SummaryCompaction(),
+            compaction_strategy=SummaryCompaction(
+                archive_hint=RECALL_HINT if self.tool_registry.get("recall") else None,
+            ),
             tool_registry=self.tool_registry,
             on_stream=self._on_stream,
             on_system_event=self._on_system_event,
@@ -6354,6 +6299,8 @@ class _BridgeSession:
             # often expires between turns. Sub-agent runners leave this off.
             keep_cache_warm=True,
         )
+        # Before the first turn too: a restore can compact right away.
+        runner.current_session = self.session
         self.runner = runner
         log(
             "info",
@@ -6807,9 +6754,8 @@ class _BridgeSession:
                     f"compacting (reason={reason}, "
                     f"usable window={outlook.effective_window}, model={self.model_id})",
                 )
-                from engine.compaction import SummaryCompaction
-
-                compactor = SummaryCompaction()
+                # The runner's compactor: it reads the conversation itself.
+                compactor = self.runner.compaction
                 # Tell the operator BEFORE the slow part. The gateway's
                 # "catching up" notice used to fire after restore returned,
                 # i.e. after the wait it was meant to explain.
@@ -6915,7 +6861,7 @@ class _BridgeSession:
                         **restore_details,
                         **sizes_after,
                         "entries_removed": compaction_result.entries_removed,
-                        "summary_text": compaction_result.summary or "",
+                        "summary_text": compaction_result.record,
                         "summary_tokens": getattr(compaction_result, "summary_tokens", 0),
                         "summarizer_input_tokens": getattr(compaction_result, "summarizer_input_tokens", 0),
                         "summarizer_output_tokens": getattr(compaction_result, "summarizer_output_tokens", 0),
@@ -8257,7 +8203,7 @@ class _BridgeSession:
         oversize = _sanitize_session_oversize_images(self.session)
         if oversize:
             fixes.append(f"shrank {_n(oversize, 'image')} over the size limit")
-        fit = self.session.transcript.fit_images_for_request()
+        fit = self.session.transcript.fit_images_to_dim(media_limits(self.provider).image_px)
         if fit.resized:
             fixes.append(
                 f"resized {_n(fit.resized, 'image')} to the {fit.max_dim}px per-side "
@@ -8520,9 +8466,7 @@ class _BridgeSession:
                     "tool_calls": 0,
                     "thinking_blocks": 0,
                     "error": None,
-                    "call_kind": (
-                        "working_memory_extraction" if is_wm_call else "summarizer"
-                    ),
+                    "call_kind": payload.get("call_kind") or "summarizer",
                     "iterative": payload.get("iterative", False),
                 })
             except Exception:  # noqa: BLE001
@@ -8655,7 +8599,7 @@ class _BridgeSession:
             "images_after": result.images_after,
             "summary_chars": len(result.summary or ""),
             "summary_preview": (result.summary or "")[:6_000],
-            "summary_text": result.summary or "",
+            "summary_text": result.record,
             "summary_tokens": getattr(result, "summary_tokens", 0),
             "summarizer_input_tokens": getattr(result, "summarizer_input_tokens", 0),
             "summarizer_output_tokens": getattr(result, "summarizer_output_tokens", 0),
@@ -8789,7 +8733,6 @@ class _BridgeSession:
             "tool_call_id": self.current_tool_id,
             "skill": skill,
         }
-        self.skill_maintenance_done = False
         # Tell the outcome watcher so it can schedule classification once
         # the post-load window accumulates. Best-effort.
         watcher = getattr(self, "skill_outcome_watcher", None)
@@ -9726,228 +9669,6 @@ class _BridgeSession:
             cursors[self.turn_counter] = len(self.session.get_messages())
         except Exception:  # noqa: BLE001
             pass
-
-    def _loaded_skill_tokens(self) -> int:
-        return sum(int(info.get("tokens") or 0) for info in self.loaded_skills.values())
-
-    def _should_run_skill_maintenance(self, session_input_tokens: int) -> bool:
-        if self.skill_maintenance_done:
-            return False
-        if len(self.loaded_skills) < SKILL_PRUNE_MIN_SKILLS:
-            return False
-        if self._loaded_skill_tokens() < SKILL_PRUNE_MIN_SKILL_TOKENS:
-            return False
-        if session_input_tokens < SKILL_PRUNE_SESSION_TOKEN_THRESHOLD:
-            return False
-        return self._skill_prune_pays(session_input_tokens)
-
-    def _skill_prune_pays(self, session_input_tokens: int) -> bool:
-        """Whether pruning loaded skills is worth what it costs now: context
-        pressure is high, or the prompt is no longer cached.
-
-        Maintenance is a model call over the whole prompt with other tools
-        (it cannot read the session's cache), and replacing skill results
-        with stubs makes the next request write the prompt to the cache
-        again. It freed 5-10k tokens. In one GPT session on a 1.05M window it
-        ran six times at 16-37% pressure, re-armed by each skill load; five of
-        the six were followed by a full cache rewrite at the next turn, $54 in
-        all. Below SKILL_PRUNE_MIN_PRESSURE a few thousand tokens of skills
-        cost little to keep. Unchanged where the provider caches nothing."""
-        window = self._effective_window()
-        if window and session_input_tokens / window >= SKILL_PRUNE_MIN_PRESSURE:
-            return True
-        try:
-            return not self.runner.context_outlook(self.session).prompt_cached
-        except Exception:  # noqa: BLE001
-            return False
-
-    async def _run_skill_maintenance(self, session_input_tokens: int) -> None:
-        if (
-            self.session is None
-            or self.runner is None
-            or self.skill_store is None
-            or not self._should_run_skill_maintenance(session_input_tokens)
-        ):
-            return
-
-        loaded = dict(self.loaded_skills)
-        inventory = "\n".join(
-            f"- {name} (loaded turn {info.get('turn')}, ~{info.get('tokens')} tokens, type: {info.get('skill_type')})"
-            for name, info in sorted(loaded.items())
-        )
-        total_tokens = self._loaded_skill_tokens()
-        maintenance_msg = (
-            "Review the skills currently loaded in your context. For each loaded skill, "
-            "decide whether to KEEP it (still needed for the current task) or PRUNE it "
-            "(no longer needed). Return one decision for every loaded skill.\n\n"
-            f"Currently loaded skills:\n{inventory}\n\n"
-            f"Total: {total_tokens} tokens in loaded skills."
-        )
-        schema = {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["decisions"],
-            "properties": {
-                "decisions": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": ["skill_name", "action", "reason"],
-                        "properties": {
-                            "skill_name": {"type": "string"},
-                            "action": {"type": "string", "enum": ["keep", "prune"]},
-                            "reason": {
-                                "type": "string",
-                                "enum": [
-                                    "actively_using",
-                                    "needed_soon",
-                                    "task_completed",
-                                    "never_relevant",
-                                    "superseded",
-                                    "low_value",
-                                    "causing_confusion",
-                                ],
-                            },
-                        },
-                    },
-                }
-            },
-        }
-
-        emit(
-            {
-                "type": "system_event",
-                "sessionId": self.id,
-                "subtype": "skill_maintenance_start",
-                "message": f"Reviewing {len(loaded)} loaded skills for pruning",
-                "details": {"skillCount": len(loaded), "skillTokens": total_tokens},
-            }
-        )
-
-        try:
-            from engine.types import Message, ThinkingConfig
-
-            provider = (
-                self.runner.fallback_chain.current
-                if getattr(self.runner, "fallback_chain", None)
-                else self.runner.provider
-            )
-            messages = self.session.get_messages()
-            messages.append(Message(role="user", content=maintenance_msg))
-            started = time.monotonic()
-            result = await provider.complete_structured(
-                messages=messages,
-                schema=schema,
-                schema_name="review_skills",
-                schema_description="Review loaded skills for pruning",
-                system_prompt=self.session.system_prompt,
-                max_tokens=SKILL_MAINTENANCE_MAX_TOKENS,
-                strict=True,
-                thinking=ThinkingConfig(enabled=False),
-            )
-            self._meter_side_call(
-                getattr(provider, "model", None) or self.model_id, result,
-                "skill_maintenance", started,
-            )
-            decisions = result.data.get("decisions", []) if result.success else []
-        except Exception as exc:  # noqa: BLE001
-            log("warn", f"skill maintenance failed: {exc}")
-            return
-
-        if not decisions:
-            self.skill_maintenance_done = True
-            return
-
-        pruned_names = {
-            str(d.get("skill_name") or "")
-            for d in decisions
-            if d.get("action") == "prune" and str(d.get("skill_name") or "") in loaded
-        }
-        stubs = self._prune_skill_results(pruned_names, decisions)
-        for decision in decisions:
-            name = str(decision.get("skill_name") or "")
-            info = loaded.get(name)
-            if not name or info is None:
-                continue
-            skill_type = str(info.get("skill_type") or "build")
-            self.skill_store.record_review_decision(
-                name=name,
-                skill_type=skill_type,
-                action=str(decision.get("action") or ""),
-                reason=str(decision.get("reason") or ""),
-            )
-
-        for name in pruned_names:
-            info = self.loaded_skills.pop(name, None)
-            skill = info.get("skill") if info else None
-            if skill is not None:
-                emit(
-                    {
-                        "type": "skill_pruned",
-                        "sessionId": self.id,
-                        "skill": skill.to_event(),
-                        "reason": next(
-                            (
-                                str(d.get("reason") or "")
-                                for d in decisions
-                                if d.get("skill_name") == name
-                            ),
-                            "pruned",
-                        ),
-                    }
-                )
-
-        self.skill_maintenance_done = True
-        tokens_freed = sum(int(loaded[n].get("tokens") or 0) for n in pruned_names if n in loaded)
-        emit(
-            {
-                "type": "system_event",
-                "sessionId": self.id,
-                "subtype": "skill_maintenance_complete",
-                "message": f"Pruned {len(pruned_names)} skill(s), freed ~{tokens_freed} tokens",
-                "details": {
-                    "pruned": sorted(pruned_names),
-                    "tokensFreed": tokens_freed,
-                },
-            }
-        )
-
-    def _prune_skill_results(
-        self,
-        pruned_names: set[str],
-        decisions: list[dict[str, Any]],
-    ) -> dict[str, str]:
-        if self.session is None or not pruned_names:
-            return {}
-        reason_map = {
-            str(d.get("skill_name") or ""): str(d.get("reason") or "pruned")
-            for d in decisions
-            if d.get("action") == "prune"
-        }
-        stubs: dict[str, str] = {}
-        for entry in getattr(self.session.transcript, "_entries", []):
-            msg = getattr(entry, "message", None)
-            if msg is None or getattr(msg, "role", None) != "tool_result":
-                continue
-            content = getattr(msg, "content", "")
-            if not isinstance(content, str) or not content.startswith("[Skill: "):
-                continue
-            header_end = content.find("]")
-            if header_end < 0:
-                continue
-            header = content[len("[Skill: ") : header_end]
-            skill_name = header.split("|")[0].strip()
-            if skill_name not in pruned_names:
-                continue
-            reason = reason_map.get(skill_name, "pruned")
-            stub = (
-                f"[Skill: {skill_name} - PRUNED ({reason}). "
-                f"Call load_skill('{skill_name}') to reload if needed.]"
-            )
-            msg.content = stub
-            stubs[skill_name] = stub
-        return stubs
 
     def _register_user_image_refs(
         self,
@@ -12144,7 +11865,7 @@ class _BridgeSession:
             except Exception as be:  # noqa: BLE001
                 log("warn", f"pre-turn orphan backfill failed: {be}")
             # Also sweep oversize images. Anthropic caps each image's
-            # base64 string at 5 MiB; once a too-big screenshot enters
+            # base64 string at 10 MB; once a too-big screenshot enters
             # the transcript, every subsequent turn fails with 400 until
             # we shrink it. The helper is a no-op when no image is over
             # the safe threshold.
@@ -12152,16 +11873,6 @@ class _BridgeSession:
                 _sanitize_session_oversize_images(self.session)
             except Exception as be:  # noqa: BLE001
                 log("warn", f"pre-turn image sanitize failed: {be}")
-            # Cumulative image-bytes elision. Per-image downscaling
-            # above doesn't help when several individually-OK images
-            # sum to over the request-body cap (the HTTP 413
-            # "request_too_large" path). Elide oldest first so the
-            # most recent images stay intact for whatever the agent
-            # is currently working on.
-            try:
-                _elide_old_images_for_payload(self.session)
-            except Exception as be:  # noqa: BLE001
-                log("warn", f"pre-turn image elision failed: {be}")
 
         if (
             self.coordination_strategy == "goal"
@@ -12278,7 +11989,6 @@ class _BridgeSession:
                     **self._context_composition(),
                 }
             )
-            await self._run_skill_maintenance(effective_ctx)
             emit(
                 {
                     "type": "message_stop",
@@ -13781,7 +13491,7 @@ class _BridgeSession:
         if led is None:
             return None
         lines: list[str] = []
-        for row in led.effects(creator_id=self.id)[:40]:
+        for row in led.effects_to_carry(self.id):
             s = str(row.get("summary") or "").strip()
             if s:
                 lines.append(f"- {s}")
@@ -14125,7 +13835,7 @@ class _BridgeSession:
             if getattr(entry, "is_compaction", False):
                 return None
             r = role(entry)
-            if r == "user":
+            if r == "user" and not getattr(entry, "is_note", False):
                 content = getattr(entry.message, "content", "")
                 if not (isinstance(content, str) and content.startswith(STEERING_TAG_OPEN)):
                     start = entry
@@ -14564,22 +14274,8 @@ class _BridgeSession:
                         or ""
                     ) or None,
                 })
-                # Also write to the per-session compactions.jsonl so
-                # the session export bundle has the FULL summary text
-                # for this agent-driven compaction. The system_event
-                # carries only an excerpt over the wire (UI sizing);
-                # the full text comes from the just-appended
-                # compaction entry on the transcript.
-                full_summary = ""
-                try:
-                    sess = self.session
-                    if sess is not None:
-                        for e in reversed(sess.transcript.entries):
-                            if getattr(e, "is_compaction", False) and e.compaction_summary:
-                                full_summary = e.compaction_summary
-                                break
-                except Exception:
-                    pass
+                # Also to the per-session compactions.jsonl, which the session
+                # export bundle reads.
                 self._append_compaction_log({
                     "ts": time.time(),
                     "subtype": subtype,
@@ -14591,7 +14287,7 @@ class _BridgeSession:
                     "pressure_pct_before": details.get("pressure_pct_before"),
                     "pressure_pct_after": details.get("pressure_pct_after"),
                     "entries_removed": int(details.get("entries_removed") or 0),
-                    "summary_text": full_summary or details.get("summary_excerpt") or "",
+                    "summary_text": details.get("summary_text") or "",
                     "summary_tokens": int(details.get("summary_tokens") or 0),
                     "scope": details.get("scope"),
                     "reason": details.get("reason"),
