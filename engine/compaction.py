@@ -42,6 +42,7 @@ from engine.constants import (
 )
 from engine import carry
 from engine.session import TranscriptManager, estimate_message_tokens
+from engine.tokenizer import count_tokens
 from engine.types import APIUsage, ImageBlock, Message, ThinkingConfig
 
 if TYPE_CHECKING:
@@ -92,6 +93,38 @@ class PromptPrefix:
     cached_messages: int | None = None
     """How many of ``messages`` the last call sent, its reply included. None
     without the cache, or when nothing follows them."""
+
+    def before(self, kept: list[Message]) -> "PromptPrefix":
+        """The same prompt without its last messages, ``kept``. It ends where
+        an earlier request of the session ended, so the cache has it too."""
+        return dataclasses.replace(self, messages=self.messages[: len(self.messages) - len(kept)])
+
+    def past_price_step(self) -> bool:
+        """Whether a call with this prompt is billed at the model's long-prompt
+        rate. 3% of the step is left for the instruction and for the
+        difference between our token count and the provider's."""
+        from engine.providers import long_prompt_threshold
+
+        step = long_prompt_threshold(str(getattr(self.provider, "model_id", "") or ""))
+        if step is None:
+            return False
+        fixed = count_tokens(self.system_prompt or "") + sum(
+            count_tokens(f"{t.description}{json.dumps(t.parameters, default=str)}") for t in self.tools or ()
+        )
+        return fixed + sum(estimate_message_tokens(m) for m in self.messages) > step * 0.97
+
+    def affords(self, kept: list[Message]) -> bool:
+        """Whether a summary's request can show its last messages, ``kept``.
+        Not when only they put it past the price step."""
+        return not (kept and self.past_price_step() and not self.before(kept).past_price_step())
+
+
+SUMMARY_CALL_RETRY_PAUSES_S = (5.0, 20.0)
+"""The waits before the second and the third try of a summary call that the
+provider was too busy to take."""
+
+SUMMARY_CALL_RETRY_WITHIN_S = 60.0
+"""No new try when the first one began longer ago than this, and no longer wait."""
 
 
 def value_signature(value: Any) -> int:
@@ -1143,16 +1176,14 @@ Reply with the lines inside <missing></missing> tags, and nothing else. When not
         from engine.redact import redact_sensitive_text
 
         first_kept = next((m for m in kept if not _is_summary_inject(m)), None)
-        if saw_kept and first_kept is not None:
+        if saw_kept and first_kept is not None and prefix.affords(kept):
             read = prefix
             removed = (
                 f"The messages above, up to the last {len(kept)} (from "
                 f"{_describe_message_start(first_kept)}),"
             )
         else:
-            read = dataclasses.replace(
-                prefix, messages=prefix.messages[: len(prefix.messages) - len(kept)],
-            )
+            read = prefix.before(kept)
             removed = "The messages above"
         pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="compact-check")
         try:
@@ -1671,11 +1702,29 @@ Reply with the lines inside <missing></missing> tags, and nothing else. When not
         """Call A, as a continuation of the session's prompt."""
         from engine.redact import redact_sensitive_text
 
+        kept_shown = prefix.affords(kept)
+        if not kept_shown:
+            prefix = prefix.before(kept)
         instruction = self.CONTINUATION_SUMMARY_PROMPT.format(body=self._summary_body(
-            kept, previous_summary, carried_before=carried_before, kept_shown=True,
+            kept, previous_summary, carried_before=carried_before, kept_shown=kept_shown,
             window=_window_of(prefix.provider), actions_kept=actions_kept,
         ))
-        response, duration_ms = self._continue_prompt(prefix, instruction)
+        # The session's own requests go on beside this one and use the same
+        # rate limits. A busy provider is worth a short wait: the digest that
+        # replaces this call holds much less.
+        started = time.monotonic()
+        for pause in (*SUMMARY_CALL_RETRY_PAUSES_S, None):
+            try:
+                response, duration_ms = self._continue_prompt(prefix, instruction)
+                break
+            except Exception as exc:  # noqa: BLE001
+                busy = getattr(exc, "retryable", False) and getattr(exc, "status", None) not in (400, 402)
+                late = time.monotonic() - started > SUMMARY_CALL_RETRY_WITHIN_S
+                if pause is None or not busy or late:
+                    raise
+                pause = min(max(pause, getattr(exc, "retry_after", None) or 0), SUMMARY_CALL_RETRY_WITHIN_S)
+                logger.info("the summary call failed (%s); trying again in %.0f s", exc, pause)
+                time.sleep(pause)
         self._report_summary_call(
             prefix.provider, response, duration_ms,
             continued=True,
