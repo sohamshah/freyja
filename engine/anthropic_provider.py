@@ -145,9 +145,9 @@ COMPACTION_MODELS = {
 COMPACTION_BETA = "compact-2026-09-04"
 COMPACTION_INSTRUCTIONS_MAX_CHARS = 16_384
 # Summary room. A summary that hits the limit comes back empty, and thinking
-# counts toward it: Anthropic asks for 64,000 at the two highest efforts.
-_COMPACTION_MAX_TOKENS = 32_000
-_COMPACTION_MAX_TOKENS_HIGH = 64_000
+# counts toward it: Anthropic asks for 64,000 at the two highest efforts. At
+# medium effort 2 of 20 summaries hit 32,000 too (2026-12-29).
+_COMPACTION_MAX_TOKENS = 64_000
 
 # Haiku 4.5 sat in the adaptive set until 2026-11-17 and answered every
 # thinking-on request with 400 "adaptive thinking is not supported on this
@@ -636,10 +636,7 @@ class AnthropicProvider:
         request_kwargs = self._build_request(
             messages, tools=tools, system_prompt=system_prompt, thinking=thinking,
         )
-        effort = (request_kwargs.get("output_config") or {}).get("effort")
-        request_kwargs["max_tokens"] = (
-            _COMPACTION_MAX_TOKENS_HIGH if effort in ("xhigh", "max") else _COMPACTION_MAX_TOKENS
-        )
+        request_kwargs["max_tokens"] = _COMPACTION_MAX_TOKENS
         request_kwargs["extra_body"] = {
             **(request_kwargs.get("extra_body") or {}),
             "compaction": {

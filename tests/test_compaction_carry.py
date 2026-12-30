@@ -11,7 +11,7 @@ import json
 from types import SimpleNamespace
 
 from engine.compaction import SummaryCompaction
-from engine.providers import APIUsage, MediaLimits, ProviderResponse
+from engine.providers import APIUsage, ContextOverflowError, MediaLimits, ProviderResponse
 from engine.runner import AsyncAgentRunner
 from engine.session import Session, TranscriptManager
 from engine.types import AgentConfig, ImageBlock, Message, TextBlock, ToolCall
@@ -148,6 +148,34 @@ async def test_a_request_near_the_providers_image_limit_is_compacted_not_pruned(
     await runner._ensure_context_room(session, ctx)
     assert events[-1].type == "compaction_complete"
     assert 3 < session.transcript.count_images() < 13
+
+
+def test_a_failed_summary_never_costs_the_one_before_it():
+    tm = TranscriptManager()
+    tm.append_message(Message(role="user", content="read them all"))
+    for i in range(12):
+        _step(tm, i)
+    _compact(tm)
+    for i in range(12, 24):
+        _step(tm, i)
+    before = tm.get_messages()
+
+    class _Fails(_Summarizer):
+        def __init__(self, error):
+            self.error = error
+
+        def complete(self, *_a, **_k):
+            raise self.error
+
+    # A next try can work: a slow call, a reply that ran out of room.
+    for error in (TimeoutError("exceeded 619s (319,404 tokens)"), ValueError("no summary (stop reason: max_tokens)")):
+        assert not SummaryCompaction().compact(tm, _Fails(error)).success
+        assert tm.get_messages() == before
+
+    # No model can read it: a list takes the place of the removed messages,
+    # and the summary before it stays.
+    result = SummaryCompaction().compact(tm, _Fails(ContextOverflowError("prompt is too long")))
+    assert result.success and "We read the files." in result.summary
 
 
 def test_a_second_reading_adds_what_the_summary_left_out_and_never_costs_the_summary(monkeypatch):

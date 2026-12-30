@@ -266,8 +266,8 @@ def test_a_small_window_gets_a_smaller_summary_and_recall_is_named_only_when_the
     def body(window, **kw):
         return SummaryCompaction(**kw)._summary_body([], "We did a.", carried_before=True, kept_shown=False, window=window)
 
-    assert f"at most {SUMMARY_TARGET_WORDS:,} words" in body(1_000_000)
-    assert "at most 3,800 words" in body(128_000)
+    assert f"{SUMMARY_TARGET_WORDS:,} words" in body(1_000_000)
+    assert "3,800 words" in body(128_000)
     assert "recall" in body(0, archive_hint="call recall") and "recall" not in body(0)
 
 

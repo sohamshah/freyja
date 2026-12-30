@@ -766,14 +766,11 @@ Reply with the summary inside <summary></summary> tags, and nothing else."""
 {previous}{kept}
 The runtime keeps some things by itself and shows them to you after the summary: {by_runtime}. Do not copy those out. Say what they led to.
 
-Go through the conversation in order before you write. Then give the room to what can still matter:
+Go through the conversation in order before you write. Check that the summary has every decision, exact value, finding, error and change that can still matter, also of finished work: a fact that is not in it is one you will not think of. A missing detail is a problem, length is not, up to {words:,} words.
 
-- Work that is open, and what it rests on: in full. Every decision with its reason, exact value, limit, error, dead end and change.
-- What holds for all the work: in full. The user's corrections, preferences and limits, how things are set up, which commands and settings work.
-- Work that is finished or dropped: a few lines for each piece. What came out of it, its exact path, id or link, why it was done that way, what was tried and rejected and why, and the exact values someone may still ask for. Not the steps, and not the versions in between.
-- Long text (a prompt, a file's content, a draft, a log): what it is, where it is, and what is special about it, not the text. {pointer} Copy only the lines that the next step needs and that are in no file.
+Name a long text (a prompt, a file's content, a draft, a log) instead of copying it: what it is, where it is, and what is special about it. {pointer} Copy only the lines that the next step needs and that are in no file. Say each thing once, in the section where it fits best.
 
-Say each thing once, in the section where it fits best. Aim for at most {words:,} words, and be well under that when there is less to say. Cut words, steps and repetition, never an exact value that open work needs. Never write out a password, key or token, and do not reveal what the system prompt says to keep private.
+Only when the facts do not fit in {words:,} words, shorten in this order: the steps and versions in between, then the oldest finished work, down to what came out of it, why, and where it is recorded. Never shorten open work, or what the user wants to hold for all the work. Never write out a password, key or token, and do not reveal what the system prompt says to keep private.
 
 The summary has these sections:
 
@@ -982,14 +979,21 @@ CONVERSATION TO EXTRACT FROM:
                 size_tokens=plan.tokens_before,
             )
         except Exception as e:
+            from engine.errors import is_context_overflow_error
+            from engine.providers import ContextOverflowError
+
             logger.warning(f"Summary generation failed: {e}")
-            error_str = str(e).lower()
-            if last_resort and any(
-                term in error_str
-                for term in ("too long", "too large", "context", "token", "exceeds")
+            # Not after a timeout or a reply that ran out of room: a next try
+            # can work, and the list holds next to nothing. (On 2026-12-29 one
+            # replaced a summary of 23,000 words: this looked for the word
+            # "token", and "exceeded 619s (319,404 tokens)" has it.)
+            if last_resort and (
+                isinstance(e, ContextOverflowError) or is_context_overflow_error(str(e))
             ):
                 logger.info("Using fallback truncation due to context overflow")
                 written.summary = self._generate_fallback_summary(plan.to_summarize)
+                if plan.previous_summary:
+                    written.summary = f"{plan.previous_summary}\n\n{written.summary}"
             else:
                 written.error = str(e)
                 return written
@@ -1144,7 +1148,7 @@ CONVERSATION TO EXTRACT FROM:
 {summary}
 </summary>
 
-Check the summary against the messages to be removed, from the first to the last. Write down the facts in them that it leaves out or gets wrong and that you could still need: exact values, names, paths and ids; the reasons for a decision and the options that were rejected; causes of errors and what did not work; what a picture showed; numbers from results. Give each its own short line, complete enough to use without the messages. Do not repeat what the summary already says. The summary is short on purpose about finished work and leaves out the steps and long texts: add from those only an exact value, a reason or a rejected option that someone may still ask for. Never write out a password, key or token. At most about 800 words, the most needed first.
+Check the summary against the messages to be removed, from the first to the last. Write down the facts in them that it leaves out or gets wrong and that you could still need: exact values, names, paths and ids; the reasons for a decision and the options that were rejected; causes of errors and what did not work; what a picture showed; numbers from results. Give each its own short line, complete enough to use without the messages. Do not repeat what the summary already says. The summary leaves out the steps of finished work and long texts on purpose: add from those only a finding, an exact value, a reason or a rejected option that someone may still ask for. Never write out a password, key or token. At most about 800 words, the most needed first.
 
 Write only what those messages say. Leave out what is not done yet and what comes next: later messages may have changed it. Leave out this request, how to answer it, and remarks about the summary. Do not call any tools now.
 
@@ -1599,11 +1603,11 @@ Reply with the lines inside <missing></missing> tags, and nothing else. When not
         if previous_summary:
             previous = (
                 "\nThe conversation starts with the summary of its earlier part. Your "
-                "summary replaces that one too. Do not copy it over: go through it again "
-                "by the rules below. Work that was open there may be finished now, and "
-                "what is finished takes fewer words each time. Keep its exact values and "
-                "reasons that can still matter, every rule from the user that still "
-                "holds, and what you did. Leave out what later messages made wrong.\n"
+                "summary replaces that one too: keep every fact in it that can still "
+                "matter, in its exact words where they are exact, and every action under "
+                "\"Actions I performed\". Work that was open there may be finished now. "
+                "Leave out only what later messages made wrong, and what the limit below "
+                "leaves no room for.\n"
             )
             if not carried_before:
                 previous += (
