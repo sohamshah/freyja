@@ -788,6 +788,7 @@ class TranscriptManager:
     def prune_cumulative_image_payload(
         self,
         target_bytes: int,
+        counts: Callable[[ImageBlock], bool] | None = None,
     ) -> ImagePruneResult:
         """Replace OLDEST image blocks until cumulative base64 bytes
         across the transcript drop under ``target_bytes``.
@@ -807,6 +808,9 @@ class TranscriptManager:
         the most recent images — usually what the agent is actively
         working with — and drops the long tail.
 
+        ``counts`` picks the images that take up the payload (all, by
+        default); the others are neither measured nor taken out.
+
         Each elided block is replaced with a small TextBlock marker
         so message ordering + tool_use/tool_result adjacency stay
         intact (Anthropic 400s on orphaned tool blocks).
@@ -823,6 +827,7 @@ class TranscriptManager:
                     isinstance(block, ImageBlock)
                     and block.source_type == "base64"
                     and block.data
+                    and (counts is None or counts(block))
                 ):
                     collected.append(
                         (entry_index, container, block_index, block, len(block.data))
@@ -897,11 +902,9 @@ class TranscriptManager:
             hard_limit=target_bytes,
         )
 
-    def cumulative_image_bytes(self) -> int:
-        """Total base64 bytes across all ImageBlocks in the transcript.
-        Used by the compaction gate to decide whether image-heavy slices
-        warrant summarization even when text is thin.
-        """
+    def cumulative_image_bytes(self, counts: Callable[[ImageBlock], bool] | None = None) -> int:
+        """Base64 bytes of the images in the transcript, or of those ``counts``
+        picks. The compaction gate measures with it what a request carries."""
         total = 0
 
         def _walk(container: list) -> None:
@@ -911,6 +914,7 @@ class TranscriptManager:
                     isinstance(block, ImageBlock)
                     and block.source_type == "base64"
                     and block.data
+                    and (counts is None or counts(block))
                 ):
                     total += len(block.data)
                     continue

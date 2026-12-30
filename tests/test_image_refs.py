@@ -422,3 +422,45 @@ async def test_runner_resends_at_once_on_missing_file():
     )
     assert result.success and provider.calls == 2
     assert _time.perf_counter() - started < 0.5
+
+
+async def test_uploaded_images_do_not_set_off_a_summary(monkeypatch):
+    # The 100 MB for images is a limit on the request's own bytes. Uploaded
+    # images counted towards it, so a session that made pictures was summarized
+    # every five minutes with two thirds of its window free (2026-12-29).
+    from engine.compaction import SummaryCompaction
+    from engine.providers import MediaLimits
+    from engine.runner import AsyncAgentRunner, RunnerContext
+    from engine.session import Session
+    from engine.types import AgentConfig
+
+    async def ensure_room(uploads: _FakeFiles):
+        provider = _provider(monkeypatch)
+        provider._image_files = _files(uploads, key=f"sk-{uploads.fail}")  # noqa: SLF001
+        monkeypatch.setattr(
+            type(provider), "media_limits", MediaLimits(images=600, image_bytes=200_000),
+        )
+        events: list = []
+        runner = AsyncAgentRunner(
+            provider, config=AgentConfig(), compaction_strategy=SummaryCompaction(),
+            on_system_event=events.append,
+        )
+
+        async def no_summary(*_a, **_k):
+            return SimpleNamespace(success=False, error="not in this test")
+
+        monkeypatch.setattr(runner, "_attempt_compaction", no_summary)
+        session = Session.create(system_prompt="t")
+        for _ in range(12):
+            session.transcript.append_message(
+                Message(role="user", content=[TextBlock(text="look"), _image()]))
+        await runner._ensure_context_room(session, RunnerContext())  # noqa: SLF001
+        return events, session.transcript.count_images()
+
+    assert await ensure_room(_FakeFiles()) == ([], 12)
+
+    # Images that could not be uploaded are in the request, and do count.
+    events, left = await ensure_room(_FakeFiles(fail=True))
+    assert events[0].type == "compaction_start"
+    assert "MB of images" in events[0].details["reason"]
+    assert 0 < left < 12

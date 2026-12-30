@@ -81,6 +81,7 @@ from engine.types import (
     AgentResult,
     ContentBlock,
     FailoverReason,
+    ImageBlock,
     Message,
     RedactedThinkingBlock,
     StreamEvent,
@@ -3640,15 +3641,30 @@ class AsyncAgentRunner:
     def _media_limits(self) -> MediaLimits:
         return media_limits(self.fallback_chain.current if self.fallback_chain else self.provider)
 
-    def _media_pressure(self, session: Session) -> str | None:
+    def _sends_inline(self) -> Callable[[ImageBlock], bool] | None:
+        """Which images the next request carries in its body; None for all."""
+        provider = self.fallback_chain.current if self.fallback_chain else self.provider
+        return getattr(provider, "sends_inline", None)
+
+    async def _media_pressure(self, session: Session) -> str | None:
         """What in the history's images is near the provider's request limits,
-        or None. A compaction then makes room, as it does for tokens."""
+        or None. A compaction then makes room, as it does for tokens.
+
+        Only images inside the request count towards its size. Uploaded ones
+        counted too until 2026-12-29, and a session that made pictures was
+        summarized every few minutes at a third of its window."""
         limits = self._media_limits()
         count = session.transcript.count_images()
         if count > limits.images * MEDIA_COMPACTION_FRACTION:
             return f"{count} images, and the provider takes {limits.images} per request"
-        size = session.transcript.cumulative_image_bytes()
-        if size > limits.image_bytes * MEDIA_COMPACTION_FRACTION:
+        most = limits.image_bytes * MEDIA_COMPACTION_FRACTION
+        inline = self._sends_inline()
+        size = session.transcript.cumulative_image_bytes(inline)
+        if size > most and inline is not None:
+            provider = self.fallback_chain.current if self.fallback_chain else self.provider
+            await provider.upload_images(session.transcript.get_messages())
+            size = session.transcript.cumulative_image_bytes(inline)
+        if size > most:
             return (
                 f"{size / 2**20:.0f} MB of images, and a request holds "
                 f"{limits.image_bytes / 2**20:.0f} MB"
@@ -3665,8 +3681,9 @@ class AsyncAgentRunner:
             dropped += transcript.prune_old_tool_result_images(
                 keep_recent=limits.images // 2, hard_limit=limits.images,
             ).omitted_images
-        if transcript.cumulative_image_bytes() > limits.image_bytes:
-            stats = transcript.prune_cumulative_image_payload(limits.image_bytes)
+        inline = self._sends_inline()
+        if transcript.cumulative_image_bytes(inline) > limits.image_bytes:
+            stats = transcript.prune_cumulative_image_payload(limits.image_bytes, inline)
             dropped += stats.images_before - stats.images_after
         if dropped:
             await self._emit_system_event(SystemEvent(
@@ -3826,7 +3843,7 @@ class AsyncAgentRunner:
             and usage_fraction <= CONTEXT_COMPACTION_THRESHOLD
         )
 
-        media = None if ctx.media_compaction_off else self._media_pressure(session)
+        media = None if ctx.media_compaction_off else await self._media_pressure(session)
 
         # Compaction is the one thing that makes room. Halving old tool results
         # and dropping old screenshots, as this did until 2026-12-28, took away
@@ -3859,7 +3876,8 @@ class AsyncAgentRunner:
                     "trigger_tokens": used_tokens,
                     "trigger": "pre_request",
                     "price_step_tokens": price_step,
-                    "media_pressure": media,
+                    # The telemetry and the session's compaction log keep it.
+                    "reason": media,
                 },
             ))
             compaction_result = await self._attempt_compaction(session, ctx)
@@ -3907,7 +3925,7 @@ class AsyncAgentRunner:
             if media:
                 # Images that the newest steps alone hold stay: do not try again
                 # before each request of this run.
-                ctx.media_compaction_off = self._media_pressure(session) is not None
+                ctx.media_compaction_off = await self._media_pressure(session) is not None
         if ctx.media_compaction_off or media:
             await self._drop_media_over_limit(session)
 

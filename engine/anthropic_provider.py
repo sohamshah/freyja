@@ -586,6 +586,17 @@ class AnthropicProvider:
         if hasattr(self, "_async_client") and self._async_client:
             await self._async_client.close()
 
+    def sends_inline(self, block: ImageBlock) -> bool:
+        """Whether the next request carries this image's bytes. An uploaded
+        image goes by file ID, and the request size limit does not count it
+        (measured 2026-12-29: 145 images, 834 MB as base64, in one request)."""
+        return self._image_files is None or self._image_files.source_for(block) is None
+
+    async def upload_images(self, messages: list[Message]) -> None:
+        """Upload what is still inline, so that the request gets smaller."""
+        if self._image_files is not None:
+            await self._image_files.prepare(messages, wait_for_newest=True)
+
     @property
     def media_limits(self) -> MediaLimits:
         """https://platform.claude.com/docs/en/build-with-claude/vision#request-limits

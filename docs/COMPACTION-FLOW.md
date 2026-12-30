@@ -31,7 +31,7 @@ Thresholds:
 | `CONTEXT_SOFT_SUGGEST_THRESHOLD` | 0.40 | The Channel 2 note starts. The tag suggests `summarize_context` at the next break. |
 | `CONTEXT_STRONG_SUGGEST_THRESHOLD` | 0.55 | The tag and the note recommend `summarize_context` before more tool calls. A rise into this band during a turn raises the Channel 3 advisory. |
 | `CONTEXT_COMPACTION_THRESHOLD` | 0.70 | The runtime compacts before its next request (path A). `CONTEXT_FALLBACK_THRESHOLD` has the same value. |
-| `MEDIA_COMPACTION_FRACTION` | 0.90 of the limit | Not a share of the window. The runtime compacts when the history holds more than this share of the images, or of the image bytes, the provider takes in one request (path A). |
+| `MEDIA_COMPACTION_FRACTION` | 0.90 of the limit | Not a share of the window. The runtime compacts when the history holds more than this share of the images, or of the image bytes, the provider takes in one request (path A). Only bytes inside the request count. An image that Claude takes by file ID does not (`sends_inline` on the provider). |
 | `PRICE_STEP_COMPACTION_FRACTION` | 0.90 of the step | Not a share of the window. For a model that bills a whole call at a higher card past a prompt size (`MODEL_LONG_PROMPT_PRICING_PER_M`: GPT-6.x at 272k, Haiku 5.5 at 100k, Gemini 3.1 Pro at 200k), the runtime compacts before its next request past 90% of that size (path A). A compaction at the step that leaves the context still past it turns this off for the rest of the run. |
 
 ## 2 — Between summaries, history is not edited
@@ -51,7 +51,7 @@ The agent can still ask for a cheap scope of `summarize_context` (section 3), wh
 
 | Path | Trigger label | Code | Fires when |
 |---|---|---|---|
-| **A** Pre-request | `pre_request` | `engine/runner.py:_ensure_context_room` | The context is past 70% before a call, past 90% of the model's price step (the events then carry `price_step_tokens`), or near the provider's image limits (`media_pressure`). |
+| **A** Pre-request | `pre_request` | `engine/runner.py:_ensure_context_room` | The context is past 70% before a call, past 90% of the model's price step (the events then carry `price_step_tokens`), or near the provider's image limits (`reason` then says which one). |
 | **B** Overflow | `overflow_cascade` | `engine/runner.py:_handle_overflow_cascade` | The provider rejected a request as too long. It first removes the oldest images when they hold the bytes (trigger `overflow_cascade_image_elision`), then summarizes, then moves down the fallback chain. Removing images runs no summary, so it reports `media_pruning` (strategy `cumulative_image_prune`), as the other image recoveries do. |
 | **C** Agent | `agent_summarize_context` | `bridge/tools/summarize_context_tool.py` | The agent calls `summarize_context` with scope `since_last_compaction`, `all` or `early`. |
 | **D** Manual | `manual` | `bridge/freyja_bridge.py:force_compact` | The user runs `/compact`. It is skipped while a turn runs. |

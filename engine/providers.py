@@ -91,7 +91,8 @@ class MediaLimits:
 
     images: int = 80
     image_bytes: int = 12 * 1024 * 1024
-    """All images together, as base64."""
+    """All images sent inside the request together, as base64. Images that go
+    by reference do not count (``sends_inline`` on the provider)."""
     image_px: int = 8_000
     """Per side. An image over it is resized before it is first sent."""
     image_tokens: int | None = None

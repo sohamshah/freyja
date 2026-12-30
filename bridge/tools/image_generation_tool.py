@@ -599,6 +599,8 @@ Edit when the picture is mostly right; generate again when the subject is wrong:
   object, @Image2 shows material and light only. Set size to the pixels of @Image1 and
   complexity to low; high tends to reframe. Say which part is matte and which is polished.
 - Flaws in a reference come back in the result, so pass a clean one.
+- When words do not move or resize a part, do it yourself: cut and paste it into place
+  roughly, then edit that picture and ask only to clean up the joins.
 
 Look at the result before you use it: subject, count, spelling. Fix only what failed. One
 image per call; make parallel calls for variants.""",

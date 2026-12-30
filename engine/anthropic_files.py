@@ -109,9 +109,11 @@ class AnthropicImageFiles:
 
     # ── per-request preparation ───────────────────────────────────────────
 
-    async def prepare(self, messages: list[Message]) -> None:
+    async def prepare(self, messages: list[Message], *, wait_for_newest: bool = False) -> None:
         """Start uploads for images not yet uploaded; wait (bounded) for the
-        ones below the newest message, see the module docstring."""
+        ones below the newest message, see the module docstring.
+        ``wait_for_newest`` waits for that message's images too, for a request
+        that would be too large with them inline."""
         if not messages:
             return
         last = len(messages) - 1
@@ -129,7 +131,7 @@ class AnthropicImageFiles:
                 )
                 self._pending[sha] = task
                 task.add_done_callback(lambda _t, s=sha: self._pending.pop(s, None))
-            if index < last:
+            if index < last or wait_for_newest:
                 backlog.append(task)
         if backlog:
             done, _ = await asyncio.wait(backlog, timeout=_BACKLOG_WAIT_SECONDS)
