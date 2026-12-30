@@ -42,6 +42,12 @@ Was 8k, which gpt-5.5 maxed out on a single PR-review session and left the
 inline summary visibly truncated. All providers accept this; OpenAI's default
 is 50k so 32k is well within reach."""
 
+SUMMARY_TARGET_WORDS = 7_000
+"""What a summary is asked to stay under, about 12k tokens, however many came
+before it (3% of the window on a small model). The first long summaries that
+were asked for every detail had that size and answered 96% of 96 questions
+about removed details; the later ones grew to 63k tokens and 6 minutes."""
+
 # ============================================================================
 # Context Window -- Per-model Overrides
 # ============================================================================

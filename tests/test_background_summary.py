@@ -142,6 +142,23 @@ async def test_a_request_that_may_not_fit_waits_and_a_stop_ends_the_wait():
     runner.stop_keeping_cache()
 
 
+async def test_a_summary_that_comes_during_the_last_reply_goes_in_after_the_turn():
+    async def the_summary_arrives():
+        provider.release.set()
+        await _until(lambda: runner._pending.work.done())
+        return _end("done", DUE)
+
+    runner, provider, session, events = _start(
+        [_tools("c1", 1_000), _tools("c2", 1_000), _tools("c3", DUE), the_summary_arrives], keep_cache_warm=True)
+
+    assert (await runner.run(session, "the task")).success
+    runner.stop_keeping_cache()
+
+    # Without a next message, a restart would have lost it.
+    await _until(lambda: "complete" in _compactions(events))
+    assert session.transcript.entries[0].is_compaction
+
+
 async def test_a_summary_of_messages_that_changed_meanwhile_is_not_used():
     async def the_user_goes_back():
         session.transcript.remove_entries([session.transcript.entries[1].id, session.transcript.entries[2].id])

@@ -1,6 +1,6 @@
 # Compaction flow — end-to-end stocktaking
 
-Last updated: 2026-12-28
+Last updated: 2026-12-29
 
 This doc says what the code does today to keep a session's context inside the model's window. It covers how the runtime measures the context, how it handles images, every path to an LLM summary, what code carries over a summary, what each path writes, and the telemetry fields. `COMPACTION-DECISION-DRAFT.md` is the old design log. Where the two disagree, this doc follows the code.
 
@@ -28,11 +28,11 @@ Thresholds:
 | Constant | Value | What happens past it |
 |---|---|---|
 | `CONTEXT_AWARENESS_THRESHOLD` | 0.25 | The Channel 1 tag starts. |
-| `CONTEXT_SOFT_SUGGEST_THRESHOLD` | 0.40 | The Channel 2 note starts. The tag suggests `summarize_context` at the next break. |
-| `CONTEXT_STRONG_SUGGEST_THRESHOLD` | 0.55 | The tag and the note recommend `summarize_context` before more tool calls. A rise into this band during a turn raises the Channel 3 advisory. |
-| `CONTEXT_COMPACTION_THRESHOLD` | 0.70 | The runtime compacts before its next request (path A). `CONTEXT_FALLBACK_THRESHOLD` has the same value. |
-| `MEDIA_COMPACTION_FRACTION` | 0.90 of the limit | Not a share of the window. The runtime compacts when the history holds more than this share of the images, or of the image bytes, the provider takes in one request (path A). Only bytes inside the request count. An image that Claude takes by file ID does not (`sends_inline` on the provider). |
-| `PRICE_STEP_COMPACTION_FRACTION` | 0.90 of the step | Not a share of the window. For a model that bills a whole call at a higher card past a prompt size (`MODEL_LONG_PROMPT_PRICING_PER_M`: GPT-6.x at 272k, Haiku 5.5 at 100k, Gemini 3.1 Pro at 200k), the runtime compacts before its next request past 90% of that size (path A). A compaction at the step that leaves the context still past it turns this off for the rest of the run. |
+| `CONTEXT_COMPACTION_THRESHOLD` | 0.70 | The runtime starts a summary in the background, after a reply (section 3.1). |
+| `SUMMARY_WAIT_FRACTION` | 0.85 | The next request waits for that summary. |
+| `SUMMARY_RETRY_FRACTION` | 0.03 | Not a level. After a summary failed, the context grows by this much of the window before the next one starts. |
+| `MEDIA_COMPACTION_FRACTION` | 0.90 of the limit | Not a share of the window. The runtime starts a summary when the history holds more than this share of the images, or of the image bytes, the provider takes in one request. A request waits only when the history is past the limit itself. Only bytes inside the request count. An image that Claude takes by file ID does not (`sends_inline` on the provider). |
+| `PRICE_STEP_COMPACTION_FRACTION` | 0.90 of the step | Not a share of the window. For a model that bills a whole call at a higher card past a prompt size (`MODEL_LONG_PROMPT_PRICING_PER_M`: GPT-6.x at 272k, Haiku 5.5 at 100k, Gemini 3.1 Pro at 200k), the runtime starts a summary past 90% of that size. No request waits for it: a few calls at the higher card cost less than minutes of waiting. A compaction at the step that leaves the context still past it turns this off for the rest of the run. |
 
 ## 2 — Between summaries, history is not edited
 
@@ -42,7 +42,7 @@ A message that was sent stays as it was sent until a summary removes it. A provi
 
 1. `_fit_media` makes a new image fit the provider's largest side (`MediaLimits.image_px`: 3,000 px on Claude, 8,000 by default) before it is first sent. An image that was sent already fits.
 2. It puts a waiting note in place (section 4).
-3. Compaction (path A), when the context is past 70%, past 90% of the model's long-prompt price step, or near the provider's image limits.
+3. It puts in the summary that was written meanwhile, if there is one. Past 85% of the usable window, or past the provider's image limit, it waits for the one that is being written, or writes one now (path A).
 4. `_drop_media_over_limit` takes out the oldest images only when the newest steps alone hold more than the provider takes. Without this the request would be refused. It emits `media_pruning`.
 
 The agent can still ask for a cheap scope of `summarize_context` (section 3), which does edit history.
@@ -51,17 +51,51 @@ The agent can still ask for a cheap scope of `summarize_context` (section 3), wh
 
 | Path | Trigger label | Code | Fires when |
 |---|---|---|---|
-| **A** Pre-request | `pre_request` | `engine/runner.py:_ensure_context_room` | The context is past 70% before a call, past 90% of the model's price step (the events then carry `price_step_tokens`), or near the provider's image limits (`reason` then says which one). |
-| **B** Overflow | `overflow_cascade` | `engine/runner.py:_handle_overflow_cascade` | The provider rejected a request as too long. It first removes the oldest images when they hold the bytes (trigger `overflow_cascade_image_elision`), then summarizes, then moves down the fallback chain. Removing images runs no summary, so it reports `media_pruning` (strategy `cumulative_image_prune`), as the other image recoveries do. |
-| **C** Agent | `agent_summarize_context` | `bridge/tools/summarize_context_tool.py` | The agent calls `summarize_context` with scope `since_last_compaction`, `all` or `early`. |
-| **D** Manual | `manual` | `bridge/freyja_bridge.py:force_compact` | The user runs `/compact`. It is skipped while a turn runs. |
-| **E** Restore | `restore` | `bridge/freyja_bridge.py:try_restore_transcript` | A transcript is loaded from disk and the runner's measure (`context_outlook`) is past 70% of the usable window (reason `pressure`), not for the price step alone: switching to a session restores it, and the step costs only on a request. Or a Slack session was idle 6 hours or more and has more than 50 messages (reason `slack_idle_revisit`). |
+| **A** Runtime | `pre_request` | `engine/runner.py:_start_summary_if_due`, `_ensure_context_room` | After a reply, when the context is past 70%, past 90% of the model's price step (the events then carry `price_step_tokens`), or near the provider's image limits (`reason` then says which one). It is written in the background. When a request may not fit and none is being written, `_ensure_context_room` writes one and waits. |
+| **B** Overflow | `overflow_cascade` | `engine/runner.py:_handle_overflow_cascade` | The provider rejected a request as too long. It first waits for a summary that is being written. Else it removes the oldest images when they hold the bytes (trigger `overflow_cascade_image_elision`), then summarizes, then moves down the fallback chain. Removing images runs no summary, so it reports `media_pruning` (strategy `cumulative_image_prune`), as the other image recoveries do. |
+| **C** Agent | `agent_summarize_context` | `bridge/tools/summarize_context_tool.py` | The agent calls `summarize_context` with scope `since_last_compaction`, `all` or `early`. The call returns at once and the summary is written in the background. When one is being written already, that one also keeps the call's `preserve_facts`. |
+| **D** Manual | `manual` | `bridge/freyja_bridge.py:force_compact` | The user runs `/compact`. It is skipped while a turn runs. When a summary is being written already, it waits for that one. |
+| **E** Restore | `restore` | `bridge/freyja_bridge.py:try_restore_transcript` | A transcript is loaded from disk and its first request would wait for a summary anyway (`context_outlook().will_compact`, past 85%; reason `pressure`). Below that the first reply comes first. A Slack session that was idle 6 hours or more and has more than 50 messages gets its summary right after that reply (`summarize_after_reply`, trigger `pre_request`, reason `slack_idle_revisit`). |
 
 The agent's cheap scopes, `tool_results_only` and `exploration_only`, make no model call, but they rewrite history like the others, so the next request writes the whole prompt to the cache again. While the prompt is cached and pressure is under 50%, a cheap scope that would free less than 20% of the prompt is declined and nothing changes (`PRUNE_MIN_FREED_SHARE`). They replace each matching tool result with a one-line preview and end with `context_pruning`. They first save each result whole through the truncator to `~/.freyja/truncated`, and the preview names that file and says to read it with grep or sed. A result that could not be saved, that the preview would not make shorter, or that was condensed before stays as it is. The file holds only a result's text: when the result also held images (or documents, videos), they leave the context with it, and the preview says how many and that the raw message log keeps them.
 
-Every path runs `SummaryCompaction.compact()` in a worker thread through `run_off_loop` (`engine/runner.py`), so the event loop keeps serving while the summary call blocks. A stop waits for the worker, because the worker rewrites the transcript when the summary returns.
+Paths B, D and E, and path A when it cannot wait, run `SummaryCompaction.compact()` in a worker thread through `run_off_loop` (`engine/runner.py`), so the event loop keeps serving while the summary call blocks. A stop waits for that worker, because it rewrites the transcript when the summary returns.
 
 Between turns the runner keeps the cached prompt alive: it re-reads it 60 s before it expires (`CACHE_KEEPALIVE_LEAD_S`), at most twice (`CACHE_KEEPALIVE_PINGS`). A turn start, a reset and a manual compaction stop this keep-alive. During a manual compaction a ping would read the transcript while the worker rewrites it.
+
+### 3.1 In the background
+
+Until 2026-12-29 the agent stood still while its summary was written. In one session that day 25 summaries took 103 of about 251 active minutes. Now the agent goes on, and the runner puts the summary in when it is there.
+
+```mermaid
+sequenceDiagram
+  participant Agent as Agent loop
+  participant Runner
+  participant Worker as Summary thread
+  Agent->>Runner: reply 1 (context past 70%)
+  Runner->>Worker: plan: messages 1..n, cut at k
+  Agent->>Agent: tools, replies 2, 3, 4 with the full history
+  Worker-->>Runner: summary of messages 1..k
+  Agent->>Runner: before request 5
+  Runner->>Runner: apply: summary + messages k+1 and later
+  Agent->>Agent: request 5 with the summary
+```
+
+`compact()` is three steps, and the runner can run them apart:
+
+1. `plan` reads the transcript once: the cut, the messages before it, and the ids of the entries it covers. It makes no model call.
+2. `write` makes the model calls in a thread of its own (`run_in_background`, a daemon thread, so the process can exit). It reads only the plan.
+3. `apply` puts the summary in the place of what it covers. It makes no model call, so nothing can run in between. Everything after the cut stays word for word, also what came after the plan.
+
+Rules:
+
+- A summary starts after a reply (`_start_summary_if_due`), also after the last reply of a turn. The provider then has the whole conversation in its cache, so the summary reads it cheaply.
+- One is written at a time.
+- `apply` first checks that the transcript still starts with the entries of the plan (`still_applies`). After an edit, a delete or a pin in that part the summary is thrown away (`compaction_skipped`).
+- When the summary comes back between turns, it goes in at once and the transcript is saved.
+- A stop ends the wait for a summary, not the summary.
+- `reset()` drops it (`drop_summary`). So does the end of a sub-agent's run.
+- Working memory from Call B is applied in `apply`, not in the thread: the running turn writes it too.
 
 ## 4 — Inside `SummaryCompaction.compact()`
 
@@ -83,6 +117,7 @@ flowchart LR
 5. **Call A** writes the summary. It tries these in order:
    - On Claude models with `compact-2026-09-04`, the API writes it (`AnthropicProvider.compact_messages`). The request is the messages before the cut with the session's own tools, system prompt and effort, so it reads the prompt cache. The API returns a signed block, which leads every later request byte for byte. With it, the steps after the summary keep their thinking; with a summary of our own they lose it. If the API refuses a block later, the provider sends its text from then on (`compaction_block_refused`).
    - On other models, the session's prompt with the instruction (`CONTINUATION_SUMMARY_PROMPT`) as a new user turn, at the session's own effort. A reply that calls a tool is asked for once more with tools off.
+   - Both get the same instruction (`_summary_body`). It asks for at most 7,000 words (`SUMMARY_TARGET_WORDS`, 3% of the window on a small model), about 12,000 tokens, however many summaries came before. Open work and the user's rules are kept in full. Finished work gets a few lines: what came out, where it is, why. A long text is named, not copied: `recall` finds it by its first words. Until 2026-12-29 the instruction said that length is no problem and to keep every fact of the last summary, and over 25 summaries they grew from 12,000 to 63,000 tokens and from 100 to 390 seconds.
    - Without a prompt, or when both fail, a digest of the older messages (`_format_conversation`) with `SUMMARY_PROMPT` or `SUMMARY_UPDATE_PROMPT`. A message over 2,000 characters keeps its first 1,200 and last 600. A digest over 400,000 characters keeps its start and its end.
 6. **Call B** extracts working memory (a summary, the actions completed, the entities), when the caller passes a sink (`on_working_memory_upserts`). It runs at the same time as Call A, or after it when the cache is cold, because Call A then writes the cache that Call B reads. It is best effort and has 90 s (`WORKING_MEMORY_CALL_TIMEOUT_S`).
 7. Call A has `summary_call_timeout_s(tokens)`: 300 s plus 1 s per 1,000 tokens, at most 900 s. If it fails with an overflow error, a plain fallback summary is used. Any other error fails the compaction.
@@ -173,6 +208,7 @@ Paths A and B build their events with it. Their `tokens_before` and `tokens_afte
 | Signal | A | B | C | D | E |
 |---|---|---|---|---|---|
 | `compaction_start` event to the renderer | yes | yes | yes | yes | no (the gateway posts its own notice) |
+| `background: true` in its events | yes, unless it had to wait | no | yes | no | no |
 | `compaction_complete` event to the renderer | yes | yes | yes | yes | yes |
 | Event on failure | `compaction_skipped` | `compaction_skipped` | `compaction_skipped` | `compaction_skipped` | `compaction_failed` |
 | `compaction_event` rows in telemetry | yes | yes | yes | yes | yes |
@@ -305,11 +341,11 @@ ts                         <unix epoch float>
 
 ### The three channels
 
-They give the agent a chance to call `summarize_context` itself before the runtime compacts at 70%. None of them compacts anything.
+They tell the agent how full the context is, and that the runtime summarizes in the background, so that it goes on with its work. None of them compacts anything. Until 2026-12-29 they urged it to call `summarize_context` from 40% on.
 
-- **Channel 1** is a tag on each tool result, `[ctx: NN% (used/usable) · advisory]`, from `_build_pressure_tag` in `bridge/freyja_bridge.py`. It starts at 25%. Past 70% the advisory says the runtime compacts the history before its next request.
+- **Channel 1** is a tag on each tool result, `[ctx: NN% (used/usable) · advisory]`, from `_build_pressure_tag` in `bridge/freyja_bridge.py`. It starts at 25%. Past 70%, or while a summary is written, the advisory says that the older part is summarized in the background.
 - **Channel 2** is a `<system-reminder>` at the end of the last user message, from `_augment_messages_with_pressure_note` in `engine/runner.py`. It starts at 40% and names the 10-point band. It sits after every cache breakpoint, so it does not break the cache.
-- **Channel 3** is a one-shot advisory, `[!CTX PRESSURE: window crossed X-Y% during this turn ...]`, put in front of the next tool result. `mark_channel3_crossing` sets it when the band rises into 55% or more during a turn; the bridge's tool-result wrapper takes it with `consume_channel3_advisory`. It says that past 70% the runtime compacts the history before its next request. Nothing counts or rejects tool calls.
+- **Channel 3** is a one-shot advisory, `[!CTX PRESSURE: window crossed X-Y% during this turn ...]`, put in front of the next tool result. `mark_channel3_crossing` sets it when the band rises into 55% or more during a turn; the bridge's tool-result wrapper takes it with `consume_channel3_advisory`. It says from which size on the runtime summarizes in the background. Nothing counts or rejects tool calls.
 
 ### Caveats
 
@@ -470,3 +506,4 @@ The tool returns a JSON body (`{action, path, bytes, content, ...}`). The agent 
 - 2026-11-06 (this round): a halved result is saved whole under `~/.freyja/truncated` and its marker names the file; halving rows carry the size before and after, and the 70% check after halving uses the smaller size; a manual compaction stops the keep-alive; restore compactions write telemetry and `compactions.jsonl`; a sub-agent's call reports move to the event loop; the accumulator takes a call's usage before the call is reported; the turn after a manual compaction keeps the size it left; the sync runner takes `on_llm_call`.
 - 2026-11-06 (pruning round): a cheap `summarize_context` scope saves each result whole before it condenses it, and the preview names the file; a restored session keeps writing `raw_messages.jsonl`; a sub-agent writes the same log beside its sidecars, and its export reads each result whole from it; halving starts at 40% measured, keeps the newest 10 results whole and leaves results under 2,000 characters alone.
 - 2026-12-28: a compaction can cut inside a long turn and keeps the newest 80k tokens of steps; images count as tokens; nothing edits history between summaries (halving, screenshot, appshot and skill pruning are gone); code carries the user's messages, facts, actions, skills and picture files over every summary; Claude's API writes and signs the summary; `recall` reads messages in full; Gemini receives the summary (its provider left out every system message in the history before).
+- 2026-12-29: summaries are written in the background while the agent goes on (section 3.1), a request waits only past 85%, and they have a size target instead of growing with every summary (section 4). Images that Claude takes by file ID no longer count towards the request's size.

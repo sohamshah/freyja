@@ -260,6 +260,17 @@ async def test_compaction_continues_the_cached_prompt():
     assert runner.cached_prompt_prefix(session.transcript) is None
 
 
+def test_a_small_window_gets_a_smaller_summary_and_recall_is_named_only_when_there():
+    from engine.constants import SUMMARY_TARGET_WORDS
+
+    def body(window, **kw):
+        return SummaryCompaction(**kw)._summary_body([], "We did a.", carried_before=True, kept_shown=False, window=window)
+
+    assert f"at most {SUMMARY_TARGET_WORDS:,} words" in body(1_000_000)
+    assert "at most 3,800 words" in body(128_000)
+    assert "recall" in body(0, archive_hint="call recall") and "recall" not in body(0)
+
+
 async def test_the_instruction_names_the_messages_kept_verbatim():
     provider, runner, session = await _ran(
         list(_LONG_SESSION), turns=_TWO_TURNS, compaction=SummaryCompaction(),

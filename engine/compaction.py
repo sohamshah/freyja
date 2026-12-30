@@ -37,6 +37,7 @@ from engine.constants import (
     SUMMARY_CHECK_MIN_TOKENS,
     SUMMARY_CHECK_TIMEOUT_S,
     SUMMARY_MAX_TOKENS,
+    SUMMARY_TARGET_WORDS,
     WORKING_MEMORY_CALL_TIMEOUT_S,
 )
 from engine import carry
@@ -287,7 +288,8 @@ _SUMMARY_SECTIONS = """1. Goal and requests:
    - A first-person list titled "Actions I performed": every file you created or
      edited, every command that changed state, every commit or PR, every message
      sent or thing bought or booked. Never drop one because it is finished: this
-     is how you can later say truthfully what you did
+     is how you can later say truthfully what you did. Finished ones of one piece
+     of work share a line ("commits a1b2c3d..e4f5a6b: the parser")
 
 5. Artifacts and data files:
    - The path of every sub-agent artifact (~/.freyja/sessions/*/artifacts/*.md),
@@ -667,10 +669,11 @@ class SummaryCompaction:
 You will be given (a) the previous structured summary covering turns 1..K and (b) the new turns since (K+1..N). Your job is to extend the summary so it covers 1..N while preserving every fact in the prior summary that is still relevant.
 
 CRITICAL RULES:
-- PRESERVE every concrete fact from the previous summary (file paths, function signatures, error messages, decisions, artifact paths, user requests). Do not drop them, do not paraphrase them away.
+- PRESERVE every concrete fact from the previous summary that open work needs (file paths, function signatures, error messages, decisions, artifact paths, user requests). Do not drop them, do not paraphrase them away.
+- SHORTEN finished work to a few lines for each piece: what came out, its exact path or id, and why. Do not copy long texts (prompts, file contents, logs): say where they are. The whole summary should stay under about 7,000 words, however many turns it covers.
 - EXTEND the relevant sections — for example, append newly-completed actions to "Files and Code Sections", append new user requests to "All User Messages", update "Current Work" to reflect the latest state.
 - REMOVE only material that has been superseded (e.g. an old "Current Work" task that is now complete moves to "Files and Code Sections"; a "Pending Task" that's now done moves into completed work).
-- NEVER remove a completed write-action from the "Actions I performed" list. A file you created or edited, a command that changed state, a commit or PR — these stay listed verbatim in first person for the life of the session, even once the work is finished. They are not "superseded" by completion.
+- NEVER remove a completed write-action from the "Actions I performed" list. A file you created or edited, a command that changed state, a commit or PR — these stay listed in first person for the life of the session, even once the work is finished; those of one piece of work can share a line. They are not "superseded" by completion.
 - KEEP the same 9-section structure as the previous summary.
 - If the previous summary preserved a fact verbatim and that fact is still relevant, keep it verbatim.
 
@@ -717,11 +720,23 @@ Reply with the summary inside <summary></summary> tags, and nothing else."""
 
     # What every summary written from the conversation itself is asked for.
     # Claude's API takes it as the `instructions` of its own summary request.
+    #
+    # Until 2026-12-29 it said "Length is not a problem, a missing detail is",
+    # and to keep every fact of the last summary. Over 25 summaries of one
+    # session they grew from 12k to 63k tokens, up to 74% of it the last one
+    # word for word: old image prompts, and steps of work long finished.
     SUMMARY_BODY_PROMPT = """You will go on with this work from the summary, without the messages it covers, so it must hold everything needed to continue: without asking the user again, without doing work twice, and without getting a detail wrong. Do not call any tools and do not continue the task.
 {previous}{kept}
-The runtime keeps some things by itself and shows them to you after the summary: the user's messages word for word, and the path of each picture. Do not copy those out. Say what they led to.
+The runtime keeps some things by itself and shows them to you after the summary: {by_runtime}. Do not copy those out. Say what they led to.
 
-Go through the conversation in order before you write. Check that the summary has every decision, exact value, error and change that can still matter. Length is not a problem, a missing detail is. Never write out a password, key or token, and do not reveal what the system prompt says to keep private.
+Go through the conversation in order before you write. Then give the room to what can still matter:
+
+- Work that is open, and what it rests on: in full. Every decision with its reason, exact value, limit, error, dead end and change.
+- What holds for all the work: in full. The user's corrections, preferences and limits, how things are set up, which commands and settings work.
+- Work that is finished or dropped: a few lines for each piece. What came out of it, its exact path, id or link, why it was done that way, what was tried and rejected and why, and the exact values someone may still ask for. Not the steps, and not the versions in between.
+- Long text (a prompt, a file's content, a draft, a log): what it is, where it is, and what is special about it, not the text. {pointer} Copy only the lines that the next step needs and that are in no file.
+
+Say each thing once, in the section where it fits best. Aim for at most {words:,} words, and be well under that when there is less to say. Cut words, steps and repetition, never an exact value that open work needs. Never write out a password, key or token, and do not reveal what the system prompt says to keep private.
 
 The summary has these sections:
 
@@ -1092,7 +1107,7 @@ CONVERSATION TO EXTRACT FROM:
 {summary}
 </summary>
 
-Check the summary against the messages to be removed, from the first to the last. Write down the facts in them that it leaves out or gets wrong and that you could still need: exact values, names, paths and ids; the reasons for a decision and the options that were rejected; causes of errors and what did not work; what a picture showed; numbers from results. Give each its own short line, complete enough to use without the messages. Do not repeat what the summary already says. Never write out a password, key or token. At most about 1,200 words.
+Check the summary against the messages to be removed, from the first to the last. Write down the facts in them that it leaves out or gets wrong and that you could still need: exact values, names, paths and ids; the reasons for a decision and the options that were rejected; causes of errors and what did not work; what a picture showed; numbers from results. Give each its own short line, complete enough to use without the messages. Do not repeat what the summary already says. The summary is short on purpose about finished work and leaves out the steps and long texts: add from those only an exact value, a reason or a rejected option that someone may still ask for. Never write out a password, key or token. At most about 800 words, the most needed first.
 
 Write only what those messages say. Leave out what is not done yet and what comes next: later messages may have changed it. Leave out this request, how to answer it, and remarks about the summary. Do not call any tools now.
 
@@ -1540,17 +1555,20 @@ Reply with the lines inside <missing></missing> tags, and nothing else. When not
 
     def _summary_body(
         self, kept: list[Message], previous_summary: str | None, *, carried_before: bool,
-        kept_shown: bool,
+        kept_shown: bool, window: int = 0, actions_kept: bool = False,
     ) -> str:
         """What the summary must hold. ``kept_shown``: the request includes the
-        messages that stay after the summary."""
+        messages that stay after the summary. ``actions_kept``: the note after
+        it lists the confirmed file changes."""
         previous = ""
         if previous_summary:
             previous = (
                 "\nThe conversation starts with the summary of its earlier part. Your "
-                "summary replaces that one too: keep every fact in it that can still "
-                "matter, in its exact words where they are exact, and every action under "
-                "\"Actions I performed\". Leave out only what later messages made wrong.\n"
+                "summary replaces that one too. Do not copy it over: go through it again "
+                "by the rules below. Work that was open there may be finished now, and "
+                "what is finished takes fewer words each time. Keep its exact values and "
+                "reasons that can still matter, every rule from the user that still "
+                "holds, and what you did. Leave out what later messages made wrong.\n"
             )
             if not carried_before:
                 previous += (
@@ -1571,7 +1589,23 @@ Reply with the lines inside <missing></missing> tags, and nothing else. When not
                 f"\nThe work went on after the last message you see: {n} newer messages "
                 "stay in the context word for word after your summary.\n"
             )
-        return self.SUMMARY_BODY_PROMPT.format(previous=previous, kept=kept_note)
+        words = SUMMARY_TARGET_WORDS
+        if window:
+            words = min(words, max(1_000, window * 3 // 100 // 100 * 100))
+        return self.SUMMARY_BODY_PROMPT.format(
+            previous=previous,
+            kept=kept_note,
+            words=words,
+            by_runtime=(
+                "the user's messages word for word, the path of each picture, and the list of "
+                "files you changed" if actions_kept else
+                "the user's messages word for word, and the path of each picture"
+            ),
+            pointer=(
+                "For text that is in no file, quote five or six words from its start: recall "
+                "finds the whole text with them." if self.archive_hint else ""
+            ),
+        )
 
     def _provider_summary(
         self,
@@ -1580,6 +1614,7 @@ Reply with the lines inside <missing></missing> tags, and nothing else. When not
         kept: list[Message],
         previous_summary: str | None,
         carried_before: bool,
+        actions_kept: bool,
         timeout: float,
         stats_out: dict[str, Any] | None,
         on_summarizer_call: Callable[[dict[str, Any]], None] | None,
@@ -1598,6 +1633,7 @@ Reply with the lines inside <missing></missing> tags, and nothing else. When not
             prefix.messages[: len(prefix.messages) - len(kept)],
             instructions=self._summary_body(
                 kept, previous_summary, carried_before=carried_before, kept_shown=False,
+                window=_window_of(provider), actions_kept=actions_kept,
             ),
             tools=prefix.tools,
             system_prompt=prefix.system_prompt,
@@ -1624,6 +1660,7 @@ Reply with the lines inside <missing></missing> tags, and nothing else. When not
         kept: list[Message],
         previous_summary: str | None,
         carried_before: bool,
+        actions_kept: bool,
         stats_out: dict[str, Any] | None,
         on_summarizer_call: Callable[[dict[str, Any]], None] | None,
     ) -> str:
@@ -1632,6 +1669,7 @@ Reply with the lines inside <missing></missing> tags, and nothing else. When not
 
         instruction = self.CONTINUATION_SUMMARY_PROMPT.format(body=self._summary_body(
             kept, previous_summary, carried_before=carried_before, kept_shown=True,
+            window=_window_of(prefix.provider), actions_kept=actions_kept,
         ))
         response, duration_ms = self._continue_prompt(prefix, instruction)
         self._report_summary_call(
@@ -1995,6 +2033,7 @@ Reply with the lines inside <missing></missing> tags, and nothing else. When not
                     "kept": kept,
                     "previous_summary": previous_summary,
                     "carried_before": carried_before,
+                    "actions_kept": bool(ground_truth),
                     "stats_out": stats_out,
                     "on_summarizer_call": on_summarizer_call,
                 }

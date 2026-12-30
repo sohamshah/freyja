@@ -10,6 +10,7 @@ trend, and the compaction card's percentage, read these two fields.
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from types import ModuleType
 
@@ -78,6 +79,13 @@ async def test_a_manual_compaction_reports_both_sizes_by_the_tokenizer(monkeypat
                                 tokens_after=4_000)
 
     monkeypatch.setattr(SummaryCompaction, "compact", _compact)
+    # While one is being written, /compact waits for that one and makes no other.
+    finished: list[bool] = []
+    runner._pending, runner.finish_summary = object(), lambda: asyncio.sleep(0, finished.append(True))
+    await sess.force_compact()
+    assert finished == [True] and size["tokens"] == 25_000
+    runner._pending = None
+
     await sess.force_compact()
 
     complete = [r for r in rows if r.get("subtype") == "compaction_complete"][0]

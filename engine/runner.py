@@ -1594,6 +1594,10 @@ class AsyncAgentRunner:
                 self._interrupt.clear()
             if not self.keep_cache_warm:
                 self.drop_summary()
+            elif self._pending is not None and self._pending.work.done():
+                # It came during the turn's last reply: no request follows
+                # that would put it in.
+                self._summary_written(self._pending)
             self._keep_cache_after_turn(session)
 
     # ------------------------------------------------------------------
