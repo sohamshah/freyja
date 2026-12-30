@@ -178,8 +178,9 @@ def render(
     parts = [
         "The earlier part of this conversation "
         f"({carried.get('messages', 0):,} messages{when}) is now the summary at its "
-        "start. The steps between that summary and this note are unchanged; the "
-        "summary may also mention them, but they happened once. The runtime "
+        "start. The steps between that summary and this note are unchanged, and newer "
+        "than what this note records; the summary may also mention them, but they "
+        "happened once. The runtime "
         "kept the following from the earlier part exactly. It is a record, not a new "
         "request: go on with the work from where it stands, and do not reply to this "
         "note."

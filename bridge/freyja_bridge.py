@@ -13422,7 +13422,9 @@ class _BridgeSession:
             "<system-reminder>\n"
             "Context was just compacted. Here are your structured working "
             "notes (durable; re-read any time with working_memory(action="
-            "'read')):\n\n"
+            "'read')). They say how things stood when the summary was started, "
+            "and you went on while it was written: where a step above says "
+            "otherwise, the step is right.\n\n"
             f"{rendered}\n"
             "</system-reminder>"
         )

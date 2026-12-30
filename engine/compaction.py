@@ -135,7 +135,11 @@ def message_signature(messages: list[Message]) -> int:
 # result for yet: the call that asked for the summary, and any calls after it
 # in the same batch. Both APIs reject a tool call without a result. The real
 # results are added after the summary, as usual.
-_NOT_RUN_YET = "[Not run yet: the conversation is summarized first.]"
+_NOT_RUN_YET = (
+    "[This call is running now. Its result comes after this message and stays in the "
+    "conversation. Write nothing about its outcome: not that it failed, did not run or "
+    "was put off.]"
+)
 
 # The summary runs at the session's own effort: it is what the rest of the work
 # stands on. The working-memory request runs at low, and only where the provider
