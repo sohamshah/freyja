@@ -43,6 +43,7 @@ from engine.providers import (
     ProviderResponse,
     RateLimitError,
     ToolCallResponse,
+    whole_reply_timeout_s,
 )
 from engine.tools import ToolDefinition
 from engine.types import (
@@ -1070,7 +1071,12 @@ class OpenAIProvider:
         )
 
         try:
-            response = self._client.responses.create(**request_params)
+            response = self._client.responses.create(
+                **request_params,
+                timeout=whole_reply_timeout_s(
+                    self._config.timeout, request_params.get("max_output_tokens"),
+                ),
+            )
         except OpenAIAuthError as auth_error:
             raise AuthenticationError(str(auth_error)) from auth_error
         except APIStatusError as status_error:

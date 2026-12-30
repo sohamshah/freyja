@@ -21,7 +21,11 @@ from datetime import date, datetime, timezone
 from dataclasses import dataclass, field
 from typing import Any, TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
-from engine.constants import CONTEXT_COMPACTION_THRESHOLD, PRICE_STEP_COMPACTION_FRACTION
+from engine.constants import (
+    CONTEXT_COMPACTION_THRESHOLD,
+    PRICE_STEP_COMPACTION_FRACTION,
+    SUMMARY_CALL_TIMEOUT_MAX_S,
+)
 from engine.types import (
     APIUsage,
     FailoverReason,
@@ -1012,6 +1016,32 @@ MODEL_LONG_PROMPT_PRICING_PER_M: dict[str, tuple[int, _Rates]] = {
     "gpt-5.4-pro": (272_000, (60.0, 270.0, 60.0)),
     "gemini-3.1-pro-preview": (200_000, (4.0, 18.0, 0.40)),
 }
+
+
+def whole_reply_timeout_s(floor: float, max_tokens: int | None) -> float:
+    """How long to wait for a reply that is not streamed. The host sends
+    nothing before the last token, so the client's fixed timeout is a limit on
+    the length of the reply. Fireworks took 55 to 102 s for 13,000 to 28,000
+    tokens (2026-12-29), close to its 120 s limit. 40 tokens a second allows
+    for a busy host."""
+    return max(floor, min(SUMMARY_CALL_TIMEOUT_MAX_S, (max_tokens or 0) / 40))
+
+
+def chat_completions_usage(raw: Any) -> APIUsage:
+    """The usage of a chat-completions reply. ``prompt_tokens`` includes the
+    tokens read from the cache; APIUsage counts those apart from the input."""
+    if raw is None:
+        return APIUsage()
+    prompt = getattr(raw, "prompt_tokens", 0) or 0
+    read = getattr(getattr(raw, "prompt_tokens_details", None), "cached_tokens", 0) or 0
+    read = min(read, prompt) if isinstance(read, int) else 0
+    details = getattr(raw, "completion_tokens_details", None)
+    return APIUsage(
+        input_tokens=prompt - read,
+        output_tokens=getattr(raw, "completion_tokens", 0) or 0,
+        cache_read_tokens=read,
+        reasoning_tokens=getattr(details, "reasoning_tokens", 0) or 0,
+    )
 
 
 def long_prompt_threshold(model_id: str) -> int | None:

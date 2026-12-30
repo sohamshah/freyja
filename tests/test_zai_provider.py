@@ -152,7 +152,9 @@ def test_flash_sends_images_as_image_url_parts():
 def test_request_always_sends_thinking_enabled_on_the_zai_ladder(thinking, effort):
     kwargs = _provider()._build_request(_hi(), thinking=thinking)
     assert kwargs["reasoning_effort"] == effort
-    assert kwargs["extra_body"] == {"thinking": {"type": "enabled"}}
+    # clear_thinking False: a user message inside a turn (the note after a
+    # summary) must not cost the model the reasoning of that turn's steps.
+    assert kwargs["extra_body"] == {"thinking": {"type": "enabled", "clear_thinking": False}}
 
 
 @pytest.mark.asyncio

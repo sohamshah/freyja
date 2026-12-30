@@ -225,6 +225,13 @@ class GoogleProvider:
         return self._config.context_window
 
     @property
+    def prompt_cache_ttl_s(self) -> float:
+        """Gemini 2.5 and later cache by themselves. No time is promised before
+        2027-01-12, when it becomes at least 5 minutes
+        (https://ai.google.dev/gemini-api/docs/caching)."""
+        return 300.0
+
+    @property
     def media_limits(self) -> MediaLimits:
         """https://ai.google.dev/gemini-api/docs/image-understanding: 3,600
         images, but 20 MB for a whole request with images inline, as here.

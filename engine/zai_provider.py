@@ -53,6 +53,8 @@ from engine.providers import (
     ProviderResponse,
     RateLimitError,
     ToolCallResponse,
+    chat_completions_usage,
+    whole_reply_timeout_s,
 )
 from engine.tools import ToolDefinition
 from engine.types import (
@@ -243,7 +245,12 @@ class ZaiProvider:
         )
 
         try:
-            response = self._client.chat.completions.create(**request_kwargs)
+            response = self._client.chat.completions.create(
+                **request_kwargs,
+                timeout=whole_reply_timeout_s(
+                    self._config.timeout, request_kwargs.get("max_completion_tokens"),
+                ),
+            )
         except OpenAIAuthError as e:
             raise AuthenticationError(str(e)) from e
         except APIStatusError as e:
@@ -341,10 +348,7 @@ class ZaiProvider:
         choice = response.choices[0] if response.choices else None
         content = (choice.message.content or "") if choice else ""
         stop_reason = choice.finish_reason if choice else None
-        usage = APIUsage(
-            input_tokens=response.usage.prompt_tokens if response.usage else 0,
-            output_tokens=response.usage.completion_tokens if response.usage else 0,
-        )
+        usage = chat_completions_usage(response.usage)
 
         logger.info(
             "complete_structured RAW ← %s | schema=%s | stop=%s | content_len=%d | in=%d out=%d | preview=%.300s",
@@ -509,12 +513,7 @@ class ZaiProvider:
 
             async for chunk in stream:
                 if chunk.usage:
-                    details = getattr(chunk.usage, "completion_tokens_details", None)
-                    usage = APIUsage(
-                        input_tokens=chunk.usage.prompt_tokens or 0,
-                        output_tokens=chunk.usage.completion_tokens or 0,
-                        reasoning_tokens=getattr(details, "reasoning_tokens", 0) or 0,
-                    )
+                    usage = chat_completions_usage(chunk.usage)
 
                 if not chunk.choices:
                     continue
@@ -654,7 +653,10 @@ class ZaiProvider:
             "messages": openai_messages,
             # Thinking is mandatory on GLM-5.3 — "disabled" 400s (code 1210).
             "reasoning_effort": self._resolve_reasoning_effort(thinking),
-            "extra_body": {"thinking": {"type": "enabled"}},
+            # Before GLM-5.4 this API drops the reasoning before the newest
+            # user message unless told not to, and Freyja adds user messages
+            # inside a turn (https://docs.z.ai/guides/capabilities/thinking-mode).
+            "extra_body": {"thinking": {"type": "enabled", "clear_thinking": False}},
         }
 
         if tools:
@@ -784,16 +786,7 @@ class ZaiProvider:
                         )
                     )
 
-        reasoning_tokens = 0
-        if response.usage:
-            details = getattr(response.usage, "completion_tokens_details", None)
-            reasoning_tokens = getattr(details, "reasoning_tokens", 0) or 0
-
-        usage = APIUsage(
-            input_tokens=response.usage.prompt_tokens if response.usage else 0,
-            output_tokens=response.usage.completion_tokens if response.usage else 0,
-            reasoning_tokens=reasoning_tokens,
-        )
+        usage = chat_completions_usage(response.usage)
 
         stop_reason = "end_turn"
         if choice and choice.finish_reason == "tool_calls":

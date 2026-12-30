@@ -41,6 +41,7 @@ from engine.constants import (
 )
 from engine import carry
 from engine.session import TranscriptManager, estimate_message_tokens
+from engine.tokenizer import count_tokens
 from engine.types import APIUsage, ImageBlock, Message, ThinkingConfig
 
 if TYPE_CHECKING:
@@ -91,6 +92,33 @@ class PromptPrefix:
     cached_messages: int | None = None
     """How many of ``messages`` the last call sent, its reply included. None
     without the cache, or when nothing follows them."""
+
+    def before(self, kept: list[Message]) -> "PromptPrefix":
+        """The same prompt without its last messages, ``kept``. It ends where
+        an earlier request of the session ended, so the cache has it too."""
+        return dataclasses.replace(self, messages=self.messages[: len(self.messages) - len(kept)])
+
+    def past_price_step(self) -> bool:
+        """Whether a call with this prompt is billed at the model's long-prompt
+        rate. 3% of the step is left for the instruction and for the
+        difference between our token count and the provider's."""
+        from engine.providers import long_prompt_threshold
+
+        step = long_prompt_threshold(str(getattr(self.provider, "model_id", "") or ""))
+        if step is None:
+            return False
+        fixed = count_tokens(self.system_prompt or "") + sum(
+            count_tokens(f"{t.description}{json.dumps(t.parameters, default=str)}") for t in self.tools or ()
+        )
+        return fixed + sum(estimate_message_tokens(m) for m in self.messages) > step * 0.97
+
+
+SUMMARY_CALL_RETRY_PAUSES_S = (5.0, 20.0)
+"""The waits before the second and the third try of a summary call that the
+provider was too busy to take."""
+
+SUMMARY_CALL_RETRY_WITHIN_S = 60.0
+"""No new try when the first one began longer ago than this, and no longer wait."""
 
 
 def value_signature(value: Any) -> int:
@@ -1630,10 +1658,29 @@ Reply with the lines inside <missing></missing> tags, and nothing else. When not
         """Call A, as a continuation of the session's prompt."""
         from engine.redact import redact_sensitive_text
 
+        before_cut = prefix.before(kept)
+        kept_shown = not (kept and prefix.past_price_step() and not before_cut.past_price_step())
+        if not kept_shown:
+            prefix = before_cut
         instruction = self.CONTINUATION_SUMMARY_PROMPT.format(body=self._summary_body(
-            kept, previous_summary, carried_before=carried_before, kept_shown=True,
+            kept, previous_summary, carried_before=carried_before, kept_shown=kept_shown,
         ))
-        response, duration_ms = self._continue_prompt(prefix, instruction)
+        # The session's own requests go on beside this one and use the same
+        # rate limits. A busy provider is worth a short wait: the digest that
+        # replaces this call holds much less.
+        started = time.monotonic()
+        for pause in (*SUMMARY_CALL_RETRY_PAUSES_S, None):
+            try:
+                response, duration_ms = self._continue_prompt(prefix, instruction)
+                break
+            except Exception as exc:  # noqa: BLE001
+                busy = getattr(exc, "retryable", False) and getattr(exc, "status", None) not in (400, 402)
+                late = time.monotonic() - started > SUMMARY_CALL_RETRY_WITHIN_S
+                if pause is None or not busy or late:
+                    raise
+                pause = min(max(pause, getattr(exc, "retry_after", None) or 0), SUMMARY_CALL_RETRY_WITHIN_S)
+                logger.info("the summary call failed (%s); trying again in %.0f s", exc, pause)
+                time.sleep(pause)
         self._report_summary_call(
             prefix.provider, response, duration_ms,
             continued=True,
