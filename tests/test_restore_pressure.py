@@ -1,11 +1,10 @@
 """A restored session is measured the way the runner measures every turn.
 
 try_restore_transcript decides whether a transcript loaded from disk is
-compacted before its first turn. It compared the tokenizer's count to 70% of
-the model's raw window, where every other check compares the runner's
-measure to 70% of the usable window (the window less the output reserve). A
-transcript between the two was left alone on restore and compacted inside
-its first turn instead.
+compacted before its first turn: only when the first request would wait for
+the summary anyway (SUMMARY_WAIT_FRACTION of the usable window, the window
+less the output reserve). Below that the runner writes one in the background
+after its first reply.
 """
 
 from __future__ import annotations
@@ -95,9 +94,9 @@ def _compactions(rows: list[dict]) -> list[tuple]:
     return [(r["subtype"], r["trigger"], r["reason"]) for r in rows if r["type"] == "compaction_event"]
 
 
-async def test_a_restore_compacts_past_70_percent_of_the_usable_window(monkeypatch, tmp_path, rows):
-    # 680k is 72% of the 950k usable window, but under 70% of the raw 1M.
-    sess, _runner, _session, _provider = _restoring(monkeypatch, tmp_path, tokens=680_000)
+async def test_a_restore_compacts_when_its_first_request_would_wait(monkeypatch, tmp_path, rows):
+    # 830k is 87% of the 950k usable window, but under 85% of the raw 1M.
+    sess, _runner, _session, _provider = _restoring(monkeypatch, tmp_path, tokens=830_000)
 
     with patch("bridge.freyja_bridge.emit"):
         assert await sess.try_restore_transcript()
@@ -108,27 +107,15 @@ async def test_a_restore_compacts_past_70_percent_of_the_usable_window(monkeypat
     ]
 
 
-async def test_a_restore_under_70_percent_of_the_usable_window_is_not_compacted(monkeypatch, tmp_path, rows):
-    sess, _runner, _session, _provider = _restoring(monkeypatch, tmp_path, tokens=650_000)
+async def test_a_restore_with_room_for_a_reply_does_not_wait_for_a_summary(monkeypatch, tmp_path, rows):
+    # 76%: a Slack reply waited minutes for this summary until 2026-12-29.
+    sess, _runner, _session, _provider = _restoring(monkeypatch, tmp_path, tokens=720_000)
 
     with patch("bridge.freyja_bridge.emit"):
         assert await sess.try_restore_transcript()
 
     assert _compactions(rows) == []
 
-
-async def test_a_restore_past_the_price_step_alone_is_not_compacted(monkeypatch, tmp_path, rows):
-    # 400k is past GPT-6.2's 272k price step but 42% of the usable window.
-    # Switching to a session restores it: compacting for the step would pay a
-    # summary for a session that may only be read. Its next request compacts.
-    sess, runner, session, provider = _restoring(monkeypatch, tmp_path, tokens=400_000)
-    provider.model_id = "gpt-6.2-astra"
-
-    with patch("bridge.freyja_bridge.emit"):
-        assert await sess.try_restore_transcript()
-
-    assert _compactions(rows) == []
-    assert runner.context_outlook(session).will_compact
 
 
 # ─── the first turn after a restore ──────────────────────────────────
@@ -160,7 +147,7 @@ async def test_a_restored_sessions_first_call_reads_the_size_it_restored(monkeyp
 
 
 async def test_a_session_compacted_on_restore_starts_from_the_size_the_compaction_left(monkeypatch, tmp_path, rows):
-    sess, runner, session, _provider = _restoring(monkeypatch, tmp_path, tokens=680_000)
+    sess, runner, session, _provider = _restoring(monkeypatch, tmp_path, tokens=830_000)
     with patch("bridge.freyja_bridge.emit"):
         assert await sess.try_restore_transcript()
 

@@ -155,7 +155,9 @@ class SummarizeContextTool:
             tier=ToolTier.WARM,
             description=(
                 "Compact older conversation history into a structured summary so the "
-                "active context window has room for more work.\n\n"
+                "active context window has room for more work. The summary is written in "
+                "the background while you go on. The runtime also starts one by itself when "
+                "the context is about 70% full, so you seldom need this tool.\n\n"
                 "COST — every scope rewrites history, so the next request writes the "
                 "whole prompt to the provider's cache again. That costs as much as "
                 "12-25 cached reads of the prompt: on a 300k-token prompt, dollars "
@@ -310,6 +312,14 @@ class SummarizeContextTool:
                     })
             except Exception:
                 logger.exception("pin_entries application failed")
+
+        # Written while the agent goes on, when its runner can do that.
+        start = getattr(compactor, "in_background", None)
+        if scope not in _CHEAP_SCOPES and callable(start):
+            return await self._start_in_background(
+                call_id, start, session, transcript, scope=scope, level=level,
+                reason=reason, preserve_facts=preserve_facts, pinned=pinned_now,
+            )
 
         # The request's size, as the runtime's compactions count it: the system
         # prompt and the tools go with every request and no compaction removes
@@ -524,6 +534,52 @@ class SummarizeContextTool:
             content=json.dumps(body, indent=2),
             is_error=False,
         )
+
+    async def _start_in_background(
+        self, call_id: str, start: Callable[..., Any], session: Any, transcript: Any, *,
+        scope: str, level: str, reason: str, preserve_facts: list[str], pinned: list[int],
+    ) -> ToolResult:
+        """Have the runner write the summary while the agent goes on. The
+        runner reports how it ends (its compaction events)."""
+        tokens_before = _request_tokens(session, transcript)
+        why_not = await start(
+            session, facts=preserve_facts,
+            details={"scope": scope, "reason": reason[:240] or None},
+        )
+        try:
+            if self._on_summarize_call is not None:
+                self._on_summarize_call({
+                    "scope": scope,
+                    "level_requested": level,
+                    "preserve_facts_count": len(preserve_facts),
+                    "pinned_ordinals": pinned,
+                    "reason": reason[:1000],
+                    "pressure_pct_at_call": (
+                        self._get_current_pressure_pct() if self._get_current_pressure_pct else None
+                    ),
+                    "tokens_before": tokens_before,
+                    "background": True,
+                    "success": why_not is None,
+                    "error": why_not,
+                })
+        except Exception:  # noqa: BLE001
+            logger.exception("summarize_context telemetry failed")
+        if why_not is not None:
+            return _err(call_id, f"No summary: {why_not}")
+        body: dict[str, Any] = {
+            "status": "started",
+            "what_happens": (
+                "The older part of the conversation is being summarized in the background. "
+                "Go on with your work now. The summary goes in by itself before one of your "
+                "next requests, usually within a few minutes, and your newest steps stay as "
+                "they are. Do not call summarize_context again for this."
+            ),
+        }
+        if pinned:
+            body["pinned_ordinals"] = pinned
+        if preserve_facts:
+            body["preserve_facts"] = "kept word for word in the note after the summary"
+        return ToolResult(call_id=call_id, content=json.dumps(body, indent=2), is_error=False)
 
     def _decline_small_prune(
         self, scope: str, session: Any, transcript: Any, compactor: Any, reason: str,

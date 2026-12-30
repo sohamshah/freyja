@@ -98,10 +98,10 @@ def _mirrored(details_by_type: dict, tmp_path) -> dict:
 
 
 async def test_a_pre_request_compaction_reports_both_sizes_by_the_tokenizer(monkeypatch, tmp_path, rows):
-    # The first turn's call measures the prompt at 38k: 76% of the usable
+    # The first turn's call measures the prompt at 44k: 88% of the usable
     # window, so the second turn compacts before its first call.
     details = await _compact_through(
-        monkeypatch, [_end("first done", 38_000), _end("second done", 6_000)], tokenizer_before=25_000,
+        monkeypatch, [_end("first done", 44_000), _end("second done", 6_000)], tokenizer_before=25_000,
     )
 
     complete = details["compaction_complete"]
@@ -109,13 +109,13 @@ async def test_a_pre_request_compaction_reports_both_sizes_by_the_tokenizer(monk
     assert (complete["tokens_before"], complete["tokens_after"]) == (25_000, 5_000)
     assert (complete["context_tokens_before"], complete["context_tokens_after"]) == (25_000, 5_000)
     assert (complete["pressure_pct_before"], complete["pressure_pct_after"]) == (50.0, 10.0)
-    assert (complete["trigger_tokens"], complete["trigger_pressure_pct"]) == (38_000, 76.0)
+    assert (complete["trigger_tokens"], complete["trigger_pressure_pct"]) == (44_000, 88.0)
     start = details["compaction_start"]
-    assert (start["tokens_before"], start["trigger_tokens"]) == (25_000, 38_000)
+    assert (start["tokens_before"], start["trigger_tokens"]) == (25_000, 44_000)
 
     row = _mirrored(details, tmp_path)
     assert (row["tokens_before"], row["tokens_after"]) == (25_000, 5_000)
-    assert (row["trigger_tokens"], row["trigger_pressure_pct"]) == (38_000, 76.0)
+    assert (row["trigger_tokens"], row["trigger_pressure_pct"]) == (44_000, 88.0)
 
 
 async def test_an_overflow_compaction_reports_both_sizes_by_the_tokenizer(monkeypatch, tmp_path, rows):

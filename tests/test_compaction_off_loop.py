@@ -163,9 +163,12 @@ def _types(events: list, kind: str) -> list:
     return [e for e in events if getattr(e, "type", "") == kind]
 
 
-# The second turn's last call reports 40k of the 50k usable window (80%):
-# the request after it compacts before it is sent.
-_PRE_REQUEST_STEPS = [_end("first done"), _tools("c1"), _tools("c2", input_tokens=40_000), _end("second done")]
+# The second turn's last call reports 44k of the 50k usable window (88%):
+# the request after it waits for the summary.
+_PRE_REQUEST_STEPS = [_end("first done"), _tools("c1"), _tools("c2", input_tokens=44_000), _end("second done")]
+# The first turn ends there: the second turn's first request has no summary to
+# wait for, and compacts itself.
+_NO_SUMMARY_STEPS = [_tools("c1"), _tools("c2"), _end("first done", input_tokens=44_000), _end("second done")]
 
 
 @pytest.mark.parametrize("with_working_memory", [False, True])
@@ -225,7 +228,7 @@ async def test_a_stop_during_compaction_waits_for_the_worker_before_the_turn_end
     # transcript to the next turn, a save or a fork) while it still works.
     events: list = []
     release = threading.Event()
-    provider = _SlowSummaryProvider(_PRE_REQUEST_STEPS, release=release)
+    provider = _SlowSummaryProvider(_NO_SUMMARY_STEPS, release=release)
     runner = _runner(provider, events)
     session = Session.create(system_prompt="t")
     await runner.run(session, "first task")
@@ -255,7 +258,7 @@ async def test_an_interrupt_during_compaction_injects_the_message_after_it():
     events: list = []
     queued: list[str] = []
     release = threading.Event()
-    provider = _SlowSummaryProvider(_PRE_REQUEST_STEPS[:3] + [_end("took the follow-up"), _end("spare")],
+    provider = _SlowSummaryProvider(_NO_SUMMARY_STEPS[:3] + [_end("took the follow-up"), _end("spare")],
                                     release=release)
 
     async def _inject(session, iteration):
@@ -344,57 +347,6 @@ async def test_two_summarize_context_calls_in_one_batch_run_one_after_the_other(
     assert provider.summary_requests
     assert in_flight["most"] == 1
     assert sum(e.is_compaction for e in transcript.entries) == 1
-
-
-async def test_an_interrupt_during_summarize_context_waits_for_its_worker():
-    # The runner cuts a tool short on an interrupt and then writes its result
-    # and the operator's message. Those writes must come after the worker's.
-    from bridge.tools.summarize_context_tool import SummarizeContextTool
-
-    events: list = []
-    tool_events: list = []
-    queued: list[str] = []
-    release = threading.Event()
-    summarize_call = ProviderResponse(
-        content="", stop_reason="tool_use", usage=APIUsage(input_tokens=1_000),
-        tool_calls=[ToolCallResponse(id="sc1", name="summarize_context", arguments={"scope": "all"})],
-    )
-    provider = _SlowSummaryProvider(
-        [_tools("c1"), _tools("c2"), _tools("c3"), _end("first done"), summarize_call, _end("took the follow-up")],
-        context_window=1_000_000, release=release,
-    )
-
-    async def _inject(session, iteration):
-        while queued:
-            session.add_user_message(queued.pop(0))
-
-    runner = _runner(provider, events, on_pre_iteration=_inject, has_pending_input=lambda: bool(queued))
-    session = Session.create(system_prompt="t")
-    runner.tool_registry.register(SummarizeContextTool(
-        get_session=lambda: session,
-        get_provider=lambda: provider,
-        get_compactor=lambda: runner.compaction,
-        on_system_event=tool_events.append,
-    ))
-    await runner.run(session, "first task")
-
-    turn = asyncio.create_task(runner.run(session, "now compact"))
-    try:
-        await _once_the_summary_is_in_flight(turn, provider)
-        queued.append("also check the tests")
-        assert runner.request_interrupt()
-    finally:
-        release.set()
-    result = await turn
-
-    assert result.success
-    assert [e["subtype"] for e in tool_events] == ["compaction_start", "compaction_complete"]
-    entries = session.transcript.entries
-    assert entries[0].is_compaction
-    roles = [(e.message.role, e.message.get_text()) for e in entries[1:]]
-    results = [i for i, (role, _) in enumerate(roles) if role == "tool_result"]
-    follow_up = [i for i, (_, text) in enumerate(roles) if "also check the tests" in text]
-    assert len(results) == 1 and len(follow_up) == 1 and results[0] < follow_up[0]
 
 
 # ─── restore and manual compaction (the bridge) ──────────────────────
@@ -494,7 +446,7 @@ async def test_a_stop_during_restore_compaction_waits_for_the_worker(monkeypatch
 
     sess.initialize = _initialize_with_runner
     monkeypatch.setattr(tp, "load_transcript", lambda _id: {"metadata": {}, "transcript": {"entries": [{}]}})
-    monkeypatch.setattr(runner_module, "CONTEXT_COMPACTION_THRESHOLD", 0.0)
+    monkeypatch.setattr(runner_module, "SUMMARY_WAIT_FRACTION", 0.0)
 
     await _stop_while_compacting(sess.try_restore_transcript(), worker)
 

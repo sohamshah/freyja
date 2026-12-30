@@ -753,6 +753,9 @@ class MessageStopEvent(StreamEvent):
 SystemEventType = Literal[
     "compaction_start",
     "compaction_complete",
+    "compaction_skipped",
+    # A request waits for the summary that is being written.
+    "compaction_waiting",
     "context_pruning",
     "media_pruning",
     "tool_truncation",

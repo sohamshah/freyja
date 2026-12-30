@@ -135,12 +135,19 @@ async def test_a_request_near_the_providers_image_limit_is_compacted_not_pruned(
     from engine.runner import RunnerContext
 
     look(18)
-    await runner._ensure_context_room(session, RunnerContext())
+    ctx = RunnerContext()
+    await runner._start_summary_if_due(session, ctx)
+    await runner._ensure_context_room(session, ctx)
     assert session.transcript.count_images() == 18 and not events
     look(1)
-    await runner._ensure_context_room(session, RunnerContext())
-    assert [e.type for e in events] == ["compaction_start", "compaction_complete"]
-    assert 0 < session.transcript.count_images() < 10
+    await runner._start_summary_if_due(session, ctx)
+    assert [e.type for e in events] == ["compaction_start"]
+    # Under the limit the next request keeps all of them and does not wait.
+    assert session.transcript.count_images() == 19
+    look(3)
+    await runner._ensure_context_room(session, ctx)
+    assert events[-1].type == "compaction_complete"
+    assert 3 < session.transcript.count_images() < 13
 
 
 def test_a_second_reading_adds_what_the_summary_left_out_and_never_costs_the_summary(monkeypatch):

@@ -70,7 +70,7 @@ def _restoring_session(monkeypatch, tmp_path, result: CompactionResult):
 
     monkeypatch.setattr(SummaryCompaction, "compact", _compact)
     monkeypatch.setattr(tp, "load_transcript", lambda _id: {"metadata": {}, "transcript": {"entries": [{}]}})
-    monkeypatch.setattr(runner_module, "CONTEXT_COMPACTION_THRESHOLD", 0.0)
+    monkeypatch.setattr(runner_module, "SUMMARY_WAIT_FRACTION", 0.0)
     return sess, logged
 
 

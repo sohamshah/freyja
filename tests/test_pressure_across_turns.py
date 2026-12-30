@@ -276,18 +276,21 @@ async def test_the_turn_after_a_manual_compaction_starts_from_the_size_it_left(m
 
 # ─── what the advisories promise ─────────────────────────────────────
 # Nothing counts or rejects tool calls. Past 70% of the usable window the
-# runtime compacts the history before its next request.
+# runtime summarizes in the background, so no cue tells the agent to stop.
 
 
 async def test_the_crossing_advisory_says_what_happens_past_70_percent():
-    runner, _ = _runner([_tools("c1", 30_000), _end(31_000)])
+    from engine.compaction import SummaryCompaction
+
+    runner, _ = _runner([_tools("c1", 30_000), _end(31_000)], compaction_strategy=SummaryCompaction())
     await runner.run(Session.create(system_prompt="t"), "a task")
 
     advisory = runner.consume_channel3_advisory()
 
     assert "crossed 60-69%" in advisory
     assert "rejected" not in advisory
-    assert "Past 70% the runtime compacts the history before its next request" in advisory
+    assert "From 70% on, the runtime summarizes the older part in the background" in advisory
+    assert "before issuing more tool calls" not in advisory
 
 
 def test_the_tag_past_70_percent_says_what_happens():
@@ -303,7 +306,7 @@ def test_the_tag_past_70_percent_says_what_happens():
 
     assert tag.startswith("[ctx: 72% (36,000/50,000)")
     assert "rejected" not in tag
-    assert "the runtime compacts the history before its next request" in tag
+    assert "the older part is summarized in the background, go on" in tag
 
 
 async def test_a_price_step_nearer_than_the_window_is_what_the_cues_name():
@@ -312,8 +315,10 @@ async def test_a_price_step_nearer_than_the_window_is_what_the_cues_name():
     # 70% of the window, so the cues count toward the step: 150k and 230k are
     # 15% and 23% of the window, which read as "no action needed".
     from bridge.freyja_bridge import _build_pressure_tag
+    from engine.compaction import SummaryCompaction
 
-    runner, provider = _runner([_end(150_000), _tools("c1", 230_000), _end(231_000)])
+    runner, provider = _runner([_end(150_000), _tools("c1", 230_000), _end(231_000)],
+                               compaction_strategy=SummaryCompaction())
     provider.model_id = "gpt-6.2-astra"
     provider.context_window = 1_000_000 + RESERVED
     session = Session.create(system_prompt="t")
@@ -326,7 +331,7 @@ async def test_a_price_step_nearer_than_the_window_is_what_the_cues_name():
     assert "every call costs about 2x" in note
     advisory = runner.consume_channel3_advisory()
     assert "during this turn the prompt grew to 230,000 tokens" in advisory
-    assert "At 244,800 tokens the runtime compacts the history" in advisory
+    assert "From 244,800 tokens on, the runtime summarizes the older part" in advisory
     tag = _build_pressure_tag(runner)
     assert tag.startswith("[ctx: 23% (231,000/1,000,000) · 41,000 tokens short of the 272,000-token price step")
     assert "no action needed" not in tag

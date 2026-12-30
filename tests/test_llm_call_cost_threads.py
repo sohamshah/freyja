@@ -124,7 +124,7 @@ async def test_a_restore_compactions_summary_call_counts(monkeypatch, tmp_path):
 
     monkeypatch.setattr(SummaryCompaction, "compact", _compact)
     monkeypatch.setattr(tp, "load_transcript", lambda _id: {"metadata": {}, "transcript": {"entries": [{}]}})
-    monkeypatch.setattr(runner_module, "CONTEXT_COMPACTION_THRESHOLD", 0.0)
+    monkeypatch.setattr(runner_module, "SUMMARY_WAIT_FRACTION", 0.0)
 
     with patch.object(fb, "emit"):
         assert await sess.try_restore_transcript()

@@ -597,6 +597,7 @@ def test_channel2_pressure_note_rides_on_the_last_user_message(context_tokens, n
     # The bridge wires this producer at construction; a bare __new__ runner
     # has no attribute for _gather_extra_reminders to read.
     runner.get_extra_system_reminders = None
+    runner.compaction, runner._pending = None, None  # noqa: SLF001
 
     messages = [
         Message(role="user", content="initial prompt"),

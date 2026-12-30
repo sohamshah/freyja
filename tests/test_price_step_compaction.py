@@ -115,8 +115,8 @@ async def test_a_compaction_that_leaves_the_prompt_past_the_step_is_not_repeated
 
 
 async def test_after_a_compaction_that_left_the_prompt_past_the_step_the_tag_says_so():
-    # The tag said "the runtime compacts the history before its next
-    # request", which it does not do again this turn.
+    # The tag said that the runtime makes room, which it does not do again
+    # this turn.
     from bridge.freyja_bridge import _build_pressure_tag
 
     tags: list[str] = []
@@ -140,4 +140,4 @@ async def test_after_a_compaction_that_left_the_prompt_past_the_step_the_tag_say
     assert len(tags) == 2
     for tag in tags:
         assert "compaction this turn could not bring the prompt under 244,800 tokens" in tag
-        assert "before its next request" not in tag
+        assert "in the background" not in tag

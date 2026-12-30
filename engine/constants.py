@@ -132,9 +132,8 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
 # ============================================================================
 
 CONTEXT_COMPACTION_THRESHOLD = 0.70
-"""Fraction of EFFECTIVE context window that triggers *runtime-driven*
-LLM compaction. This is the cooperative protocol's safety net — not its
-primary mechanism.
+"""Fraction of EFFECTIVE context window from which the runtime writes a
+summary in the background (AsyncAgentRunner._start_summary_if_due).
 
 History: this constant was lowered to 0.40 in the original Phase-1
 ship, but that put the runtime on top of the soft-band pressure note
@@ -152,7 +151,7 @@ chain in a near-full context. See docs/COMPACTION-DECISION-DRAFT.md."""
 
 PRICE_STEP_COMPACTION_FRACTION = 0.90
 """Fraction of a model's long-prompt price step past which the runtime
-compacts before its next request, when that comes before
+writes a summary in the background, when that comes before
 CONTEXT_COMPACTION_THRESHOLD of the window. Some models bill a whole call at
 a second, higher card once its prompt passes a size
 (``providers.MODEL_LONG_PROMPT_PRICING_PER_M``): GPT-6.x at 272k (2x input,
@@ -162,25 +161,20 @@ session ran most of its calls on the higher card. The 10% margin covers what
 the next request adds before it is measured, so the summary call and the
 call after stay under the step."""
 
+SUMMARY_WAIT_FRACTION = 0.85
+"""Fraction of the effective window past which a request waits for the summary
+that is being written. It starts at CONTEXT_COMPACTION_THRESHOLD (or the price
+step), and the agent goes on working meanwhile: writing one took 2 to 6.5
+minutes on 2026-12-29, in which the agent did nothing. The 15% between the two
+is 142k tokens of new work on a 1M window."""
+
+SUMMARY_RETRY_FRACTION = 0.03
+"""After a summary failed, the context grows by this much of the window before
+the next one starts."""
+
 CONTEXT_AWARENESS_THRESHOLD = 0.25
 """Fraction at which we start appending per-observation token-usage
 tags so the agent has continuous pressure visibility."""
-
-CONTEXT_SOFT_SUGGEST_THRESHOLD = 0.40
-"""Fraction at which the observation tag escalates from informational
-to 'consider summarize_context() at next break'."""
-
-CONTEXT_STRONG_SUGGEST_THRESHOLD = 0.55
-"""Fraction at which we recommend compaction before the agent issues
-more tool calls. Lowered from 0.60 alongside the 0.80 → 0.70 forced-band
-shift so the strong cue stays meaningfully ahead of the runtime
-fallback (was 20 pts of daylight; now 15 pts)."""
-
-CONTEXT_FALLBACK_THRESHOLD = 0.70
-"""Fraction at which the runtime stops trusting the agent to drive
-compaction and forces it. Logged as 'fallback fired' for the training
-corpus — every fallback is a label for 'the agent missed the cue'.
-Kept in sync with CONTEXT_COMPACTION_THRESHOLD."""
 
 KEEP_RECENT_COMPUTER_IMAGES = 4
 """Recent computer-use screenshots kept as image blocks in model history."""

@@ -1091,7 +1091,7 @@ async def test_fork_at_a_message_a_restore_compaction_folded_in_is_cut_from_its_
 
     monkeypatch.setattr(tp, "SESSIONS_DIR", tmp_path / "sessions")
     monkeypatch.setattr(fb, "emit", lambda _ev: None)
-    monkeypatch.setattr(runner_module, "CONTEXT_COMPACTION_THRESHOLD", 0.0)
+    monkeypatch.setattr(runner_module, "SUMMARY_WAIT_FRACTION", 0.0)
     old = Session.create(system_prompt="t")
     for i in range(4):
         (old.add_user_message if i % 2 == 0 else old.add_assistant_message)(f"m{i}")

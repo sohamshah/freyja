@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from bridge.gateway.run import GatewayDaemon, _latest_prompt_tokens
+from engine.compaction import SummaryCompaction
 from engine.runner import AsyncAgentRunner, ContextOutlook
 from engine.session import Session
 
@@ -178,8 +179,14 @@ def test_context_outlook_follows_the_runner_measure():
     assert out.fraction == pytest.approx(out.used_tokens / effective)
     assert not out.will_compact
     assert not out.prompt_cached  # nothing sent yet, so nothing cached
-    # Past 70% of the window left for input the runner compacts first.
+    # The runner has no background summaries here (no strategy), so past 70%
+    # of the window left for input it compacts first.
     runner.usage.last_cache_read = int(effective * 0.71)
+    assert runner.context_outlook(session).will_compact
+    # With them, the next request waits only when the window is nearly full.
+    runner.compaction = SummaryCompaction()
+    assert not runner.context_outlook(session).will_compact
+    runner.usage.last_cache_read = int(effective * 0.86)
     assert runner.context_outlook(session).will_compact
 
     class _NoWindow(_Provider):

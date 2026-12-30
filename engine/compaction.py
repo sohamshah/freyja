@@ -15,7 +15,7 @@ import logging
 import re
 import time
 from abc import abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Protocol, runtime_checkable
 
 from engine.constants import (
@@ -88,6 +88,9 @@ class PromptPrefix:
     cached: bool = True
     """Whether the provider still has it in its cache. A summary reads the
     whole prompt either way; without the cache it is billed at the full rate."""
+    cached_messages: int | None = None
+    """How many of ``messages`` the last call sent, its reply included. None
+    without the cache, or when nothing follows them."""
 
 
 def value_signature(value: Any) -> int:
@@ -584,6 +587,41 @@ class CompactionResult:
         return "\n\n---\n\n".join(part for part in (self.summary, note) if part)
 
 
+@dataclass
+class SummaryPlan:
+    """What one summary covers, read off the transcript at one moment.
+
+    Writing it takes minutes, and the conversation can go on meanwhile: the
+    messages here are the ones before that moment, and ``SummaryCompaction.
+    apply`` leaves alone what came after them."""
+
+    provider: Any
+    cut: int
+    """The first ``cut`` transcript entries are replaced."""
+    entry_ids: tuple[str, ...]
+    """Those entries, and the first one kept."""
+    to_summarize: list[Message]
+    to_keep: list[Message]
+    """The messages after the cut that the summary request shows, or says stay."""
+    prefix: PromptPrefix | None
+    previous_summary: str | None
+    carried_before: bool
+    tokens_before: int
+    tokens_removed: int
+
+
+@dataclass
+class WrittenSummary:
+    """What the model calls for a ``SummaryPlan`` returned."""
+
+    summary: str | None = None
+    block: dict[str, Any] | None = None
+    additions: str | None = None
+    """What the second reading found missing (see ``_missing_from``)."""
+    stats: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
+
+
 # ============================================================================
 # Compaction Strategy Protocol
 # ============================================================================
@@ -750,6 +788,9 @@ CONVERSATION TO EXTRACT FROM:
         # prompt, else None. With one, the summary reads the conversation
         # itself instead of a digest of it.
         self.prompt_source: Callable[[TranscriptManager], PromptPrefix | None] | None = None
+        # Set by that runner too: starts a summary that is written while the
+        # agent goes on (AsyncAgentRunner.summarize_in_background).
+        self.in_background: Callable[..., Any] | None = None
         # How the agent can look up what was removed, for the note after a
         # compaction. None when it has no tool for that.
         self.archive_hint = archive_hint
@@ -788,158 +829,196 @@ CONVERSATION TO EXTRACT FROM:
         cache_write_tokens, duration_ms, cost_usd, call_kind``, so its spend
         shows in the dashboard as compaction overhead (Gap 4).
         """
+        planned = self.plan(transcript, provider)
+        if isinstance(planned, str):
+            return self._nothing_done(transcript, planned)
+        written = self.write(
+            planned,
+            on_summarizer_call=on_summarizer_call,
+            ground_truth=ground_truth,
+            on_working_memory_upserts=on_working_memory_upserts,
+            working_memory_state=working_memory_state,
+            on_working_memory_call_start=on_working_memory_call_start,
+        )
+        return self.apply(
+            transcript, planned, written,
+            ground_truth=ground_truth, preserve_facts=preserve_facts,
+        )
+
+    @staticmethod
+    def _nothing_done(transcript: TranscriptManager, error: str) -> CompactionResult:
+        tokens = transcript.estimate_tokens()
+        return CompactionResult(
+            success=False, summary=None, tokens_before=tokens, tokens_after=tokens, error=error,
+        )
+
+    def plan(self, transcript: TranscriptManager, provider: "ModelProvider") -> SummaryPlan | str:
+        """What to summarize now, or why there is nothing to. Makes no model
+        call and changes nothing."""
         messages = transcript.get_messages()
         tokens_before = transcript.estimate_tokens()
-        messages_before = len(transcript.entries)
-        images_before = _count_images(messages)
-
-        def nothing_done(error: str) -> CompactionResult:
-            return CompactionResult(
-                success=False,
-                summary=None,
-                tokens_before=tokens_before,
-                tokens_after=tokens_before,
-                error=error,
-            )
-
         cut, tokens_removed = self._choose_cut(transcript, messages, provider)
         if cut <= 0:
-            return nothing_done("Nothing to summarize: there is no finished step before the newest one")
+            return "Nothing to summarize: there is no finished step before the newest one"
         if tokens_removed < self.min_tokens:
-            return nothing_done(
+            return (
                 f"Nothing worth summarizing: the part before the newest steps holds "
                 f"~{tokens_removed:,} tokens (at least {self.min_tokens:,} needed)"
             )
-
-        to_summarize = messages[:cut]
-        to_keep = messages[cut:]
-
-        # Iterative path (Gap 2): if the transcript already has a prior
-        # compaction entry, ask the summarizer to EXTEND that summary
-        # rather than re-derive everything from scratch. The previous
-        # compaction's summary is the canonical reference for turns
-        # 1..K; we only need to merge the new turns since then.
+        # With an earlier summary in the transcript, the new one extends it.
+        # get_messages() puts that summary in front as a message; left there,
+        # the digest would hold it twice.
         last_compaction = next((e for e in reversed(transcript.entries) if e.is_compaction), None)
         previous_summary = self._find_previous_summary(transcript)
-        resumed_from_previous = previous_summary is not None
-
-        # When the iterative path is in play, the messages list starts
-        # with the [Previous conversation summary] sys_summary inject
-        # (from TranscriptManager.get_messages). That message carries
-        # the full prior summary text. Without filtering, we'd feed the
-        # previous summary to the summarizer TWICE — once via the
-        # SUMMARY_UPDATE_PROMPT's PREVIOUS SUMMARY: section, and once
-        # embedded in the conversation transcript itself. Strip the
-        # inject from the to_summarize slice in that case so the
-        # summarizer sees only NEW turns.
-        if resumed_from_previous:
-            to_summarize = [
-                m for m in to_summarize
-                if not _is_summary_inject(m)
-            ]
-
-        conversation_text = self._format_conversation(to_summarize)
+        to_summarize = messages[:cut]
+        if previous_summary is not None:
+            to_summarize = [m for m in to_summarize if not _is_summary_inject(m)]
         prefix = self._session_prompt(transcript)
+        shown = messages
+        if prefix is not None and prefix.cached_messages is not None:
+            # The newest results have not been sent yet, so no cache has them.
+            # They stay in the context: the summary need not pay to read them.
+            shown = messages[: max(cut, prefix.cached_messages)]
+            prefix = dataclasses.replace(prefix, messages=shown)
+        return SummaryPlan(
+            provider=provider,
+            cut=cut,
+            entry_ids=tuple(e.id for e in transcript.entries[: cut + 1]),
+            to_summarize=to_summarize,
+            to_keep=shown[cut:],
+            prefix=prefix,
+            previous_summary=previous_summary,
+            carried_before=bool(last_compaction and last_compaction.carried),
+            tokens_before=tokens_before,
+            tokens_removed=tokens_removed,
+        )
 
-        # Collect summarizer-call telemetry so the result can carry it
-        # back to the caller (Gap 4). The hook is fired regardless of
-        # whether the caller passed on_summarizer_call so we get the
-        # stats locally; the callback is just a passthrough.
-        summarizer_stats: dict[str, Any] = {}
-        summary: str | None = None
-        block: dict[str, Any] | None = None
+    def write(
+        self,
+        plan: SummaryPlan,
+        *,
+        on_summarizer_call: "Callable[[dict[str, Any]], None] | None" = None,
+        ground_truth: str | None = None,
+        on_working_memory_upserts: "Callable[[dict[str, Any] | None], None] | None" = None,
+        working_memory_state: str | None = None,
+        on_working_memory_call_start: "Callable[[dict[str, Any]], None] | None" = None,
+        last_resort: bool = True,
+    ) -> WrittenSummary:
+        """The model calls: slow, and they read nothing but the plan, so they
+        can run while the conversation goes on. Never raises.
+
+        ``last_resort``: when no model can read the conversation, list what
+        was said without one. Off while there is room to try again later."""
+        written = WrittenSummary()
         try:
             # Two calls: Call A (prose summary, returned here) and
             # Call B (structured working memory, applied via
             # on_working_memory_upserts). See `_run_summary_and_working_memory`.
-            summary, block = self._run_summary_and_working_memory(
-                conversation_text,
-                provider,
-                previous_summary=previous_summary,
-                stats_out=summarizer_stats,
+            written.summary, written.block = self._run_summary_and_working_memory(
+                self._format_conversation(plan.to_summarize),
+                plan.provider,
+                previous_summary=plan.previous_summary,
+                stats_out=written.stats,
                 on_summarizer_call=on_summarizer_call,
                 ground_truth=ground_truth,
                 working_memory_state=working_memory_state,
                 on_working_memory_upserts=on_working_memory_upserts,
                 on_working_memory_call_start=on_working_memory_call_start,
-                prefix=prefix,
-                kept=to_keep,
-                carried_before=bool(last_compaction and last_compaction.carried),
-                size_tokens=tokens_before,
+                prefix=plan.prefix,
+                kept=plan.to_keep,
+                carried_before=plan.carried_before,
+                size_tokens=plan.tokens_before,
             )
         except Exception as e:
             logger.warning(f"Summary generation failed: {e}")
             error_str = str(e).lower()
-            is_overflow = any(
+            if last_resort and any(
                 term in error_str
                 for term in ("too long", "too large", "context", "token", "exceeds")
-            )
-            if is_overflow:
+            ):
                 logger.info("Using fallback truncation due to context overflow")
-                summary = self._generate_fallback_summary(to_summarize)
+                written.summary = self._generate_fallback_summary(plan.to_summarize)
             else:
-                return nothing_done(str(e))
-
-        if not summary:
-            return nothing_done("Failed to generate summary")
-
-        additions = None
-        if prefix is not None and tokens_removed >= SUMMARY_CHECK_MIN_TOKENS:
-            additions = self._missing_from(
-                summary, prefix, to_keep, summarizer_stats, on_summarizer_call,
-                saw_kept=block is None,
+                written.error = str(e)
+                return written
+        if not written.summary:
+            written.error = "Failed to generate summary"
+        elif plan.prefix is not None and plan.tokens_removed >= SUMMARY_CHECK_MIN_TOKENS:
+            written.additions = self._missing_from(
+                written.summary, plan.prefix, plan.to_keep, written.stats, on_summarizer_call,
+                saw_kept=written.block is None,
             )
+        return written
+
+    def still_applies(self, transcript: TranscriptManager, plan: SummaryPlan) -> bool:
+        """Whether the transcript still starts with what ``plan`` covers. Not
+        after an edit, a delete, a reset, or a pin in the part to remove."""
+        ids = tuple(e.id for e in transcript.entries[: plan.cut + 1])
+        return ids == plan.entry_ids and self._honor_pins(transcript, plan.cut) == plan.cut
+
+    def apply(
+        self,
+        transcript: TranscriptManager,
+        plan: SummaryPlan,
+        written: WrittenSummary,
+        *,
+        ground_truth: str | None = None,
+        preserve_facts: list[str] | None = None,
+    ) -> CompactionResult:
+        """Put the summary in the place of what it covers. Makes no model
+        call. Everything after the cut stays, also what came after the plan."""
+        if written.error or not written.summary:
+            return self._nothing_done(transcript, written.error or "Failed to generate summary")
+        if not self.still_applies(transcript, plan):
+            return self._nothing_done(
+                transcript, "the conversation changed while its summary was written",
+            )
+        summary, stats, cut = written.summary, written.stats, plan.cut
+        tokens_before = transcript.estimate_tokens()
+        messages_before = len(transcript.entries)
+        images_before = _count_images(transcript.get_messages())
+        last_compaction = next((e for e in reversed(transcript.entries) if e.is_compaction), None)
         carried, note = self._carry_over(
             transcript, cut, last_compaction, ground_truth, preserve_facts or [],
-            additions=additions,
-            tokens_removed=tokens_removed,
-            window=_window_of(provider),
+            additions=written.additions,
+            tokens_removed=plan.tokens_removed,
+            window=_window_of(plan.provider),
         )
         transcript.append_compaction(
             summary=summary,
-            first_kept_id=transcript.entries[cut].id,
+            first_kept_id=plan.entry_ids[-1],
             tokens_before=tokens_before,
-            block=block,
+            block=written.block,
             carried=carried,
             note=note,
         )
-
         tokens_after = transcript.estimate_tokens()
-        entries_removed = cut
-        messages_after = len(transcript.entries)
-        images_after = _count_images(transcript.get_messages())
-
         logger.info(
             f"Compaction complete: {tokens_before} -> {tokens_after} tokens, "
-            f"{entries_removed} entries summarized"
+            f"{cut} entries summarized"
         )
-
-        # summary_tokens estimate. ~4 chars/token is the same heuristic
-        # used by append_compaction's tokens_after fallback math; lets
-        # callers forecast prompt-prefix size after compaction.
-        summary_tokens = (len(summary) // 4) if summary else 0
-
         return CompactionResult(
             success=True,
             summary=summary,
             tokens_before=tokens_before,
             tokens_after=tokens_after,
-            resumed_from_previous=resumed_from_previous,
-            entries_removed=entries_removed,
+            resumed_from_previous=plan.previous_summary is not None,
+            entries_removed=cut,
             messages_before=messages_before,
-            messages_after=messages_after,
+            messages_after=len(transcript.entries),
             images_before=images_before,
-            images_after=images_after,
-            summary_tokens=summary_tokens,
+            images_after=_count_images(transcript.get_messages()),
+            # ~4 chars per token, as append_compaction counts it.
+            summary_tokens=len(summary) // 4,
             note=note,
-            summary_signed=block is not None,
-            summarizer_input_tokens=int(summarizer_stats.get("input_tokens", 0) or 0),
-            summarizer_output_tokens=int(summarizer_stats.get("output_tokens", 0) or 0),
-            summarizer_duration_ms=int(summarizer_stats.get("duration_ms", 0) or 0),
-            summarizer_model=summarizer_stats.get("model"),
-            summarizer_cost_usd=summarizer_stats.get("cost_usd"),
-            summarizer_cache_read_tokens=int(summarizer_stats.get("cache_read_tokens", 0) or 0),
-            summary_continued_prompt=bool(summarizer_stats.get("continued", False)),
+            summary_signed=written.block is not None,
+            summarizer_input_tokens=int(stats.get("input_tokens", 0) or 0),
+            summarizer_output_tokens=int(stats.get("output_tokens", 0) or 0),
+            summarizer_duration_ms=int(stats.get("duration_ms", 0) or 0),
+            summarizer_model=stats.get("model"),
+            summarizer_cost_usd=stats.get("cost_usd"),
+            summarizer_cache_read_tokens=int(stats.get("cache_read_tokens", 0) or 0),
+            summary_continued_prompt=bool(stats.get("continued", False)),
         )
 
     def _choose_cut(

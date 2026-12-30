@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+import threading
 import time
 from dataclasses import dataclass, field, replace as dataclass_replace
 from enum import Enum, auto
@@ -27,6 +28,8 @@ from engine.compaction import (
     CompactionStrategy,
     NoOpCompaction,
     PromptPrefix,
+    SummaryPlan,
+    WrittenSummary,
     message_signature,
     value_signature,
 )
@@ -43,6 +46,8 @@ from engine.constants import (
     LOOP_DETECTION_EXEMPT_TOOLS,
     PROMPT_CACHE_TTL_MARGIN_S,
     SUMMARY_REQUEST_HEADROOM_TOKENS,
+    SUMMARY_RETRY_FRACTION,
+    SUMMARY_WAIT_FRACTION,
     PRICE_STEP_COMPACTION_FRACTION,
     PRIMARY_PROBE_MAX_TOKENS,
     STEERING_TAG_CLOSE,
@@ -228,6 +233,37 @@ class _SentPrompt:
     """The transcript's newest compaction entry when the request went out."""
 
 
+@dataclass
+class _RoomNeeded:
+    """Why the context should get smaller."""
+
+    used_tokens: int
+    must_wait: bool
+    """The next request may not fit, so it waits for the summary."""
+    price_step: int | None = None
+    media: str | None = None
+
+
+@dataclass
+class _PendingSummary:
+    """A summary that is being written while the conversation goes on."""
+
+    session: Session
+    plan: SummaryPlan
+    work: asyncio.Future
+    """Resolves to the ``WrittenSummary``."""
+    trigger: str
+    trigger_tokens: int
+    price_step: int | None = None
+    media: str | None = None
+    facts: list[str] = field(default_factory=list)
+    """What the agent asked to keep word for word."""
+    memory: list[dict[str, Any] | None] = field(default_factory=list)
+    """The working memory extracted with it, applied when it is put in."""
+    details: dict[str, Any] = field(default_factory=dict)
+    """More for its events."""
+
+
 def _latest_compaction_id(session: Session) -> str | None:
     """The id of the session transcript's newest compaction entry, or None."""
     try:
@@ -375,6 +411,37 @@ async def run_off_loop(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> 
             task.uncancel()
             task.cancel()
     return work.result()
+
+
+def run_in_background(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> asyncio.Future:
+    """Run blocking ``fn`` in a thread of its own; the future has its result.
+
+    A daemon thread, not one of the pool's: the process waits for those when
+    it exits, and a summary takes minutes."""
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future = loop.create_future()
+
+    def settle(result: Any, error: BaseException | None) -> None:
+        if done.done():
+            return
+        if error is not None:
+            done.set_exception(error)
+        else:
+            done.set_result(result)
+
+    def work() -> None:
+        result, error = None, None
+        try:
+            result = fn(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001
+            error = exc
+        try:
+            loop.call_soon_threadsafe(settle, result, error)
+        except RuntimeError:
+            pass  # the loop closed meanwhile
+
+    threading.Thread(target=work, name="summary", daemon=True).start()
+    return done
 
 
 # When the operator cuts in while a tool that can step aside is running
@@ -1179,7 +1246,7 @@ AsyncSystemEventCallback = Callable[[SystemEvent], Awaitable[None]]
 @dataclass(frozen=True)
 class ContextOutlook:
     """What the next request will meet: the prompt size the runner acts
-    on, the window left for input, whether it will compact before sending,
+    on, the window left for input, whether it will wait for a summary,
     and whether the provider still holds the last prompt in its cache. The
     Slack gateway reads it to say something true about a slow reply."""
 
@@ -1187,9 +1254,6 @@ class ContextOutlook:
     effective_window: int
     will_compact: bool
     prompt_cached: bool
-    at_price_step: bool = False
-    """``will_compact`` only because the prompt nears the model's long-prompt
-    price step: the compaction pays off on the request, not before one."""
 
     @property
     def fraction(self) -> float:
@@ -1333,6 +1397,12 @@ class AsyncAgentRunner:
         # still cached. Every caller of this compactor gets that: the runner's
         # own compactions, the agent's summarize_context, a manual compact.
         self._sent_prompt: _SentPrompt | None = None
+        # The summary being written in the background, if any.
+        self._pending: _PendingSummary | None = None
+        # After one failed: the context size from which the next may start.
+        self._no_summary_below = 0
+        # Why one is wanted whatever the size (see summarize_after_reply).
+        self._summary_wanted: str | None = None
         # The session this runner serves, so that a compaction before its first
         # call (a restore, a manual one) can read the conversation itself too.
         self.current_session: Session | None = None
@@ -1340,6 +1410,9 @@ class AsyncAgentRunner:
         self._prompt_refused = False
         if hasattr(self.compaction, "prompt_source"):
             self.compaction.prompt_source = self.summary_prompt
+        if self._writes_in_background():
+            # The agent's summarize_context finds it on the compactor.
+            self.compaction.in_background = self.summarize_in_background
         self.keep_cache_warm = keep_cache_warm
         self._cache_keeper: asyncio.Future | None = None
         # The transcript a compaction between turns or a restore left, as
@@ -1492,9 +1565,15 @@ class AsyncAgentRunner:
         self._stream_partial = []
         self._stream_needs_reset = False
         try:
-            return await self._run(
+            result = await self._run(
                 session, user_message, stop_condition=stop_condition, stream=stream,
             )
+            if not self.keep_cache_warm:
+                await self._drop_pending(session, "the run ended before it was needed")
+            elif result.success:
+                # The best time for one: nobody waits for the agent.
+                await self._start_summary_if_due(session, self._run_ctx)
+            return result
         except asyncio.CancelledError:
             # The operator stopped the turn. Keep what the model had already
             # said (only text — an unfinished tool call or unsigned thinking
@@ -1513,6 +1592,8 @@ class AsyncAgentRunner:
             self.turn_active = False
             if self._interrupt is not None:
                 self._interrupt.clear()
+            if not self.keep_cache_warm:
+                self.drop_summary()
             self._keep_cache_after_turn(session)
 
     # ------------------------------------------------------------------
@@ -1812,6 +1893,8 @@ class AsyncAgentRunner:
                             )
                             session.add_tool_result(tc.id, truncation_msg, is_error=True)
                         continue
+
+                    await self._start_summary_if_due(session, ctx)
 
                     ctx.state = RunnerState.AWAITING_TOOL
                     interrupted_tools = await self._handle_tool_calls(
@@ -2307,6 +2390,7 @@ class AsyncAgentRunner:
             messages=messages,
             thinking=sent.thinking,
             max_tokens=self.config.max_tokens_per_turn,
+            cached_messages=n if ends_with_reply else n + 1,
         )
 
     def _summary_fits(self, provider: Any, session: Session) -> bool:
@@ -2621,32 +2705,29 @@ class AsyncAgentRunner:
         else:
             state = f"Context window is at {band_label} of capacity."
         if ratio >= 0.70 and step is not None and step.fell_short:
-            recommendation = step.fell_short_advice()
-        elif ratio >= 0.70:
-            forced_at = f"{step.compact_at:,} tokens" if step is not None else "70%"
-            recommendation = (
-                "call summarize_context() NOW — runtime fallback is imminent "
-                f"(forced compaction at {forced_at}) and forced summaries lose more "
-                "context than self-timed ones"
-            )
-        elif ratio >= 0.55:
-            recommendation = (
-                "call summarize_context() before issuing more tool calls — "
-                "the cooperative window is closing. "
-                "scope='since_last_compaction' is the cheapest option"
-            )
+            advice = f"Recommendation: {step.fell_short_advice()}."
         else:
-            recommendation = (
-                "call summarize_context() at the next natural break "
-                "(after this task completes, before starting a new one). "
-                "scope='since_last_compaction' extends the prior summary"
+            advice = self._summary_advice(step)
+        return f"\n\n<system-reminder>\n{state} {advice}\n</system-reminder>"
+
+    def _summary_advice(self, step: PriceStepPressure | None) -> str:
+        """What the agent should know about the space that is left. Until
+        2026-12-29 it was urged to call summarize_context before its next tool
+        call: each summary stopped its work for minutes, and some freed
+        nothing."""
+        if self._pending is not None:
+            return (
+                "The older part is being summarized in the background, and the summary "
+                "goes in before one of your next requests. Go on with your work."
             )
+        if not self._writes_in_background():
+            return "Call summarize_context() at the next natural break."
+        start = f"{step.compact_at:,} tokens" if step is not None else "70%"
         return (
-            "\n\n"
-            "<system-reminder>\n"
-            f"{state} "
-            f"Recommendation: {recommendation}.\n"
-            "</system-reminder>"
+            f"From {start} on, the runtime summarizes the older part in the background "
+            "while you work, so go on. Call summarize_context() yourself only when a "
+            "phase of work is done and most of the history is no longer needed, or to "
+            "name facts that must be kept word for word."
         )
 
     @staticmethod
@@ -2793,19 +2874,12 @@ class AsyncAgentRunner:
                         f"during this turn the prompt grew to {step.used:,} tokens, "
                         f"{step.describe()}"
                     )
-                    forced_at = f"At {step.compact_at:,} tokens"
                 else:
                     crossed = f"window crossed {decile_low}-{decile_high}% during this turn"
-                    forced_at = "Past 70%"
                 if step is not None and step.fell_short:
                     advice = f"Recommendation: {step.fell_short_advice()}."
                 else:
-                    advice = (
-                        "Finish your current immediate goal, then call "
-                        "summarize_context() before issuing more tool calls. "
-                        f"{forced_at} the runtime compacts the history before its "
-                        "next request."
-                    )
+                    advice = self._summary_advice(step)
                 self._channel3_advisory_pending = (
                     f"[!CTX PRESSURE: {crossed} "
                     f"(was band {band_then} at turn start). {advice}]"
@@ -3237,6 +3311,12 @@ class AsyncAgentRunner:
             logger.error("Exhausted compaction attempts | session=%s", session.id)
             return False
 
+        # One that is being written already makes the room.
+        written = await self.finish_summary()
+        if written is not None and written.success:
+            self._prompt_refused = False
+            return True
+
         # Tier 1 — image-byte elision before paying for an LLM
         # summarization round-trip. Anthropic's request-body cap is
         # tighter than the context window, so a session can hit
@@ -3359,6 +3439,303 @@ class AsyncAgentRunner:
 
         return False
 
+    def _report_summary_call(self, payload: dict[str, Any]) -> None:
+        """A summary's model call, reported as one of the session's calls and
+        tagged by its call_kind: compaction overhead, not main-loop spend."""
+        if self.on_llm_call is None:
+            return
+        try:
+            self.on_llm_call({
+                "provider": payload.get("provider", "unknown"),
+                "model": payload.get("model", "unknown"),
+                "duration_ms": payload.get("duration_ms", 0),
+                "streaming": False,
+                "input_tokens": payload.get("input_tokens", 0),
+                "output_tokens": payload.get("output_tokens", 0),
+                "cache_read_tokens": payload.get("cache_read_tokens", 0),
+                "cache_write_tokens": payload.get("cache_write_tokens", 0),
+                "reasoning_tokens": payload.get("reasoning_tokens", 0),
+                "stop_reason": "end_turn",
+                "tool_calls": 0,
+                "thinking_blocks": 0,
+                "error": None,
+                "call_kind": payload.get("call_kind", "summarizer"),
+                "iterative": payload.get("iterative", False),
+            })
+        except Exception:  # noqa: BLE001
+            logger.exception("forwarding summarizer call to on_llm_call failed")
+
+    def _summary_inputs(self) -> dict[str, Any]:
+        """The confirmed actions and the working memory a summary starts from."""
+        def read(name: str) -> Any:
+            source = getattr(self, name, None)
+            try:
+                return source() if source is not None else None
+            except Exception:  # noqa: BLE001
+                return None
+
+        return {
+            "ground_truth": read("get_compaction_ground_truth"),
+            "working_memory_state": read("get_working_memory_state"),
+        }
+
+    @staticmethod
+    def _note_savings(ctx: RunnerContext, result: CompactionResult) -> None:
+        """For the thrash detector: under 10% saved counts towards it."""
+        if not result.success or result.tokens_before <= 0:
+            return
+        saved = (result.tokens_before - result.tokens_after) / result.tokens_before * 100
+        ctx.last_compaction_savings_pct = saved
+        if saved < 10:
+            ctx.ineffective_compaction_count += 1
+        else:
+            ctx.ineffective_compaction_count = 0
+
+    # ------------------------------------------------------------------
+    # Summaries written while the work goes on
+    # ------------------------------------------------------------------
+
+    @property
+    def summary_pending(self) -> bool:
+        """Whether a summary is being written, or waits to be put in."""
+        return self._pending is not None
+
+    def _writes_in_background(self) -> bool:
+        return all(hasattr(self.compaction, step) for step in ("plan", "write", "apply"))
+
+    def summarize_after_reply(self, reason: str) -> None:
+        """Write a summary after the next reply, whatever the size: that reply
+        need not wait for it, and its request leaves the conversation in the
+        provider's cache for the summary to read."""
+        self._summary_wanted = reason
+
+    async def summarize_in_background(
+        self, session: Session, *, facts: list[str] | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Start a summary the agent asked for. None when one is on its way
+        (this one, or one already started, which then keeps ``facts`` too),
+        else why there is none."""
+        if self._pending is not None:
+            self._pending.facts.extend(facts or [])
+            return None
+        if not self._writes_in_background():
+            return "this session cannot summarize in the background"
+        return await self._start_summary(
+            session, trigger="agent_summarize_context", facts=facts, details=details,
+        )
+
+    async def _start_summary_if_due(self, session: Session, ctx: RunnerContext) -> None:
+        """Called after a reply is in the transcript. The provider then has
+        the whole conversation in its cache, so the summary reads it cheaply,
+        and the agent has the time until SUMMARY_WAIT_FRACTION to go on."""
+        if self._pending is not None or not self._writes_in_background():
+            return
+        try:
+            need = await self._room_needed(session, ctx)
+            wanted, self._summary_wanted = self._summary_wanted, None
+            if need is None and not wanted:
+                return
+            if ctx.ineffective_compaction_count >= 2:
+                return
+            if need is not None and need.used_tokens < self._no_summary_below:
+                return
+            await self._start_summary(
+                session, trigger="pre_request", need=need,
+                details={"reason": need.media if need is not None else wanted},
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("could not start a summary | session=%s", session.id)
+
+    async def _start_summary(
+        self,
+        session: Session,
+        *,
+        trigger: str,
+        need: _RoomNeeded | None = None,
+        facts: list[str] | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Start writing one. None when it started, else why not."""
+        plan = self.compaction.plan(session.transcript, self.provider)
+        if isinstance(plan, str):
+            logger.info("No summary: %s | session=%s", plan, session.id)
+            self._hold_summaries(session)
+            return plan
+        pending = _PendingSummary(
+            session=session,
+            plan=plan,
+            work=None,  # type: ignore[arg-type]
+            trigger=trigger,
+            trigger_tokens=self._current_context_tokens(session),
+            price_step=need.price_step if need is not None else None,
+            media=need.media if need is not None else None,
+            facts=list(facts or []),
+            details={k: v for k, v in (details or {}).items() if v is not None},
+        )
+        pending.work = run_in_background(
+            self.compaction.write, plan,
+            on_summarizer_call=self._report_summary_call,
+            on_working_memory_upserts=(
+                pending.memory.append
+                if getattr(self, "apply_working_memory_upserts", None) is not None else None
+            ),
+            last_resort=False,
+            **self._summary_inputs(),
+        )
+        self._pending = pending
+        pending.work.add_done_callback(lambda _: self._summary_written(pending))
+        logger.info("Summary started in the background | session=%s", session.id)
+        tokens_before = int(session.estimate_tokens())
+        window = max(
+            0, int(getattr(self.provider, "context_window", 0) or 0)
+            - self.config.max_tokens_per_turn,
+        )
+        await self._emit_system_event(SystemEvent(
+            type="compaction_start",
+            message="Summarizing the older part of the conversation in the background",
+            details={
+                "tokens_before": tokens_before,
+                "effective_window": window or None,
+                "pressure_pct_before": (
+                    round(tokens_before / window * 100, 1) if window else None
+                ),
+                "trigger_tokens": pending.trigger_tokens,
+                "trigger": trigger,
+                "price_step_tokens": pending.price_step,
+                "background": True,
+                "chatVisible": True,
+                **pending.details,
+            },
+        ))
+        return None
+
+    def _summary_written(self, pending: _PendingSummary) -> None:
+        """Between turns, put the summary in at once: the next message then
+        starts from it, and it is saved. During a turn the next request does."""
+        if self._pending is pending and not self.turn_active:
+            asyncio.ensure_future(self._put_in_summary())
+
+    async def _put_in_summary(self) -> CompactionResult | None:
+        """Put the summary in the transcript, when it is written. None when
+        there is none yet."""
+        pending = self._pending
+        if pending is None or not pending.work.done():
+            return None
+        self._pending = None
+        session, ctx = pending.session, getattr(self, "_run_ctx", None) or RunnerContext()
+        # No await from here until the transcript is changed: a turn could
+        # start in between.
+        tokens_before = int(session.estimate_tokens())
+        try:
+            result = self.compaction.apply(
+                session.transcript, pending.plan, pending.work.result(),
+                ground_truth=self._summary_inputs()["ground_truth"],
+                preserve_facts=pending.facts,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("putting in a summary failed | session=%s", session.id)
+            result = CompactionResult(
+                success=False, summary=None, tokens_before=tokens_before,
+                tokens_after=tokens_before, error=str(exc),
+            )
+        store = getattr(self, "apply_working_memory_upserts", None)
+        for memory in pending.memory if store is not None else []:
+            try:
+                store(memory)
+            except Exception:  # noqa: BLE001
+                logger.debug("working_memory sink failed", exc_info=True)
+        if not result.success:
+            if self.compaction.still_applies(session.transcript, pending.plan):
+                # The model calls failed, not an edit in the part it covers.
+                self._hold_summaries(session)
+            await self._emit_system_event(SystemEvent(
+                type="compaction_skipped",
+                message=f"No summary: {result.error or 'unknown'}",
+                details={
+                    "trigger": pending.trigger,
+                    "reason": result.error or "unknown",
+                    "tokens_before": tokens_before,
+                    "trigger_tokens": pending.trigger_tokens,
+                    "background": True,
+                    "chatVisible": True,
+                },
+            ))
+            return result
+        self._no_summary_below = 0
+        session.compaction_count += 1
+        self._note_savings(ctx, result)
+        ctx.price_step_compacted = pending.price_step is not None
+        tokens_after = int(session.estimate_tokens())
+        if self.turn_active:
+            self._mark_context_compacted(tokens_after)
+        else:
+            self.mark_context_compacted(session, tokens_after)
+        if pending.media:
+            ctx.media_compaction_off = await self._media_pressure(session) is not None
+        await self._emit_system_event(SystemEvent(
+            type="compaction_complete",
+            message=f"Summary put in: {tokens_before} -> {tokens_after} tokens",
+            details={
+                **self._compaction_event_details(
+                    result,
+                    trigger=pending.trigger,
+                    tokens_before=tokens_before,
+                    tokens_after=tokens_after,
+                    trigger_tokens=pending.trigger_tokens,
+                ),
+                "price_step_tokens": pending.price_step,
+                "background": True,
+                "chatVisible": True,
+                **pending.details,
+            },
+        ))
+        return result
+
+    async def finish_summary(self) -> CompactionResult | None:
+        """Wait for the summary that is being written, and put it in. None
+        when there is none. A stop ends the wait, not the summary."""
+        pending = self._pending
+        if pending is None:
+            return None
+        if not pending.work.done():
+            started = time.monotonic()
+            await self._emit_system_event(SystemEvent(
+                type="compaction_waiting",
+                message="Waiting for the summary: the context is nearly full",
+                details={"trigger": pending.trigger, "chatVisible": True},
+            ))
+            await asyncio.wait({pending.work})
+            logger.info(
+                "Waited %.1fs for a summary | session=%s",
+                time.monotonic() - started, pending.session.id,
+            )
+        # Between turns the done callback may have been first.
+        return await self._put_in_summary()
+
+    def _hold_summaries(self, session: Session) -> None:
+        """After one that did not work: not again until the context has grown."""
+        provider = self.fallback_chain.current if self.fallback_chain else self.provider
+        window = int(getattr(provider, "context_window", 0) or 0)
+        self._no_summary_below = int(
+            self._current_context_tokens(session) + window * SUMMARY_RETRY_FRACTION
+        )
+
+    def drop_summary(self) -> bool:
+        """Forget the summary that is being written: the session is reset, or
+        its run is over. Its model calls still finish, and are reported."""
+        pending, self._pending = self._pending, None
+        return pending is not None
+
+    async def _drop_pending(self, session: Session, why: str) -> None:
+        pending = self._pending
+        if self.drop_summary() and pending is not None:
+            await self._emit_system_event(SystemEvent(
+                type="compaction_skipped",
+                message=f"No summary: {why}",
+                details={"trigger": pending.trigger, "reason": why, "background": True},
+            ))
+
     async def _attempt_compaction(
         self,
         session: Session,
@@ -3417,50 +3794,7 @@ class AsyncAgentRunner:
         session.compaction_count += 1
 
         try:
-            # Thread the runner's on_llm_call hook into the compactor so
-            # the summarizer's input/output tokens land in the dashboard
-            # tagged as compaction overhead (Gap 4). Without this the
-            # summarizer call goes straight to provider.complete() and
-            # bypasses every measurement we have — its cost would be
-            # invisible.
-            def _on_sum_call(payload: dict[str, Any]) -> None:
-                if self.on_llm_call is None:
-                    return
-                try:
-                    self.on_llm_call({
-                        "provider": payload.get("provider", "unknown"),
-                        "model": payload.get("model", "unknown"),
-                        "duration_ms": payload.get("duration_ms", 0),
-                        "streaming": False,
-                        "input_tokens": payload.get("input_tokens", 0),
-                        "output_tokens": payload.get("output_tokens", 0),
-                        "cache_read_tokens": payload.get("cache_read_tokens", 0),
-                        "cache_write_tokens": payload.get("cache_write_tokens", 0),
-                        "reasoning_tokens": payload.get("reasoning_tokens", 0),
-                        "stop_reason": "end_turn",
-                        "tool_calls": 0,
-                        "thinking_blocks": 0,
-                        "error": None,
-                        "call_kind": payload.get("call_kind", "summarizer"),
-                        "iterative": payload.get("iterative", False),
-                    })
-                except Exception:  # noqa: BLE001
-                    logger.exception("forwarding summarizer call to on_llm_call failed")
-
-            _ground_truth = None
-            _gct = getattr(self, "get_compaction_ground_truth", None)
-            if _gct is not None:
-                try:
-                    _ground_truth = _gct()
-                except Exception:  # noqa: BLE001
-                    _ground_truth = None
-            _wm_state = None
-            _gws = getattr(self, "get_working_memory_state", None)
-            if _gws is not None:
-                try:
-                    _wm_state = _gws()
-                except Exception:  # noqa: BLE001
-                    _wm_state = None
+            inputs = self._summary_inputs()
             # Worker thread, NOT the event loop (see run_off_loop).
             _t0 = time.monotonic()
             logger.info("Compaction started | session=%s", session.id)
@@ -3469,28 +3803,16 @@ class AsyncAgentRunner:
                     self.compaction.compact,
                     session.transcript,
                     self.provider,
-                    on_summarizer_call=_on_sum_call,
-                    ground_truth=_ground_truth,
+                    on_summarizer_call=self._report_summary_call,
                     on_working_memory_upserts=getattr(self, "apply_working_memory_upserts", None),
-                    working_memory_state=_wm_state,
+                    **inputs,
                 )
             finally:
                 logger.info(
                     "Compaction finished in %.1fs | session=%s",
                     time.monotonic() - _t0, session.id,
                 )
-            # Track savings for the thrash detector. <10% savings on
-            # this attempt counts toward the cooldown counter.
-            if result.success and result.tokens_before > 0:
-                savings_pct = (
-                    (result.tokens_before - result.tokens_after)
-                    / result.tokens_before * 100
-                )
-                ctx.last_compaction_savings_pct = savings_pct
-                if savings_pct < 10:
-                    ctx.ineffective_compaction_count += 1
-                else:
-                    ctx.ineffective_compaction_count = 0
+            self._note_savings(ctx, result)
             return result
         except Exception as e:
             logger.error(f"Compaction failed with exception: {e}")
@@ -3532,13 +3854,6 @@ class AsyncAgentRunner:
             max(1, context_window - self.config.max_tokens_per_turn)
             if context_window > 0 else 0
         )
-        step = self._price_step()
-        past_window = effective > 0 and used / effective > CONTEXT_COMPACTION_THRESHOLD
-        at_price_step = (
-            effective > 0 and not past_window
-            and step is not None and used > step * PRICE_STEP_COMPACTION_FRACTION
-        )
-        will_compact = past_window or at_price_step
         try:
             cached = self._cached_prompt(session) is not None
         except Exception:  # noqa: BLE001
@@ -3546,9 +3861,11 @@ class AsyncAgentRunner:
         return ContextOutlook(
             used_tokens=used,
             effective_window=effective,
-            will_compact=will_compact,
+            will_compact=effective > 0 and used / effective > (
+                SUMMARY_WAIT_FRACTION if self._writes_in_background()
+                else CONTEXT_COMPACTION_THRESHOLD
+            ),
             prompt_cached=cached,
-            at_price_step=at_price_step,
         )
 
     def _price_step(self) -> int | None:
@@ -3670,6 +3987,13 @@ class AsyncAgentRunner:
                 f"{limits.image_bytes / 2**20:.0f} MB"
             )
         return None
+
+    def _media_over_limit(self, session: Session) -> bool:
+        limits, transcript = self._media_limits(), session.transcript
+        return (
+            transcript.count_images() > limits.images
+            or transcript.cumulative_image_bytes(self._sends_inline()) > limits.image_bytes
+        )
 
     async def _drop_media_over_limit(self, session: Session) -> None:
         """Take out the oldest images when a compaction could not: the request
@@ -3801,22 +4125,40 @@ class AsyncAgentRunner:
     async def _ensure_context_room(
         self, session: Session, ctx: RunnerContext
     ) -> None:
-        """Pre-request safety check: compact BEFORE sending a request
-        that would overflow the provider's context window."""
+        """Before each request: put in the summary that was written meanwhile,
+        and wait for one only when the request may not fit without it."""
         await self._fit_media(session)
         # The agent's own compaction leaves its note until its call has a result.
         session.transcript.place_note()
         self._remeasure_after_compaction(session)
 
-        context_window = self.provider.context_window
-        # Effective window subtracts the reserved output budget — the
-        # provider rejects a request whose input + max_tokens_per_turn
-        # exceeds the raw window, so the threshold needs to track the
-        # space we actually have for input bytes, not the nominal total.
+        # A summary is the one thing that makes room. Halving old tool results
+        # and dropping old screenshots, as this did until 2026-12-28, took away
+        # what the agent might still need, and each time rewrote history: the
+        # provider reads nothing from its cache past the first changed message,
+        # and Claude loses its thinking from there on.
+        await self._put_in_summary()
+        need = await self._room_needed(session, ctx)
+        if need is not None and need.must_wait and self._pending is not None:
+            ctx.state = RunnerState.COMPACTING
+            await self.finish_summary()
+            ctx.state = RunnerState.RUNNING
+            need = await self._room_needed(session, ctx)
+        if need is not None and (need.must_wait or not self._writes_in_background()):
+            await self._compact_now(session, ctx, need)
+        if ctx.media_compaction_off or (need is not None and need.media):
+            await self._drop_media_over_limit(session)
+
+    async def _room_needed(self, session: Session, ctx: RunnerContext) -> _RoomNeeded | None:
+        """Whether the context is large enough to be summarized, and why."""
+        provider = self.fallback_chain.current if self.fallback_chain else self.provider
+        context_window = int(getattr(provider, "context_window", 0) or 0)
+        if context_window <= 0:
+            return None
+        # The provider rejects a request whose input and max_tokens_per_turn
+        # together pass the window, so the space for input is what counts.
         effective_window = max(1, context_window - self.config.max_tokens_per_turn)
         used_tokens = self._current_context_tokens(session)
-        if context_window <= 0:
-            return
         usage_fraction = used_tokens / effective_window
 
         # Past a model's long-prompt price step every call bills at the
@@ -3837,97 +4179,99 @@ class AsyncAgentRunner:
                     "the window threshold only for the rest of this run | session=%s",
                     used_tokens, session.id,
                 )
-        at_price_step = (
-            step_point is not None
-            and used_tokens > step_point
-            and usage_fraction <= CONTEXT_COMPACTION_THRESHOLD
+        past_window = usage_fraction > CONTEXT_COMPACTION_THRESHOLD
+        at_price_step = step_point is not None and used_tokens > step_point and not past_window
+        media = None if ctx.media_compaction_off else await self._media_pressure(session)
+        if not (past_window or at_price_step or media):
+            return None
+        return _RoomNeeded(
+            used_tokens=used_tokens,
+            # Not for the price step: a few calls at the higher card cost less
+            # than minutes of waiting.
+            must_wait=usage_fraction > SUMMARY_WAIT_FRACTION
+            or (media is not None and self._media_over_limit(session)),
+            price_step=step if at_price_step else None,
+            media=media,
         )
 
-        media = None if ctx.media_compaction_off else await self._media_pressure(session)
-
-        # Compaction is the one thing that makes room. Halving old tool results
-        # and dropping old screenshots, as this did until 2026-12-28, took away
-        # what the agent might still need, and each time rewrote history: the
-        # provider reads nothing from its cache past the first changed message,
-        # and Claude loses its thinking from there on.
-        if usage_fraction > CONTEXT_COMPACTION_THRESHOLD or at_price_step or media:
-            ctx.state = RunnerState.COMPACTING
-            ctx.price_step_compacted = at_price_step
-            # The step the compaction keeps the prompt under, for the events.
-            price_step = step if at_price_step else None
-            # The size after can only be the tokenizer's count (no call has
-            # measured the compacted transcript), so the size before is too:
-            # the reading that crossed the threshold set against it showed
-            # the gap between the two measures as saved.
+    async def _compact_now(
+        self, session: Session, ctx: RunnerContext, need: _RoomNeeded,
+    ) -> None:
+        """Summarize before the next request goes out, and wait for it."""
+        used_tokens, price_step, media = need.used_tokens, need.price_step, need.media
+        ctx.state = RunnerState.COMPACTING
+        ctx.price_step_compacted = price_step is not None
+        # The size after can only be the tokenizer's count (no call has
+        # measured the compacted transcript), so the size before is too:
+        # the reading that crossed the threshold set against it showed
+        # the gap between the two measures as saved.
+        try:
+            tokens_before = int(session.estimate_tokens())
+        except Exception:  # noqa: BLE001
+            tokens_before = used_tokens
+        await self._emit_system_event(SystemEvent(
+            type="compaction_start",
+            message=(
+                f"Pre-request compaction before the {price_step:,}-token price step..."
+                if price_step
+                else f"Pre-request compaction ({media})..." if media
+                else "Pre-request compaction..."
+            ),
+            details={
+                "tokens_before": tokens_before,
+                "trigger_tokens": used_tokens,
+                "trigger": "pre_request",
+                "price_step_tokens": price_step,
+                # The telemetry and the session's compaction log keep it.
+                "reason": media,
+            },
+        ))
+        compaction_result = await self._attempt_compaction(session, ctx)
+        if compaction_result.success:
             try:
-                tokens_before = int(session.estimate_tokens())
+                tokens_after = int(session.estimate_tokens())
             except Exception:  # noqa: BLE001
-                tokens_before = used_tokens
+                tokens_after = compaction_result.tokens_after
+            self._mark_context_compacted(tokens_after)
+            details = self._compaction_event_details(
+                compaction_result,
+                trigger="pre_request",
+                tokens_before=tokens_before,
+                tokens_after=tokens_after,
+                trigger_tokens=used_tokens,
+            )
+            details["price_step_tokens"] = price_step
             await self._emit_system_event(SystemEvent(
-                type="compaction_start",
+                type="compaction_complete",
                 message=(
-                    f"Pre-request compaction before the {price_step:,}-token price step..."
-                    if price_step
-                    else f"Pre-request compaction ({media})..." if media
-                    else "Pre-request compaction..."
+                    f"Pre-request compaction complete: "
+                    f"{tokens_before} -> {tokens_after} tokens"
                 ),
+                details=details,
+            ))
+        else:
+            logger.warning(
+                "Pre-request compaction failed | session=%s: %s",
+                session.id, compaction_result.error,
+            )
+            # Say so, as the overflow path does: the bridge holds its
+            # compaction-in-flight flag from compaction_start until it
+            # hears how the compaction ended.
+            await self._emit_system_event(SystemEvent(
+                type="compaction_skipped",
+                message=f"Pre-request compaction failed: {compaction_result.error or 'unknown'}",
                 details={
+                    "trigger": "pre_request",
+                    "reason": compaction_result.error or "unknown",
                     "tokens_before": tokens_before,
                     "trigger_tokens": used_tokens,
-                    "trigger": "pre_request",
-                    "price_step_tokens": price_step,
-                    # The telemetry and the session's compaction log keep it.
-                    "reason": media,
                 },
             ))
-            compaction_result = await self._attempt_compaction(session, ctx)
-            if compaction_result.success:
-                try:
-                    tokens_after = int(session.estimate_tokens())
-                except Exception:  # noqa: BLE001
-                    tokens_after = compaction_result.tokens_after
-                self._mark_context_compacted(tokens_after)
-                details = self._compaction_event_details(
-                    compaction_result,
-                    trigger="pre_request",
-                    tokens_before=tokens_before,
-                    tokens_after=tokens_after,
-                    trigger_tokens=used_tokens,
-                )
-                details["price_step_tokens"] = price_step
-                await self._emit_system_event(SystemEvent(
-                    type="compaction_complete",
-                    message=(
-                        f"Pre-request compaction complete: "
-                        f"{tokens_before} -> {tokens_after} tokens"
-                    ),
-                    details=details,
-                ))
-            else:
-                logger.warning(
-                    "Pre-request compaction failed | session=%s: %s",
-                    session.id, compaction_result.error,
-                )
-                # Say so, as the overflow path does: the bridge holds its
-                # compaction-in-flight flag from compaction_start until it
-                # hears how the compaction ended.
-                await self._emit_system_event(SystemEvent(
-                    type="compaction_skipped",
-                    message=f"Pre-request compaction failed: {compaction_result.error or 'unknown'}",
-                    details={
-                        "trigger": "pre_request",
-                        "reason": compaction_result.error or "unknown",
-                        "tokens_before": tokens_before,
-                        "trigger_tokens": used_tokens,
-                    },
-                ))
-            ctx.state = RunnerState.RUNNING
-            if media:
-                # Images that the newest steps alone hold stay: do not try again
-                # before each request of this run.
-                ctx.media_compaction_off = await self._media_pressure(session) is not None
-        if ctx.media_compaction_off or media:
-            await self._drop_media_over_limit(session)
+        ctx.state = RunnerState.RUNNING
+        if media:
+            # Images that the newest steps alone hold stay: do not try again
+            # before each request of this run.
+            ctx.media_compaction_off = await self._media_pressure(session) is not None
 
 
 # ============================================================================
