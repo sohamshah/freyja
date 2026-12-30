@@ -1,6 +1,7 @@
 import { app, BrowserWindow, screen, type Display, type WebContents } from 'electron'
 import { IPC } from '../shared/events.js'
-import type { IslandControl, IslandDigest, IslandGeometry, IslandPaletteIndex } from '../shared/island.js'
+import type { IslandAction, IslandControl, IslandDigest, IslandGeometry, IslandPaletteIndex } from '../shared/island.js'
+import { islandLog } from './islandLog.js'
 
 /** Every notched MacBook so far (14" and 16") has a 185pt notch. The setting
  *  `island.notchWidth` overrides it for anything Apple ships next. */
@@ -16,6 +17,8 @@ const WINDOW_HEIGHT = 600
 const KEYBOARD_CHECK_MS = 250
 /** A page that is repaired once is not repaired again this soon, so a stuck one cannot loop. */
 const REPAIR_COOLDOWN_MS = 15_000
+/** While a card waits for an answer, how often the trace notes where the pointer is. */
+const POINTER_SAMPLE_MS = 1000
 
 export interface IslandWindowOptions {
   preload: string
@@ -44,6 +47,12 @@ export class IslandWindow {
   private repairedAt = 0
   /** The page is reloading to repair its keyboard; reopen the sheet once it is back. */
   private reopenAfterReady = false
+  /** The last value given to setIgnoreMouseEvents: true while clicks pass through. */
+  private ignoring = true
+  /** The waiting cards, as the trace last wrote them. */
+  private attentionKey = ''
+  private pointerTimer: ReturnType<typeof setInterval> | null = null
+  private lastPointer = ''
 
   constructor(private readonly opts: IslandWindowOptions) {
     this.notchWidth = opts.notchWidth ?? null
@@ -84,6 +93,8 @@ export class IslandWindow {
     })
     this.win = win
     this.pageReady = false
+    this.attentionKey = ''
+    islandLog(`window created id=${win.id}`)
     this.opts.onCreated?.(win.webContents)
     win.setAlwaysOnTop(true, 'screen-saver', 1)
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
@@ -92,13 +103,28 @@ export class IslandWindow {
     } catch {
       /* not every window type has buttons */
     }
-    win.setIgnoreMouseEvents(true, { forward: true })
+    this.setIgnore(win, true)
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     // A reload (devtools, crash recovery) must wait for the page to say ready again.
     win.webContents.on('did-start-loading', () => {
       this.pageReady = false
+      islandLog(`page loading ${this.state(win)}`)
     })
+    win.webContents.on('did-finish-load', () => islandLog(`page loaded ${this.state(win)}`))
+    win.webContents.on('render-process-gone', (_event, details) => islandLog(`page gone reason=${details.reason} exit=${details.exitCode} ${this.state(win)}`))
+    win.webContents.on('unresponsive', () => islandLog(`page unresponsive ${this.state(win)}`))
+    win.webContents.on('responsive', () => islandLog(`page responsive ${this.state(win)}`))
+    win.on('focus', () => islandLog(`window focus ${this.state(win)}`))
+    win.on('blur', () => islandLog(`window blur ${this.state(win)}`))
+    win.on('show', () => islandLog(`window show ${this.state(win)}`))
+    win.on('hide', () => islandLog(`window hide ${this.state(win)}`))
+    app.on('did-become-active', this.onAppActive)
+    app.on('did-resign-active', this.onAppResign)
     win.on('closed', () => {
+      islandLog(`window closed id=${win.id}`)
+      this.stopPointerSamples()
+      app.removeListener('did-become-active', this.onAppActive)
+      app.removeListener('did-resign-active', this.onAppResign)
       this.win = null
       this.pageReady = false
     })
@@ -117,6 +143,9 @@ export class IslandWindow {
     const win = this.win
     this.win = null
     this.pageReady = false
+    this.stopPointerSamples()
+    app.removeListener('did-become-active', this.onAppActive)
+    app.removeListener('did-resign-active', this.onAppResign)
     screen.removeListener('display-added', this.replace)
     screen.removeListener('display-removed', this.replace)
     screen.removeListener('display-metrics-changed', this.replace)
@@ -125,6 +154,7 @@ export class IslandWindow {
 
   setDigest(digest: IslandDigest): void {
     this.digest = digest
+    this.traceAttention(digest)
     this.pushState()
     // Computer use captures the whole screen: step out of the shot.
     const win = this.win
@@ -162,9 +192,27 @@ export class IslandWindow {
     win.webContents.send(IPC.islandToggle)
   }
 
+  /** An action the page sent, for the trace: its type and id, never its text. */
+  noteAction(action: IslandAction): void {
+    const win = this.win
+    const id =
+      action.type === 'permission' ? ` request=${action.requestId} approved=${action.approved}`
+      : action.type === 'elicitation' ? ` request=${action.requestId} ${action.action}`
+      : action.type === 'open' || action.type === 'send' || action.type === 'stop' ? ` session=${action.sessionId}`
+      : action.type === 'palette-run' ? ` row=${action.id}`
+      : ''
+    islandLog(`action ${action.type}${id}${win && !win.isDestroyed() ? ` ${this.state(win)}` : ''}`)
+  }
+
   control(msg: IslandControl): void {
     const win = this.win
     if (!win || win.isDestroyed()) return
+    if (msg.type === 'trace') {
+      islandLog(`page ${msg.event} at=${Math.round(msg.x)},${Math.round(msg.y)} buttons=${msg.buttons} on=${msg.target.slice(0, 80) || '-'} ${this.state(win)}`)
+      return
+    }
+    if (msg.type === 'hover') islandLog(`control hover over=${msg.over} ${this.state(win)}`)
+    else islandLog(`control ${msg.type} ${this.state(win)}`)
     switch (msg.type) {
       case 'ready':
         this.pageReady = true
@@ -176,7 +224,7 @@ export class IslandWindow {
         }
         break
       case 'hover':
-        win.setIgnoreMouseEvents(!msg.over, { forward: true })
+        this.setIgnore(win, !msg.over)
         break
       case 'focus': {
         // A non-activating panel can become the key window without the
@@ -200,6 +248,70 @@ export class IslandWindow {
     this.place()
   }
 
+  private readonly onAppActive = (): void => {
+    const win = this.win
+    if (win && !win.isDestroyed()) islandLog(`app active ${this.state(win)}`)
+  }
+
+  private readonly onAppResign = (): void => {
+    const win = this.win
+    if (win && !win.isDestroyed()) islandLog(`app inactive ${this.state(win)}`)
+  }
+
+  private setIgnore(win: BrowserWindow, ignore: boolean): void {
+    win.setIgnoreMouseEvents(ignore, { forward: true })
+    this.ignoring = ignore
+  }
+
+  /**
+   * What decides where a click goes, in one string: does the window take
+   * the mouse, is it the key window, is the app active, is it on screen,
+   * and where is the pointer in the window's points.
+   */
+  private state(win: BrowserWindow): string {
+    let pointer = '?'
+    try {
+      const p = screen.getCursorScreenPoint()
+      const b = win.getBounds()
+      pointer = `${p.x - b.x},${p.y - b.y}`
+    } catch {
+      /* no screen yet */
+    }
+    return `[clicks=${this.ignoring ? 'pass' : 'take'} key=${win.isFocused() ? 1 : 0} appActive=${app.isActive() ? 1 : 0} visible=${win.isVisible() ? 1 : 0} pointer=${pointer}]`
+  }
+
+  /** Note when cards come and go, and while one waits, where the pointer is. */
+  private traceAttention(digest: IslandDigest): void {
+    const key = digest.attention.map((item) => `${item.kind}:${item.id}`).join(' ')
+    if (key === this.attentionKey) return
+    this.attentionKey = key
+    const win = this.win
+    islandLog(`cards ${key || 'none'}${win && !win.isDestroyed() ? ` ${this.state(win)}` : ''}`)
+    if (key) this.startPointerSamples()
+    else this.stopPointerSamples()
+  }
+
+  private startPointerSamples(): void {
+    if (this.pointerTimer) return
+    this.lastPointer = ''
+    this.pointerTimer = setInterval(() => {
+      const win = this.win
+      if (!win || win.isDestroyed()) return
+      const p = screen.getCursorScreenPoint()
+      const b = win.getBounds()
+      const inside = p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height
+      const at = inside ? `${p.x - b.x},${p.y - b.y}` : 'outside'
+      if (at === this.lastPointer) return
+      this.lastPointer = at
+      islandLog(`pointer ${at} ${this.state(win)}`)
+    }, POINTER_SAMPLE_MS)
+  }
+
+  private stopPointerSamples(): void {
+    if (this.pointerTimer) clearInterval(this.pointerTimer)
+    this.pointerTimer = null
+  }
+
   /**
    * The page asked for the keyboard and the window is the key window; make
    * sure the page was told. A panel that has lived for days can become key
@@ -220,6 +332,7 @@ export class IslandWindow {
           if (at - this.repairedAt < REPAIR_COOLDOWN_MS) return
           this.repairedAt = at
           console.warn('[island] the page never received the keyboard; reloading it')
+          islandLog(`keyboard repair: the page never received the keyboard, reloading ${this.state(win)}`)
           this.reopenAfterReady = true
           win.webContents.reload()
         })

@@ -830,6 +830,7 @@ function setupIpc() {
     return { ok: true }
   })
   handle(IPC.islandAction, (_event, action: IslandAction) => {
+    island?.noteAction(action)
     performIslandAction(action)
     return { ok: true }
   }, { from: ['island'] })

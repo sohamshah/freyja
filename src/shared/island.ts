@@ -165,6 +165,11 @@ export type IslandControl =
   | { type: 'focus' }
   /** Give keyboard focus back to whatever had it. */
   | { type: 'release' }
+  /** A pointer event the page saw, for main's trace (~/.freyja/logs/island.log). */
+  | { type: 'trace'; event: IslandTraceEvent; x: number; y: number; buttons: number; target: string }
+
+/** The pointer events the page reports to main's trace. Moves are sampled, at most one every 2 s while the sheet is open. */
+export type IslandTraceEvent = 'down' | 'up' | 'click' | 'move' | 'enter-island' | 'leave-island' | 'enter-window' | 'leave-window'
 
 export interface IslandGeometry {
   displayId: number

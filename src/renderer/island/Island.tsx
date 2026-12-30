@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import type { IslandAction, IslandAttention, IslandDigest, IslandDone, IslandGeometry, IslandLive, IslandPaletteIndex, IslandVoice } from '../../shared/island'
+import type { IslandAction, IslandAttention, IslandDigest, IslandDone, IslandGeometry, IslandLive, IslandPaletteIndex, IslandTraceEvent, IslandVoice } from '../../shared/island'
 import { islandApi } from './bridge'
 import { Sheet } from './Sheet'
 import { Check, Elapsed, Meter, elapsed, liveDetail, liveWord, useNow } from './parts'
@@ -31,6 +31,8 @@ const ATTENTION_PEEK_MS = 6000
 /** Files over the island: the shelf state. */
 const DROP_MS = 1200
 const FOLLOW_KEY = 'freyja.island.follow'
+/** Pointer moves go to main's trace at most this often, and only while the sheet is open. */
+const TRACE_MOVE_MS = 2000
 
 type Mode = 'quiet' | 'live' | 'attention' | 'voice'
 
@@ -67,6 +69,7 @@ export function Island() {
   const hovering = useRef(false)
   const seenAttention = useRef<Set<string> | null>(null)
   const islandRef = useRef<HTMLDivElement>(null)
+  const expandedRef = useRef(false)
 
   useEffect(() => {
     const offs = [
@@ -121,19 +124,64 @@ export function Island() {
     }
   }, [release])
 
+  // Main keeps a trace of the pointer events the page sees
+  // (~/.freyja/logs/island.log), so a card that ignores clicks shows
+  // whether the clicks ever reached the page.
+  const trace = useCallback(
+    (event: IslandTraceEvent, e: MouseEvent) => {
+      const el = e.target instanceof Element ? e.target.closest('[class]') : null
+      void api
+        .control({ type: 'trace', event, x: e.clientX, y: e.clientY, buttons: e.buttons, target: el?.getAttribute('class') ?? '' })
+        .catch(() => {})
+    },
+    [api],
+  )
+  useEffect(() => {
+    let lastMove = 0
+    const onDown = (e: MouseEvent) => trace('down', e)
+    const onUp = (e: MouseEvent) => trace('up', e)
+    const onClick = (e: MouseEvent) => trace('click', e)
+    const onMove = (e: MouseEvent) => {
+      if (!expandedRef.current) return
+      const at = Date.now()
+      if (at - lastMove < TRACE_MOVE_MS) return
+      lastMove = at
+      trace('move', e)
+    }
+    const onWindowEnter = (e: MouseEvent) => trace('enter-window', e)
+    const onWindowLeave = (e: MouseEvent) => trace('leave-window', e)
+    const root = document.documentElement
+    document.addEventListener('mousedown', onDown, true)
+    document.addEventListener('mouseup', onUp, true)
+    document.addEventListener('click', onClick, true)
+    document.addEventListener('mousemove', onMove, true)
+    root.addEventListener('mouseenter', onWindowEnter)
+    root.addEventListener('mouseleave', onWindowLeave)
+    return () => {
+      document.removeEventListener('mousedown', onDown, true)
+      document.removeEventListener('mouseup', onUp, true)
+      document.removeEventListener('click', onClick, true)
+      document.removeEventListener('mousemove', onMove, true)
+      root.removeEventListener('mouseenter', onWindowEnter)
+      root.removeEventListener('mouseleave', onWindowLeave)
+    }
+  }, [trace])
+
   const clearTimer = (ref: typeof openTimer) => {
     if (ref.current != null) {
       window.clearTimeout(ref.current)
       ref.current = null
     }
   }
-  const onEnter = () => {
+  const onEnter = (e: React.MouseEvent) => {
+    trace('enter-island', e.nativeEvent)
     hovering.current = true
     void api.control({ type: 'hover', over: true })
     clearTimer(closeTimer)
     if (!expanded) openTimer.current = window.setTimeout(() => setExpanded(true), HOVER_OPEN_MS)
   }
-  const onLeave = () => {
+  const onLeave = (e: React.MouseEvent) => {
+    trace('leave-island', e.nativeEvent)
     hovering.current = false
     clearTimer(openTimer)
     if (!composing) closeTimer.current = window.setTimeout(() => setExpanded(false), HOVER_CLOSE_MS)
@@ -142,6 +190,7 @@ export function Island() {
     if (!expanded) void api.control({ type: 'hover', over: false })
   }
   useEffect(() => {
+    expandedRef.current = expanded
     if (!expanded && !hovering.current) void api.control({ type: 'hover', over: false })
     if (expanded) void api.control({ type: 'hover', over: true })
     // The field unmounts with the sheet, and an unmount fires no blur.
