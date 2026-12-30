@@ -97,6 +97,24 @@ Rules:
 - `reset()` drops it (`drop_summary`). So does the end of a sub-agent's run.
 - Working memory from Call B is applied in `apply`, not in the thread: the running turn writes it too.
 
+### 3.2 What differs between providers
+
+Only Claude writes a signed summary (`_provider_summary`). On every other provider the model writes it as the next reply of the session's prompt (`_continue_for_summary`). The background steps in 3.1 are the same for all.
+
+| Provider | What a background summary needed |
+|---|---|
+| OpenAI | Time: a reply that is not streamed gets up to 900 s, by its `max_tokens` (`whole_reply_timeout_s`). Its own compaction is not used: the result is encrypted, so the user cannot read it and no other model can take it over. |
+| Fireworks | The same time rule (its limit was 120 s). Cached tokens are counted apart from the input (`chat_completions_usage`). MiniMax keeps the reasoning of a turn when a note is added inside it (`reasoning_history: preserved`). |
+| Gemini | `prompt_cache_ttl_s`, so that the working memory reads the whole conversation at the same time as the summary. |
+| Z.ai | The same as Fireworks, with `clear_thinking: False`. Tested without the live API only. |
+
+Two rules hold for every provider that is not Claude:
+
+- **Busy provider.** The session's requests use the same rate limits as the summary. A summary call that meets a busy provider is tried again after 5 s and after 20 s. Only then does the digest, which holds much less, take over.
+- **Price step.** When only the kept steps put the request past the model's long-prompt price, the summary and its second reading leave them out (`PromptPrefix.affords`).
+
+Gemini forgets the shorter prompt when the session's own requests have grown past it (measured 2026-12-29: 5 of 5 second readings beside a running agent read nothing from the cache, 3 of 3 beside an idle one did). The second reading is then billed at the full input rate, about $1 on a full context. It stays, because it finds facts that the summary left out.
+
 ## 4 — Inside `SummaryCompaction.compact()`
 
 ```mermaid
@@ -128,7 +146,7 @@ flowchart LR
    - the confirmed actions from the ledger: up to 150 changed files and the newest 40 other effects (`effects_to_carry`);
    - the names of the skills the agent loaded, so it can load them again;
    - the file of each picture, so it can open one again with `view_image`;
-   - how to look up the rest with `recall`.
+   - how to look up the rest with `recall`. It searches the messages and the earlier summaries (`compactions.jsonl`), because a conclusion can have stood in a summary only.
 10. `transcript.append_compaction` deletes the entries before the cut from the live transcript and puts one compaction entry in front of the kept steps. `place_note` puts the note after the agent's last step, as a user message with `is_note`. It waits while a tool call has no result. If the user goes back to a message before the note, it is put in again. The app does not show the note as a message; the compaction card shows it below the summary (`CompactionResult.record`).
 11. It returns a `CompactionResult` (section 5).
 

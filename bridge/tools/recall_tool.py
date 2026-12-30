@@ -19,6 +19,11 @@ sub-agent had none) are in ``raw_messages.recovered.jsonl`` beside it, which
 ``scripts/backfill_raw_messages.py`` writes. recall reads them among the live
 rows, by time, and a live row wins, as exports do (src/main/sessionRecord.ts).
 
+Each summary replaces the one before it and leaves finished work out. Some of
+what it leaves out (a conclusion, a measured number) was never in a message.
+The earlier summaries are in ``compactions.jsonl`` beside the log, and a search
+also names the newest of them that matches.
+
 A log can be tens of MB, so it is read a line at a time and only what is
 returned is kept, in a worker thread so the event loop keeps serving. A search
 of one log reads it from the end and stops at the newest matches.
@@ -57,6 +62,8 @@ RECALL_HINT = (
     "result)."
 )
 """For the note after a compaction, when the agent has this tool."""
+_SUMMARY_ID = "summary:"
+"""How the id of an earlier summary starts."""
 # A log read from the end is read this many bytes at a time.
 _BLOCK = 1 << 20
 
@@ -120,7 +127,7 @@ def _id(row: dict[str, Any]) -> str:
 
 
 def _at(row: dict[str, Any]) -> str:
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(_ts(row)))
+    return row.get("at") or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(_ts(row)))
 
 
 def _ts(row: dict[str, Any]) -> float:
@@ -146,6 +153,39 @@ def _message_keys(row: dict[str, Any]) -> set[str]:
 def _recovered_path(log: Path) -> Path:
     """Where scripts/backfill_raw_messages.py writes the rows ``log`` is missing."""
     return log.with_name(log.name.removesuffix(".jsonl") + ".recovered.jsonl")
+
+
+def _summaries_path(log: Path) -> Path:
+    """The session's compaction log, beside its message log."""
+    return log.with_name(log.name.replace("raw_messages", "compactions"))
+
+
+def _summary_rows(paths: list[Path]) -> Iterator[dict[str, Any]]:
+    """The session's summaries as rows of its message log, newest first."""
+    for path in paths:
+        for line in _lines_newest_first(path):
+            if '"summary_text"' in line and (row := _parse(line)) and row.get("summary_text"):
+                yield {
+                    **row,
+                    "ts": f"{_SUMMARY_ID}{row.get('ts')}",
+                    "at": _at(row),
+                    "message": {"role": "earlier summary", "content": str(row["summary_text"])},
+                }
+
+
+def _find_summary(paths: list[Path], query: str, skip_newest: bool) -> dict[str, Any] | None:
+    """The newest summary that holds ``query``, else all its words, as a
+    search result. It blocks while it reads."""
+    for needles in dict.fromkeys(((query.lower(),), tuple(query.lower().split()))):
+        hit = _hit(query, list(needles))
+        for i, row in enumerate(_summary_rows(paths)):
+            if not (skip_newest and i == 0) and (found := hit(row)) is not None:
+                return found
+    return None
+
+
+def _read_summary(paths: list[Path], wanted: str) -> list[dict[str, Any]]:
+    return [row for row in _summary_rows(paths) if _id(row) == wanted][:1]
 
 
 def _parse(line: str) -> dict[str, Any] | None:
@@ -319,7 +359,8 @@ class RecallTool:
                 "ACTIONS:\n"
                 "  • search (default): the newest messages and tool calls that hold "
                 "`query`, each with an `id` and a snippet. When none holds the whole "
-                "query, those that hold all its words.\n"
+                "query, those that hold all its words. `earlier_summary` is the "
+                "newest summary before the one you see that matches.\n"
                 "  • read: the message with this `id` in full, and `around` messages "
                 "before and after it. Pictures come as file paths for view_image.\n"
                 "  • timeline: an index of messages (id, time, role, first line). "
@@ -367,6 +408,7 @@ class RecallTool:
         archives = self._archive_paths(session_id)
         paths = [p for p in archives if p.exists()]
         recovered = [p for p in map(_recovered_path, archives) if p.exists()]
+        summaries = [p for p in map(_summaries_path, archives) if p.exists()]
         path = ", ".join(str(p) for p in paths + recovered) or str(archives[-1])
         query = str(arguments.get("query") or "").strip()
         wanted = str(arguments.get("id") or "").strip()
@@ -379,7 +421,10 @@ class RecallTool:
         try:
             # A read of the 96 MB log takes 0.14 s: on the loop it would
             # hold the bridge for all of it.
-            if action == "read":
+            if action == "read" and wanted.startswith(_SUMMARY_ID):
+                rows, count = await asyncio.to_thread(_read_summary, summaries, wanted), 0
+                empty = False
+            elif action == "read":
                 rows, count = await asyncio.to_thread(
                     _read_around, paths, recovered, wanted, around
                 )
@@ -406,17 +451,18 @@ class RecallTool:
         if action == "read":
             offset = max(0, int(arguments.get("offset") or 0))
             return self._messages(call_id, rows, count, wanted, offset)
-        return self._search(call_id, path, query, rows)
-
-    def _search(self, call_id, path, query, hits) -> ToolResult:
         if not query:
             return _err(call_id, "search requires a non-empty `query`")
+        # The agent has its own newest summary in view.
+        own = session_id in (None, self._session_id)
+        summary = await asyncio.to_thread(_find_summary, summaries, query, own)
         return _ok(call_id, {
             "action": "search",
             "query": query,
             "archive": path,
-            "match_count": len(hits),
-            "results": hits,
+            "match_count": len(rows),
+            "results": rows,
+            **({"earlier_summary": summary} if summary else {}),
         })
 
     def _messages(self, call_id, rows, position, wanted, offset) -> ToolResult:

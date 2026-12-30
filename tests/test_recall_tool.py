@@ -45,6 +45,30 @@ async def test_search_finds_text_in_strings_and_blocks_and_needs_a_query(tmp_pat
     assert "deep" in _message_text(nested)
 
 
+async def test_a_fact_that_only_an_earlier_summary_held_is_found_and_read(tmp_path):
+    _write_archive(tmp_path, [{"ts": 1, "message": {"role": "user", "content": "measure the lid"}}])
+    long = "x" * 3_000
+    with (tmp_path / "compactions.jsonl").open("w", encoding="utf-8") as fh:
+        for row in (
+            {"ts": 2.5, "subtype": "compaction_complete", "summary_text": f"The lid spans 39-93%. {long} END"},
+            {"ts": 3.5, "subtype": "compaction_start"},
+            {"ts": 4.5, "subtype": "compaction_complete", "summary_text": "The lid is done."},
+        ):
+            fh.write(json.dumps(row) + "\n")
+    tool = RecallTool(session_id="s1", project_output_dir=tmp_path)
+
+    payload = json.loads((await tool.execute("c1", {"action": "search", "query": "lid 39-93%"})).content)
+    assert payload["results"] == []
+    found = payload["earlier_summary"]
+    assert "39-93%" in found["snippet"]
+    whole = await tool.execute("c2", {"action": "read", "id": found["id"]})
+    assert whole.content.endswith("END")
+
+    # The newest one is in the agent's context already.
+    payload = json.loads((await tool.execute("c3", {"action": "search", "query": "lid is done"})).content)
+    assert "earlier_summary" not in payload
+
+
 async def test_timeline_lists_turns_with_their_first_line(tmp_path):
     _write_archive(tmp_path, [
         {"ts": 1, "turn_id": "t1", "message": {"role": "user", "content": "first line\nsecond"}},
